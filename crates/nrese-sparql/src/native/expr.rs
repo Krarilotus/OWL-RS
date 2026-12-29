@@ -7,14 +7,14 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use md5::{Digest, Md5};
+use nrese_exec::Budget;
 use nrese_rdf::Iri;
 use nrese_rdf::vocab::xsd;
-use nrese_rdf::{BlankNode, Literal, NamedNode, Term, Variable};
+use nrese_rdf::{BlankNode, Datatype, DatatypeRef, Literal, NamedNode, Term, Variable};
 use nrese_sparql_syntax::algebra::{Expression, Function};
-use regex::Regex;
 use sha1::Sha1;
 use sha2::{Sha256, Sha384, Sha512};
 
@@ -25,10 +25,15 @@ use nrese_xsd::{
 
 use super::calendar;
 use super::numeric::{Numeric, Operator};
+use super::pattern::{
+    Matcher, Pattern, PatternError, PatternLimits, Patterns, names_a_group, xpath_replacement,
+};
 use super::value::{
     Value, boolean_term, canonical, compare_rel, effective_boolean, equals, is_lang_string,
     parse_integer,
 };
+use crate::CancellationToken;
+use crate::results::Refused;
 
 /// True if the native evaluator implements every node of `expr`.
 pub(crate) fn supported(expr: &Expression) -> bool {
@@ -122,11 +127,20 @@ pub(crate) fn supported(expr: &Expression) -> bool {
     }
 }
 
-/// Evaluates expressions; caches compiled regular expressions per query. Thread-safe, so
+/// How many patterns of a request keep the tables of their searches ([`Evaluator::pattern`]).
+const SHARED_PATTERNS: usize = 16;
+
+/// Evaluates expressions; keeps a query's compiled patterns. Thread-safe, so
 /// parallel filters and aggregates share one.
 #[derive(Default)]
 pub struct Evaluator {
-    regexes: Mutex<HashMap<(String, String), Option<Regex>>>,
+    /// The request's patterns, made when it first needs one ([`Self::patterns`]).
+    patterns: OnceLock<Arc<Patterns>>,
+    /// The memory they are charged to and their limits ([`Patterns::within`]); `None`:
+    /// nobody pays for them.
+    limits: Option<(Arc<Budget>, PatternLimits)>,
+    /// The request's stop, theirs too: a filter asks it for each text.
+    stop: Option<CancellationToken>,
     /// The query's `BASE`, against which `IRI()` resolves a relative IRI.
     base: Option<Iri<String>>,
     /// `NOW()`: one instant for the whole query, taken when first asked for.
@@ -135,12 +149,14 @@ pub struct Evaluator {
     aliases: std::sync::RwLock<HashMap<String, Term>>,
     /// This query run, in the blank nodes `BNODE(label)` makes.
     run: u64,
+    /// The solution numbers given out ([`Self::number`]).
+    numbered: std::sync::atomic::AtomicU64,
     /// Under canonical answers, the classes the canonical-name function names terms by
     /// ([`super::canonical`]).
     canonical: Option<super::canonical::Names>,
-    /// The first triple term past the ceiling the request would build
-    /// ([`Self::triple`]): it fails the request whole.
-    refused: OnceLock<nrese_rdf::TermTooDeep>,
+    /// The first thing past a limit the request would build ([`Refused`]): it fails the
+    /// request whole.
+    refused: OnceLock<Refused>,
 }
 
 /// A triple term of `subject`, `predicate` and `object`, or the refusal where it would nest
@@ -188,14 +204,13 @@ impl Evaluator {
         }
     }
 
-    /// Records `refused`, a triple term past the ceiling the request would build; the first
-    /// one is kept.
-    pub(super) fn refuse(&self, refused: nrese_rdf::TermTooDeep) {
-        let _ = self.refused.set(refused);
+    /// Records `refused`, what the request would build past a limit; the first one is kept.
+    pub(super) fn refuse(&self, refused: impl Into<Refused>) {
+        let _ = self.refused.set(refused.into());
     }
 
-    /// The first triple term past the ceiling the request would build, if any.
-    pub(super) fn refusal(&self) -> Option<nrese_rdf::TermTooDeep> {
+    /// The first thing past a limit the request would build, if any.
+    pub(super) fn refusal(&self) -> Option<Refused> {
         self.refused.get().copied()
     }
 
@@ -211,6 +226,51 @@ impl Evaluator {
             run: rand::random(),
             ..Self::default()
         }
+    }
+
+    /// With the patterns of a request that has some.
+    pub(super) fn with_patterns(mut self, patterns: Arc<Patterns>) -> Self {
+        self.stop = patterns.cancellation().cloned();
+        self.patterns = patterns.into();
+        self
+    }
+
+    /// For a request that may need patterns: they are made with the first ([`Patterns::within`]).
+    pub(super) fn within(
+        mut self,
+        budget: Arc<Budget>,
+        stop: Option<CancellationToken>,
+        limits: PatternLimits,
+    ) -> Self {
+        self.limits = Some((budget, limits));
+        self.stop = stop;
+        self
+    }
+
+    /// The request's patterns: a query without one never asks, and pays nothing for them.
+    #[inline]
+    pub(super) fn patterns(&self) -> &Arc<Patterns> {
+        self.patterns.get_or_init(|| {
+            Arc::new(match self.limits.clone() {
+                Some((budget, limits)) => Patterns::within(budget, self.stop.clone(), limits),
+                None => Patterns::default(),
+            })
+        })
+    }
+
+    /// Whether the request has needed its patterns yet.
+    #[cfg(test)]
+    pub(super) fn has_patterns(&self) -> bool {
+        self.patterns.get().is_some()
+    }
+
+    /// Numbers for the solutions of a table of `rows` rows, the first of them: each is given once
+    /// in a query, whichever worker asks. Never 0, which a FILTER and a sort key evaluate for.
+    /// It assumes that a query makes fewer than 2^64 rows.
+    pub fn number(&self, rows: usize) -> u64 {
+        1 + self
+            .numbered
+            .fetch_add(rows as u64, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Runs `evaluate` for solution number `solution`: what `BNODE(label)` keeps apart.
@@ -255,15 +315,50 @@ impl Evaluator {
         aliases.shrink_to_fit();
     }
 
-    /// The compiled `pattern` with `flags`, cached per query; `None` if it doesn't compile.
-    /// A clone shares the compiled program, so matching runs outside the lock.
-    fn regex(&self, pattern: &str, flags: &str) -> Option<Regex> {
-        self.regexes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry((pattern.to_owned(), flags.to_owned()))
-            .or_insert_with(|| compile_regex(pattern, flags))
-            .clone()
+    /// The compiled `pattern` with `flags` ([`Patterns::get`]); `None` if it is invalid, or the
+    /// request has no room for it or is stopped, which ends the request ([`Self::refuse`]). Tables
+    /// aren't charged, so a pattern from a row keeps none, and one whose arguments `written` are
+    /// constants keeps them where it is one of the first: the number bounds the constants a row's
+    /// values become ([`super::substitute`]).
+    pub(super) fn pattern(
+        &self,
+        pattern: &str,
+        flags: &str,
+        capture: bool,
+        written: [Option<&Expression>; 2],
+    ) -> Option<Arc<Pattern>> {
+        if self.refusal().is_some() {
+            return None;
+        }
+        let constant = |x: &Expression| matches!(x, Expression::Literal(_));
+        let sharing = match written.into_iter().flatten().all(constant) {
+            true => SHARED_PATTERNS,
+            false => 0,
+        };
+        match self.patterns().find(pattern, flags, capture, sharing) {
+            Ok(pattern) => return Some(pattern),
+            Err(PatternError::Limit(limit)) => self.refuse(Refused::Pattern(limit)),
+            Err(PatternError::Memory(refused)) => self.refuse(Refused::Memory(refused)),
+            Err(PatternError::Stopped) => self.refuse(Refused::Stopped),
+            Err(PatternError::Invalid) => {}
+        }
+        None
+    }
+
+    /// [`Self::pattern`] for a filter compiled ahead of its rows: a pattern it can't have refuses
+    /// nothing yet, since no row may need it.
+    pub(super) fn known_pattern(&self, pattern: &str, flags: &str) -> Option<Matcher> {
+        self.patterns().matcher(pattern, flags).ok()
+    }
+
+    /// Whether the request is stopped before a text is matched, which is then recorded: the rows
+    /// after it are missing ([`Self::refuse`]).
+    pub(super) fn stopped(&self) -> bool {
+        let stopped = (self.stop.as_ref()).is_some_and(CancellationToken::is_cancelled);
+        if stopped {
+            self.refuse(Refused::Stopped);
+        }
+        stopped
     }
 
     /// Effective boolean value of `expr` for FILTER: errors and unbound values are false.
@@ -494,16 +589,18 @@ impl Evaluator {
                 } else {
                     String::new()
                 };
-                let regex = self.regex(&pattern, &flags)?;
+                let literal = flags.contains('q');
+                let capture = !literal && names_a_group(&replacement);
+                let regex = self.pattern(&pattern, &flags, capture, [args.get(1), args.get(3)])?;
                 // A pattern that matches the empty string is an error (FORX0003).
                 if regex.is_match("") {
                     return None;
                 }
-                let replacement = match flags.contains('q') {
+                let replacement = match literal {
                     true => replacement.replace('$', "$$"),
-                    false => xpath_replacement(&replacement, regex.captures_len() - 1)?,
+                    false => xpath_replacement(&replacement, regex.groups())?,
                 };
-                let replaced = regex.replace_all(&text, replacement.as_str()).into_owned();
+                let replaced = regex.replace_all(&text, &replacement);
                 Some(plain(replaced, language))
             }
             Function::EncodeForUri => {
@@ -660,7 +757,7 @@ impl Evaluator {
                     Some(_) => string(&arg(2)?)?.0,
                     None => String::new(),
                 };
-                let regex = self.regex(&pattern, &flags)?;
+                let regex = self.pattern(&pattern, &flags, false, [args.get(1), args.get(2)])?;
                 Some(boolean_term(regex.is_match(&text)))
             }
             Function::IsIri => arg(0).map(|t| boolean_term(t.is_named_node())),
@@ -744,6 +841,7 @@ impl Evaluator {
                 let Term::NamedNode(datatype) = arg(1)? else {
                     return None;
                 };
+                let datatype = Datatype::new(datatype).ok()?;
                 (value.language().is_none() && value.datatype() == xsd::STRING)
                     .then(|| Literal::new_typed_literal(value.value(), datatype).into())
             }
@@ -869,81 +967,6 @@ fn uuid() -> String {
     )
 }
 
-/// XPath's replacement string (F&O 3.1 `fn:replace`) for a pattern with `groups` capturing
-/// groups, in the `regex` crate's syntax: `\$` and `\\` are a literal `$` and `\`; `$` and
-/// the digits after it are the number N of a group: N at most `groups` (0: the whole
-/// match) that group, N above `groups` but at most 9 the empty string, else the last digit
-/// literal and the rest read again. Any other `$` or `\` is an error (FORX0004): `None`.
-fn xpath_replacement(replacement: &str, groups: usize) -> Option<String> {
-    let mut out = String::with_capacity(replacement.len() + 8);
-    let mut chars = replacement.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.next()? {
-                '$' => out.push_str("$$"),
-                '\\' => out.push('\\'),
-                _ => return None,
-            },
-            '$' => {
-                let mut digits = String::new();
-                while let Some(&d) = chars.peek().filter(|d| d.is_ascii_digit()) {
-                    digits.push(d);
-                    chars.next();
-                }
-                if digits.is_empty() {
-                    return None;
-                }
-                // The longest number that names a group (or is at most 9); the digits
-                // after it are literal. A longer prefix is never a smaller number, so one
-                // pass finds it (a first digit always is at most 9).
-                let limit = groups.max(9);
-                let (mut number, mut take) = (0, 0);
-                for digit in digits.bytes() {
-                    let next = number * 10 + usize::from(digit - b'0');
-                    if next > limit {
-                        break;
-                    }
-                    (number, take) = (next, take + 1);
-                }
-                if number <= groups {
-                    out.push_str(&format!("${{{number}}}"));
-                }
-                out.push_str(&digits[take..]);
-            }
-            c => out.push(c),
-        }
-    }
-    Some(out)
-}
-
-/// The regular expression of SPARQL's `REGEX(_, pattern, flags)`; `None` if the pattern
-/// or a flag is invalid. Flags (XPath): i, s, m, x, and q (the pattern is a literal string).
-/// With q only i still applies; s, m and x have no effect (F&O 3.1 §5.6.1).
-pub fn compile_regex(pattern: &str, flags: &str) -> Option<Regex> {
-    let mut builder_pattern = String::new();
-    let literal = flags.contains('q');
-    for flag in flags.chars() {
-        match flag {
-            'i' | 's' | 'm' | 'x' if !literal || flag == 'i' => {
-                builder_pattern.push_str("(?");
-                builder_pattern.push(flag);
-                builder_pattern.push(')');
-            }
-            'i' | 's' | 'm' | 'x' | 'q' => {}
-            _ => return None,
-        }
-    }
-    if literal {
-        builder_pattern.push_str(&regex::escape(pattern));
-    } else {
-        builder_pattern.push_str(pattern);
-    }
-    regex::RegexBuilder::new(&builder_pattern)
-        .size_limit(1 << 20)
-        .build()
-        .ok()
-}
-
 fn arithmetic(operator: Operator, (x, y): (Value, Value)) -> Option<Term> {
     let (Some(a), Some(b)) = (Numeric::of(&x), Numeric::of(&y)) else {
         // Dates, times and durations (SEP-0002).
@@ -960,11 +983,8 @@ fn arithmetic(operator: Operator, (x, y): (Value, Value)) -> Option<Term> {
 /// `name(term)` for a cast (XPath §19): the value read from the literal, converted, in
 /// canonical form.
 fn cast(name: &str, term: Term) -> Option<Term> {
-    use nrese_xsd::{Boolean, Date, DateTime};
-    let typed = |value: String, datatype: nrese_rdf::NamedNodeRef<'_>| -> Option<Term> {
-        Some(Literal::new_typed_literal(value, datatype).into())
-    };
-    if name == xsd::STRING.as_str() {
+    // By its last letter first: `xsd:double` is as long, and would be compared to its end.
+    if name.as_bytes().last() == Some(&b'g') && name == xsd::STRING.as_str() {
         return match term {
             Term::NamedNode(node) => Some(Literal::new_simple_literal(node.into_string()).into()),
             Term::BlankNode(_) | Term::Triple(_) => None,
@@ -974,7 +994,37 @@ fn cast(name: &str, term: Term) -> Option<Term> {
             },
         };
     }
-    let value = Value::of(&term);
+    cast_value(name, Value::of(&term)).or_else(|| {
+        // Every other type collapses the white space of a string cast to it (XPath §19.2). No
+        // lexical form of theirs has any, so a string is trimmed only where it is none as it
+        // stands and one of its ends is white. (A typed literal's lexical form is never trimmed.)
+        let Term::Literal(literal) = &term else {
+            return None;
+        };
+        let kept = collapsed(literal.value())?;
+        if literal.datatype() != xsd::STRING {
+            return None;
+        }
+        cast(name, Literal::new_simple_literal(kept).into())
+    })
+}
+
+/// `text` without the white space around it, where one of its ends is white.
+#[inline(always)]
+fn collapsed(text: &str) -> Option<&str> {
+    let white = |end: Option<&u8>| matches!(end, Some(b'\t' | b'\n' | b'\r' | b' '));
+    let ends = text.as_bytes();
+    (white(ends.first()) || white(ends.last())).then(|| text.trim_matches(['\t', '\n', '\r', ' ']))
+}
+
+/// `value` cast to the type `name`, other than `xsd:string`. Inlined in its one caller: a call of its
+/// own is 30 instructions for each row a filter casts.
+#[inline(always)]
+fn cast_value(name: &str, value: Value) -> Option<Term> {
+    use nrese_xsd::{Boolean, Date, DateTime};
+    let typed = |value: String, datatype: DatatypeRef<'_>| -> Option<Term> {
+        Some(Literal::new_typed_literal(value, datatype).into())
+    };
     if name == xsd::BOOLEAN.as_str() {
         let b: bool = match value {
             Value::Boolean(b) => b,
@@ -1024,9 +1074,8 @@ fn cast(name: &str, term: Term) -> Option<Term> {
                 Err(_) => parse_integer(v.to_string().split('.').next()?, None, None)?,
             },
             Value::Boolean(b) => Value::Integer(Boolean::from(b).into()),
-            // A cast collapses the string's whitespace first (XPath F&O §17.1.1); an RDF
-            // literal's lexical form is never trimmed.
-            Value::String(s) => parse_integer(s.trim_matches(['\t', '\n', '\r', ' ']), None, None)?,
+            // Trimmed before the first try: a second one would read the term again.
+            Value::String(s) => parse_integer(collapsed(&s).unwrap_or(&s), None, None)?,
             v => v,
         };
         return match v {

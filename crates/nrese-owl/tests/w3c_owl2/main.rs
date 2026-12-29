@@ -30,6 +30,25 @@ fn suite_path() -> PathBuf {
     )
 }
 
+/// The test cases' text. Without the file a test skips, saying so, or fails where the data is
+/// required (`NRESE_W3C_REQUIRED` set and not empty).
+fn suite_text() -> Option<String> {
+    let path = suite_path();
+    let text = std::fs::read_to_string(&path).ok();
+    if text.is_none() {
+        assert!(
+            std::env::var_os("NRESE_W3C_REQUIRED").is_none_or(|v| v.is_empty()),
+            "the W3C OWL 2 test cases are required: {}",
+            path.display()
+        );
+        eprintln!(
+            "skipped: no {} (scripts/fetch-w3c-tests.sh)",
+            path.display()
+        );
+    }
+    text
+}
+
 /// RDF/XML with its entity declarations in double quotes (the test cases write
 /// `<!ENTITY owl 'http://…'>`, which the parser doesn't take).
 fn quoted_entities(text: &str) -> String {
@@ -130,7 +149,8 @@ impl Make for Table {
     }
 
     fn literal(&mut self, lexical: &str, datatype: &str) -> Term {
-        self.id(Literal::new_typed_literal(lexical, NamedNode::new_unchecked(datatype)).into())
+        let datatype = nrese_rdf::Datatype::new(NamedNode::new_unchecked(datatype)).unwrap();
+        self.id(Literal::new_typed_literal(lexical, datatype).into())
     }
 }
 
@@ -225,17 +245,7 @@ fn check(text: &str) -> Result<(), String> {
 
 #[test]
 fn the_dl_test_ontologies_read_and_round_trip() {
-    let path = suite_path();
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        assert!(
-            std::env::var_os("NRESE_W3C_REQUIRED").is_none(),
-            "the W3C OWL 2 test cases are required: {}",
-            path.display()
-        );
-        eprintln!(
-            "skipped: no {} (scripts/fetch-w3c-tests.sh)",
-            path.display()
-        );
+    let Some(text) = suite_text() else {
         return;
     };
     let triples = parse_rdf_xml(&text).expect("the test case collection parses");
@@ -359,14 +369,7 @@ const PROFILE_DISAGREEMENTS: &str = include_str!("profile-disagreements.txt");
 /// it is annotated with (EL, QL, RL), its premise and conclusions together.
 #[test]
 fn the_profile_checker_agrees_with_the_test_cases() {
-    let path = suite_path();
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        assert!(
-            std::env::var_os("NRESE_W3C_REQUIRED").is_none(),
-            "the W3C OWL 2 test cases are required: {}",
-            path.display()
-        );
-        eprintln!("skipped: no {}", path.display());
+    let Some(text) = suite_text() else {
         return;
     };
     let triples = parse_rdf_xml(&text).expect("the test case collection parses");

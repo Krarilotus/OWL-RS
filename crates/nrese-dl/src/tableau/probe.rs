@@ -136,7 +136,7 @@ impl Prepared {
     }
 
     /// [`Self::new`], its compilation, tables, maps and features polled by `poll` (a unit a
-    /// clause, fact, class, individual and table entry: [`Program::compile_within`]).
+    /// clause, fact, class, individual and table entry: `Program::compile_within`).
     pub fn new_within(
         ontology: &Ontology,
         normalised: &Normalised,

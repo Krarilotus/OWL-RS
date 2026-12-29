@@ -283,7 +283,7 @@ impl Context<'_> {
         for final_ in &plan.finals {
             solutions = match final_ {
                 Final::Copy(target, column) => {
-                    self.extend(solutions, target, &Expression::Variable(column.clone()))?
+                    self.extend(solutions, target, &Expression::Variable(column.clone()), 0)?
                 }
                 Final::Average { target, sum, count } => {
                     let zero = Expression::Literal(nrese_rdf::Literal::from(0i64));
@@ -298,13 +298,13 @@ impl Context<'_> {
                             Box::new(Expression::Variable(count.clone())),
                         )),
                     );
-                    self.extend(solutions, target, &average)?
+                    self.extend(solutions, target, &average, 0)?
                 }
             };
         }
         let mut wanted = variables.to_vec();
         wanted.extend(aggregates.iter().map(|(target, _)| target.clone()));
-        // Charged already (each final is `produced`, the merge `reshaped`): the projection
+        // Charged already (the merge and each final are `reshaped`): the projection
         // keeps that charge and charges only the columns it makes.
         self.project(solutions, &wanted)
     }
@@ -327,19 +327,8 @@ impl Context<'_> {
     }
 
     /// No rows, with the columns of `patterns`' variables.
-    fn empty_of(&self, patterns: &[TriplePattern]) -> Solutions {
-        let mut vars = Vec::new();
-        for triple in patterns {
-            for v in triple_variables(triple) {
-                if !vars.contains(&v) {
-                    vars.push(v);
-                }
-            }
-        }
-        Solutions {
-            table: IdTable::new(vars.len()),
-            vars,
-            ordered: false,
-        }
+    pub(super) fn empty_of(&self, patterns: &[TriplePattern]) -> Solutions {
+        let vars = patterns.iter().flat_map(triple_variables);
+        super::none_over(vars, &[])
     }
 }

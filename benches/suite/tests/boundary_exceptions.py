@@ -19,7 +19,7 @@ WRITES = {
     ("benches/fast/compete.py", "printed_dir", "write_text", "target / f'{name}.rq'"),
     ("benches/fast/compete.py", "suite_run", "write_text", "known"),
     ("benches/fast/compete.py", "nrese_taxonomy", "write_text", "signature_file"),
-    ("benches/fast/compete.py", "merged_queries", "write_text", "directory / f\"{case['name']}--{query.name}\""),
+    ("benches/fast/compete.py", "dl_reading", "write_text", "manifest"),
     # Fast query and taxonomy intermediates used as inputs to the next step.
     ("benches/fast/fast.py", "vector_queries", "write_text", "directory / f'knn-{q}.rq'"),
     ("benches/fast/fast.py", "parse_queries", "write_text", "directory / f'{name}.rq'"),
@@ -61,7 +61,7 @@ WRITES = {
     ("benches/reasoning/datalog/datalog.py", "prepare_triples", "rename", "trident"),
     # Datalog engine rules and configuration in the per-run work directory.
     ("benches/reasoning/datalog/datalog.py", "Run.run_nrese", "write_text", "self.work / 'program.n3'"),
-    ("benches/reasoning/datalog/datalog.py", "Run.run_souffle", "write_text", "self.work / 'program.dl'"),
+    ("benches/reasoning/datalog/datalog.py", "Run.run_compiled", "write_text", "self.work / 'program.dl'"),
     ("benches/reasoning/datalog/datalog.py", "Run.run_nemo", "write_text", "self.work / 'program.rls'"),
     ("benches/reasoning/datalog/datalog.py", "Run.run_karma", "write_text", "self.work / 'program.dlog'"),
     ("benches/reasoning/datalog/datalog.py", "Run.run_karma", "write_text", "self.work / 'edb.conf'"),
@@ -77,9 +77,16 @@ WRITES = {
     ("benches/reasoning/maintenance/maintenance.py", "prepare", "write_text", "new"),
     ("benches/reasoning/maintenance/maintenance.py", "prepare", "write_text", "sample"),
     ("benches/reasoning/maintenance/maintenance.py", "prepare", "write_text", "out / 'changes.json'"),
-    # SPB configuration, copied inputs and generated-input index.
+    # SPB's driver, configuration, rules, copied inputs and generated-input index.
     ("benches/reasoning/spb/spb.py", "properties", "write_text", "path"),
+    ("benches/reasoning/spb/spb.py", "install_home", "rename", "home"),
+    ("benches/reasoning/spb/spb.py", "SpbNrese.spec", "write_text", "Path(ctx.work) / 'spb-same-as.pie'"),
+    ("benches/reasoning/spb/spb.py", "generate_now", "write_text", "out / 'spb-build.txt'"),
+    ("benches/reasoning/spb/spb.py", "leave_out_unfillable", "write_text", "path"),
+    ("benches/reasoning/spb/spb.py", "validate_one", "copy", "work / 'definitions.properties'"),
+    ("benches/reasoning/spb/spb.py", "validate_one", "copytree", "work / 'validation'"),
     ("benches/reasoning/spb/spb.py", "generate_now", "copy", "work / 'definitions.properties'"),
+    ("benches/reasoning/spb/spb.py", "generate_now", "write_text", "out / 'generated' / 'rules.txt'"),
     ("benches/reasoning/spb/spb.py", "generate_now", "write_text", "out / 'generated' / 'files.json'"),
     ("benches/reasoning/spb/spb.py", "one", "copy", "work / 'definitions.properties'"),
     ("benches/reasoning/spb/spb.py", "one", "copy", "work / 'generated' / info.name"),
@@ -87,7 +94,6 @@ WRITES = {
     ("benches/suite/suitekit/adapters.py", "Jena.load", "write_text", "ctx.work / 'fuseki.ttl'"),
     ("benches/suite/suitekit/adapters.py", "Jena.serve", "write_text", "ctx.work / 'fuseki.ttl'"),
     ("benches/suite/suitekit/adapters.py", "Graphdb.load", "write_text", "path"),
-    ("benches/suite/suitekit/adapters.py", "Rdfox.load", "write_text", "ctx.work / 'load.rdfox'"),
     ("benches/suite/suitekit/adapters.py", "ClosureAdapter.serve", "open", "ctx.work / 'closure.rdf.nt'"),
     # Public dataset catalogue from source URLs and hashes.
     ("benches/suite/suitekit/datasets.py", "save", "write_text", "root / 'benches/datasets.toml'"),
@@ -120,7 +126,7 @@ STARTS = {
     ("benches/fast/release_gate.py", "stop_tree", "subprocess.run", "['taskkill', '/T', '/F', '/PID', str(process.pid)]"),
     ("benches/suite/suitekit/processes.py", "stop", "subprocess.run", "['taskkill', '/T', '/F', '/PID', str(process.pid)]"),
     # Fixed Docker commands convert or generate input data.
-    ("benches/reasoning/datalog/datalog.py", "prepare_oxford", "subprocess.run", "['docker', 'run', '--rm', '-u', f'{os.getuid()}:{os.getgid()}', '-v', f'{staging}:/in:ro', '--entrypoint', '/opt/apache-jena-6.2.0/bin/riot', 'nrese-bench/jena:6.2.0', '--quiet', '--output=nt', f'/in/{turtle}']"),
+    ("benches/reasoning/datalog/datalog.py", "prepare_oxford", "subprocess.run", "['docker', 'run', '--rm', '-u', f'{os.getuid()}:{os.getgid()}', '-v', f'{staging}:/in:ro', '--entrypoint', '/opt/apache-jena-6.3.0/bin/riot', 'nrese-bench/jena:6.3.0', '--quiet', '--output=nt', f'/in/{turtle}']"),
     ("benches/reasoning/maintenance/maintenance.py", "prepare", "subprocess.run", "['docker', 'run', '--rm', '-u', f'{os.getuid()}:{os.getgid()}', '-v', f'{out}:/out', '-w', '/out', 'nrese-bench/lubm-uba', '-u', str(n + 1), '-f', 'NTRIPLES', '--consolidate', 'Maximal', '-t', '8', '-q', '-o', '/out/gen']"),
     # Git tree and blob streams for a new scratch checkout.
     ("benches/suite/suitekit/driver.py", "export_commit", "subprocess.run", "[*git, 'ls-tree', '-r', '-z', '--full-tree', commit]"),

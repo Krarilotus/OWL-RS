@@ -98,7 +98,6 @@ mod tests {
         assert!(rdfs.iter().all(|feature| owl.contains(feature)));
         assert!(owl.contains(&ReasonerFeature::OwlConsistencyCheck));
         assert!(owl.contains(&ReasonerFeature::ExplanationTrace));
-        assert!(!owl.contains(&ReasonerFeature::OwlClassSatisfiability));
         for mode in ReasoningMode::REASONING {
             assert!(
                 profile_for_mode(mode)

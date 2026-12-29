@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nrese_rdf::MAX_TRIPLE_TERM_DEPTH as B;
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::{
     BulkLoadRequest, DatasetBackupFormat, DatasetRestoreRequest, GraphReadRequest,
     GraphResultFormat, GraphTarget, MutationCommand, MutationError, ReadContext, ReadScope,
@@ -633,7 +633,10 @@ fn insert_data_into_a_forbidden_graph_is_forbidden_whether_or_not_its_term_is_he
     let writer = Requester::new(
         ReadScope::All,
         WriteScope::Graphs(Arc::new(GraphAccess {
-            prefixes: vec!["http://example.com/open".to_owned()],
+            patterns: GraphPatterns {
+                prefixes: vec!["http://example.com/open".to_owned()],
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         })),
     );

@@ -72,14 +72,14 @@ Answers are compared by [suite/suitekit/answers.py](suite/suitekit/answers.py)
 one reference, never by majority. The reference is the first listed system with a complete,
 stable answer, confirmed by the next one or by a known answer (an adjudicated count, a fast
 case's own check); two references that disagree leave the query to adjudication.
-Terms compare at the contract's levels (the same datatype and value counts; the same number
-across datatypes, or a `COUNT` not typed `xsd:integer`, `deviates`: reported, not timed, not
-disqualifying; a decimal division needs an exact oracle, else it is `unqualified`, or `wrong`
+Terms compare at the contract's levels (the same datatype and value counts; an answer's `xsd:int` or
+`xsd:long` for an `xsd:integer`, a `COUNT` too, is `integer-type`: timed, the types named; the
+same number across datatypes otherwise `deviates`: reported, not timed, not disqualifying; a decimal division needs an exact oracle, else it is `unqualified`, or `wrong`
 where the two results' own digits rule out one quotient); the
 shared cases are [suite/fixtures/answer-levels.json](suite/fixtures/answer-levels.json). An
 unordered final `LIMIT` is checked as a legal subset of the reference's unlimited answer.
 Each distinct query on the same data is one group, classified `ok`, `wrong` (whose),
-`unqualified`, `deviates`, `incomplete` or `unsupported`; `suite.py answers DIR...` classifies
+`unqualified`, `deviates`, `integer-type`, `incomplete` or `unsupported`; `suite.py answers DIR...` classifies
 captured runs again, without running.
 
 ### Where this stands
@@ -147,6 +147,9 @@ benches/
     ├── integration/     RG × GS × GND: the HisQu integration workload
     ├── clients/         RDF4J, Jena and rdflib clients, and an application's, against NRESE
     ├── oracle/          Jena's ARQ as a second oracle for SPARQL answers
+    ├── release-diff/    the last release and a candidate asked the same, every difference listed
+    ├── kept/            programs over the released versions, built once per host and kept
+    ├── ask/             a program that answers the questions of a file, over any version
     ├── oxigraph-comparison/  NRESE's RDF bundle against Oxigraph's libraries
     ├── nrese-bench-harness/  the Rust HTTP client: query-mix, write-scaling, compatibility packs
     ├── probes/          single measurements: HTTP latency, large results, memory, autocompletion
@@ -177,7 +180,10 @@ benches/
 | perf lab | the store and query engine without HTTP, per query p50; the fast suite's measuring tool, on the perf lab's datasets the `lab-*` cases | `fast.py run --cases lab-…` | — | `baselines/perf-lab/*.json` (until 27 Sep 2026; `compare` reads them) |
 | [probes](probes/README.md) | one property at a time | one script each | stdout | — |
 | [term-reads-count](term-reads-count/src/lib.rs) | instructions and allocations per row of the engine's committed term reads and a transaction's pending deltas, A against B (a count case pending its registry kind; Linux, under `perf stat`) | `term-reads-count --shape … --op …`, `--count allocs` | the job's directory | — |
-| [shacl-gate-cost](shacl-gate-cost/run.sh) | commit and change-validation latency for admitted writes under OWL 2 RL with compact equality (Linux, in-process) | `bash benches/shacl-gate-cost/run.sh CASE BASE SECONDS SETUP_50K_SECONDS` in a disposable checkout. CASE is `short`, `full`, `controls`, `disk`, `0`, `50000`, or `150000`. | `FLEET_OUT`, one JSON record per write | — |
+| [count, night plan](count/README.md#the-night-plan) | instructions of the catalogue's cases on the last release and on one head, by row and crate | `night.sh [HEAD] [--crates A,B]`, `night.sh report JOB` | the fleet job's results | — |
+| [release-diff](release-diff/README.md) | whether a head loses anything against the last release: its answers to random queries, also through `SERVICE`, and to some 1,160 OWL 2 stores under three regimes, and the count above; one page; no time | `run.sh [HEAD [RELEASE [INPUTS]]]`, `run.sh report SET` | the fleet jobs' results | — |
+| [kept](kept/README.md) | nothing itself: it hands a job a finished program over a released version, so that no job compiles one again; never for a timed job | `kept.sh VERSION PROGRAM [PROFILE]` | — | — |
+| [ask](ask/README.md) | the answers to a file of questions and their status, and on request the instructions of each, over a released version or a head; no time | `ask QUESTIONS.jsonl`, `count.sh ASK QUESTIONS.jsonl` | stdout | — |
 | [cluster](cluster/README.md) | the suite on a SLURM cluster | `suite.sbatch` | the job's directory | record in `runs/` |
 
 A case without an answer check times only that it ran: consult its checks before reading

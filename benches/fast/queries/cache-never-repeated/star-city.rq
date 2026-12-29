@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT ?u ?n ?a ?b WHERE { ?u a e:Person ; e:name ?n ; e:age ?a ; e:born ?b ; e:city e:c7 }

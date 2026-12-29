@@ -1,98 +1,27 @@
 #!/usr/bin/env bash
-# The gate, in three tiers. A test runs where it matters: each crate owns its tests, so a
-# change runs the tests of the crates it touches, and the crates that depend on them run
-# their fast tests (push). Slow suites (conformance, fuzz campaigns) are declared by their
-# crate (`[package.metadata.nrese] slow-tests`) and run when that crate changed, or at a
-# milestone. Benchmarks never run here.
+# The gate. A test runs where it matters: each crate owns its tests, so a change runs the tests of
+# the crates it touches, and the crates that depend on them run their fast tests (push). Slow
+# suites (conformance, fuzz campaigns) are declared by their crate (`[package.metadata.nrese]
+# slow-tests`) and run when that crate changed, or at a milestone. Benchmarks never run here.
 #
-# Usage: scripts/check.sh commit   pre-commit hook, here, in seconds: fmt; for the files
-#                                  changed against HEAD (staged or not), their lock files
-#                                  and Docker names. Nothing is built, linted or tested: a
-#                                  branch may hold unchecked commits; a tree lands only
-#                                  when its push tier passed for that exact tree, and its
-#                                  Windows inputs passed the Windows check (below).
-#        scripts/check.sh push     pre-push hook (.githooks/pre-push): the crates a pushed
-#                                  commit changes in the pushed range (every crate when the
-#                                  root manifest, lock file or toolchain changed:
-#                                  changed_crates, below), on the fleet only
-#                                  (scripts/lib/fleet-gate.sh). fmt; clippy on them; all their
-#                                  tests, the dependents' fast tests; random tests on new
-#                                  seeds; the lock check; each of them and their dependents
-#                                  compiled alone (crates_alone); nrese-exec's unsafe code under Miri
-#                                  and its doc tests when it changed (scripts/miri.sh); the
-#                                  tests that read files outside their crate, always
-#                                  (scripts/lib/source-scans.txt: source_scans); the suite
-#                                  contracts the files reach, by what each declares it
-#                                  reads (benches/suite/tests/contracts.py), the crate scan its
-#                                  own step; cargo-deny's licences, bans and sources where a
-#                                  lockfile, a manifest or deny.toml changed (deny_steps). By
-#                                  hand: HEAD, from its upstream (else from where it left
-#                                  origin's refactor/engine-v2), so a push then finds the pass;
-#                                  NRESE_PUSH_REF names the ref it will go to, as the hook's
-#                                  does (a merge check: refs/heads/refactor/engine-v2, or a
-#                                  release branch refs/heads/release/<name>, which makes its
-#                                  job a merge gate on the fleet). A value the
-#                                  caller's environment already holds is that caller's word.
-#        scripts/check.sh quick    before a review, in minutes, on the fleet only
-#                                  (scripts/lib/fleet-gate.sh quick): one commit (NRESE_PUSH_COMMIT,
-#                                  else HEAD) on its branch's files, from where it left origin's
-#                                  refactor/engine-v2 (else NRESE_PUSH_BASE), the crates by
-#                                  changed_crates as push. The push tier's own steps, fewer: fmt;
-#                                  clippy on them; their unit tests and probes (their `it` binary's
-#                                  probes:: module); the generated-views drift tests, always; one
-#                                  seed of their random tests (push's first); the state explorer's
-#                                  targets (scripts/lib/explorer-targets.txt); push's source scans,
-#                                  always; the guards that need
-#                                  no build; the suite contracts by push's rule; cargo-deny's
-#                                  licences, bans and sources where a lockfile, a manifest or
-#                                  deny.toml changed, as push has them. Its pass is its own tier's (scripts/lib/gate-key.sh):
-#                                  it never stands for a push pass, lands nothing, and says nothing
-#                                  of the crates depending on them.
-#                                  Before push and quick, here: a guarded count that grew needs its
-#                                  reason in the change (scripts/ratchet.py).
-#        scripts/check.sh windows [COMMIT]
-#                                  the merge check's Windows part, on the fleet only
-#                                  (scripts/lib/fleet-gate.sh windows): COMMIT (default HEAD)
-#                                  built whole, clippy on it all, all its tests and doc tests,
-#                                  the suite contracts its range reaches (from NRESE_PUSH_BASE,
-#                                  else from where it left origin's refactor/engine-v2; all of
-#                                  them without one: windows_contracts), the console, by its own
-#                                  tier here, which its own scripts/lib/windows-job.sh runs on a
-#                                  Windows host. A commit whose inputs (scripts/lib/gate-key.sh
-#                                  windows_inputs) passed before with the same contracts or all
-#                                  of them, under the Python runtime it declares (gate_runtime),
-#                                  carries that pass: "carried from <commit>".
-#                                  NRESE_PUSH_REF as for push: the merge check's Windows part
-#                                  for refactor/engine-v2 or a release branch is a merge gate,
-#                                  a package's isn't.
-#        scripts/check.sh stack [COMMIT]
-#                                  the stack guard on Windows, on the fleet only (scripts/lib/fleet-gate.sh
-#                                  stack, through the Windows part's job): COMMIT's (default HEAD) stack
-#                                  guard steps (stack_guard, below) in the release profile. Its pass is
-#                                  its own tier's, for COMMIT's tree (scripts/lib/gate-key.sh), and a red
-#                                  guard's summary names each shape over its allowance. The Linux nightly
-#                                  runs the same steps.
-#        scripts/check.sh nightly [COMMIT]
-#                                  on the line's head after changes land, on the fleet only (scripts/lib/fleet-gate.sh
-#                                  nightly): COMMIT (default HEAD) with every test in its full
-#                                  form (NRESE_CHECK_TIER=nightly), the forms the other tiers
-#                                  cut down, and a receipt of one outcome per test of the
-#                                  tree's inventory (scripts/lib/nightly-receipt.py). Its steps
-#                                  are listed, each with what it guards, where the tier runs
-#                                  (below). A red nightly run on the line stays an open
-#                                  blocker: no release is cut while one is open. The release
-#                                  gate is to run these forms itself on the commit it
-#                                  releases, never resting on another commit's nightly result
-#                                  (a requirement it doesn't meet yet). Its pass is its own tier's
-#                                  (scripts/lib/gate-key.sh): it never stands for a push pass,
-#                                  nor a push pass for it, and it lands nothing. Beside it, a job of its
-#                                  own runs `nightly-outside` (below): the outside reasoners' check,
-#                                  which needs Docker; its verdict is its own job's.
-#        scripts/check.sh [all]    milestones and CI: everything, both Cargo workspaces,
-#                                  doc tests, cargo-deny, the console.
-#        scripts/check.sh crates FILE...
-#                                  the workspace crates the push tier lints and tests for
-#                                  these changed files, one per line; nothing else runs.
+# Usage: scripts/check.sh TIER. Each tier's steps stand at its case below, with their reasons.
+#   commit            the pre-commit hook, here, in seconds: nothing is built, linted or tested
+#   push              the pre-push hook (.githooks/pre-push), on the fleet: what a pushed range changes. By hand:
+#                     HEAD, from its upstream (else from where it left origin's refactor/engine-v2), so a push
+#                     then finds the pass; NRESE_PUSH_REF names the ref it will go to, as the hook's does
+#   quick             what a package passes before it is filed, on the fleet: push's own steps, fewer, for one
+#                     commit (NRESE_PUSH_COMMIT, else HEAD). Its pass never stands for a push pass
+#   windows [COMMIT]  the merge check's Windows part, on the fleet: COMMIT (default HEAD) whole
+#   stack [COMMIT]    the stack guard on Windows, on the fleet, in the release profile
+#   nightly [COMMIT]  on the line's head after changes land, on the fleet: every test in its full form
+#   [all]             milestones, or a machine without the fleet: everything
+#   seeds FIRST COUNT [CRATE...]
+#                     a sweep, as a fleet job's command: the random tests (of every crate that has one) with COUNT
+#                     seeds from FIRST; CARGO_PROFILE_DEV_OPT_LEVEL=3 in front gives them release speed with the
+#                     debug checks. The same command with a failing seed and 1 replays it
+#   crates FILE...    the workspace crates the push tier lints and tests for these changed files, one per
+#                     line; nothing else runs
+# The fleet's jobs: scripts/lib/fleet-gate.sh. What a pass is keyed by and stands for: scripts/lib/gate-key.sh.
 #
 # Tests run under cargo-nextest (every test of every binary in parallel, with the features of
 # the crates the run selects): the fleet's gate jobs install the pinned one
@@ -100,13 +29,13 @@
 # gate jobs give no verdict without it (NRESE_NEXTEST_REQUIRED). A run without it elsewhere
 # uses cargo test, crate by crate. So the push tier checks that each crate it tests compiles
 # alone, with its own features (crates_alone).
-# Builds go through scripts/cargo-guarded.sh. Every step runs; the summary lists
-# each one's exit code.
+# Builds go through scripts/cargo-guarded.sh. Every step runs, but none after a 75 in the Windows
+# part; the summary lists each one's exit code.
 #
 # Exit: 0 passed, 1 failed; 75 no verdict: the fleet gave none (push, windows), or the PC's
-# guard held or stopped a build (scripts/cargo-guarded.sh's 75), which isn't the tree's
-# failure; 2 a usage error, or nothing to check; 3 no verdict: cargo didn't run the required
-# cargo-nextest.
+# guard held or stopped a build (scripts/cargo-guarded.sh's 75), or the Windows part's compiler ran
+# out of memory twice (windows_compile), which isn't the tree's failure; 2 a usage error, or nothing to
+# check; 3 no verdict: cargo didn't run the required cargo-nextest.
 #
 # The W3C suites run with their test data required (NRESE_W3C_REQUIRED=1, the data fetched
 # first by scripts/fetch-w3c-tests.sh): a suite without its data fails instead of passing by
@@ -119,7 +48,6 @@ mode=${1:-all}
 # changes the build's fingerprint, so the gate and plain clippy runs would not share
 # artifacts.
 export CARGO_BUILD_WARNINGS=deny
-[ "$mode" = --changed ] && mode=commit
 guarded=scripts/cargo-guarded.sh
 declare -a results=()
 # The temporary files and directories this run made, removed however it ends (an `exit` deep in a step too).
@@ -134,6 +62,24 @@ step() {
   local code=$?
   results+=("$code  $name ($((SECONDS - start)) s)")
   echo "=== $name: exit $code"
+  # No later step can make a verdict of it, and other checks wait for the Windows host.
+  [ "$mode:$code" != windows:75 ] || summary
+}
+# The steps' exit codes, and the run's own: how it ends.
+summary() {
+  local failed=0 result
+  echo
+  echo "=== summary"
+  for result in "${results[@]}"; do
+    echo "  $result"
+    case ${result%% *} in
+      0) ;;
+      75) failed=75 ;;
+      *) [ $failed -eq 75 ] || failed=1 ;;
+    esac
+  done
+  [ $failed -ne 75 ] || echo "the host held, stopped or starved a build (exit 75): no verdict, not the tree's failure"
+  exit $failed
 }
 # Where the run's job requires a version (NRESE_NEXTEST_REQUIRED, scripts/lib/gate-job.sh and
 # scripts/lib/windows-job.sh), cargo
@@ -175,6 +121,14 @@ changed_crates() {
   fi
 }
 
+# Whether `changed` (changed_crates of `files`) can be right: a workspace-wide file with no crate found is a lookup
+# that failed (cargo metadata), never "none".
+crates_told() {
+  [ ${#changed[@]} -gt 0 ] || ! printf '%s\n' "${files[@]}" | grep -qE "$EVERY_CRATE" && return
+  echo "a workspace-wide file changed and no crate was found: cargo metadata failed" >&2
+  return 2
+}
+
 # Whether none of the files can reach a workspace crate in changed_crates (nothing under crates/,
 # no workspace-wide file): added to a push tier's files, they leave its workspace builds, lints and
 # tests as they were (one cargo run over the same crates; cargo resolves features across the crates
@@ -183,11 +137,12 @@ changed_crates() {
 # (scripts/lib/gate-key.sh gate_covering; benches/suite/tests/test_push_tier_monotone.py).
 reaches_no_crate() { ! printf '%s\n' "$@" | grep -qE "$EVERY_CRATE|^crates/"; }
 
-# Whether COMMIT's own check.sh, which its fleet gate runs, draws its seeds from the full commit id
-# (run_seeds), so its pass names the same random cases on every host. Its pass may cover a narrower
-# push; a commit whose runner abbreviates the id keeps exact reuse only.
-stable_seeds_at() {
-  git show "$1:scripts/check.sh" 2> /dev/null | grep -qE '^[[:space:]]+local base=\$\(\( 16#\$\{head:0:6\} '
+# The format of the crates `files` touch (of all, where changed_crates would name all), for a commit: push and quick
+# check every crate's.
+fmt_changed() {
+  local -a which=(--all)
+  printf '%s\n' "$@" | grep -qE "$EVERY_CRATE" || mapfile -t which < <(crates_of "$@" | sed 's/^/--package=/')
+  [ ${#which[@]} -eq 0 ] || cargo fmt "${which[@]}" --check
 }
 
 # The workspace crates (directories with a Cargo.toml under crates/) that `files` touch.
@@ -195,14 +150,14 @@ crates_of() {
   local file dir name
   declare -A seen=()
   for file in "$@"; do
-    dir=$(dirname "$file")
-    while [ "$dir" != . ] && [ "$dir" != / ]; do
-      if [ -f "$dir/Cargo.toml" ] && [[ "$dir" == crates/* ]]; then
+    dir=${file%/*}
+    while [[ "$dir" == crates/* ]]; do
+      if [ -f "$dir/Cargo.toml" ]; then
         name=$(sed -n 's/^name = "\(.*\)"/\1/p' "$dir/Cargo.toml" | head -1)
         [ -n "$name" ] && [ -z "${seen[$name]:-}" ] && { seen[$name]=1; echo "$name"; }
         break
       fi
-      dir=$(dirname "$dir")
+      dir=${dir%/*}
     done
   done
 }
@@ -240,7 +195,7 @@ dependents_of() {
 
 package_args() { local name; for name in "$@"; do printf -- '-p %s ' "$name"; done; }
 
-# Clippy on every target of the given crates: the push and quick tiers' one line. A dependent's code
+# Clippy on every target of the given crates: the push tier's one line. A dependent's code
 # didn't change, so its lints can't either.
 lint() {
   # shellcheck disable=SC2046
@@ -249,16 +204,14 @@ lint() {
 
 # Tests of `all` crates, with the slow binaries of `fast_only` left out. Python's output is
 # read without carriage returns: Windows writes them, and cargo rejects names with them.
-# The quick tier's narrower runs, named first: `--lib`, the crates' unit tests alone; `--in TARGET
-# FILTER`, the tests of their test binary TARGET whose names hold FILTER; `--empty pass|fail`, what
-# a run that selects no test is, the same under nextest (--no-tests) and cargo test.
+# The options, named first: `--named WORD`, the tests whose names hold WORD. A run of no test fails, but with
+# `--empty none-there` where the crates hold none.
 run_tests() {
-  local -a all=() fast_only=() only=()
-  local into=all arg target="" name="" empty=""
+  local -a all=() fast_only=()
+  local into=all arg name="" empty="" none=""
   while :; do
     case ${1:-} in
-      --lib) only=(--lib); shift ;;
-      --in) target=$2 name=$3; shift 3 ;;
+      --named) name=$2; shift 2 ;;
       --empty) empty=$2; shift 2 ;;
       *) break ;;
     esac
@@ -268,34 +221,29 @@ run_tests() {
     if [ $into = all ]; then all+=("$arg"); else fast_only+=("$arg"); fi
   done
   [ ${#all[@]} -eq 0 ] && return 0
+  [ "$empty" != none-there ] || none=none-there empty=pass
   if nextest; then
     local filter=""
     [ ${#fast_only[@]} -gt 0 ] && filter=$(python scripts/lib/test-targets.py exclude "${fast_only[@]}" | tr -d '\r')
-    if [ -n "$target" ]; then
-      local -a binaries=()
-      for arg in "${all[@]}"; do binaries+=("binary_id($arg::$target)"); done
-      filter="($(IFS='|'; echo "${binaries[*]}")) & test($name)"
-    fi
+    [ -z "$name" ] || filter="test($name)"
     # shellcheck disable=SC2046
-    "$guarded" nextest run --locked --no-fail-fast ${empty:+--no-tests=$empty} $(package_args "${all[@]}") \
-      "${only[@]}" ${filter:+-E "$filter"}
+    NRESE_NO_TESTS=$none "$guarded" nextest run --locked --no-fail-fast ${empty:+--no-tests=$empty} $(package_args "${all[@]}") \
+      ${filter:+-E "$filter"}
   else
     local code=0 line
     declare -A fast=()
     for arg in "${fast_only[@]}"; do fast[$arg]=1; done
     for arg in "${all[@]}"; do
-      if [ -n "$target" ]; then
-        cargo_test "$empty" --locked --no-fail-fast -p "$arg" --test "$target" -- "$name" || code=$?
-      elif [ ${#only[@]} -gt 0 ]; then
-        cargo_test "$empty" --locked --no-fail-fast -p "$arg" "${only[@]}" || code=$?
+      if [ -n "$name" ]; then
+        "$guarded" test --locked --no-fail-fast -p "$arg" --lib --bins --tests -- "$name" || code=$?
       elif [ -n "${fast[$arg]:-}" ]; then
         line=$(python scripts/lib/test-targets.py fast "$arg") || return 2
         line=$(printf '%s' "$line" | tr -d '\r')
         [ -n "$line" ] || continue
         # shellcheck disable=SC2086
-        "$guarded" test --locked --no-fail-fast $line || code=$?
+        NRESE_NO_TESTS=$none "$guarded" test --locked --no-fail-fast $line || code=$?
       else
-        "$guarded" test --locked --no-fail-fast -p "$arg" --lib --bins --tests || code=$?
+        NRESE_NO_TESTS=$none "$guarded" test --locked --no-fail-fast -p "$arg" --lib --bins --tests || code=$?
       fi
     done
     return $code
@@ -445,179 +393,76 @@ receipt() {
     python scripts/lib/nightly-receipt.py "$receipts" "$@"
 }
 
-# EMPTY ARGS...: cargo test ARGS; with EMPTY fail, a run in which no test ran fails (4, as nextest's).
-cargo_test() {
-  local empty=$1 out code=0
+# The crates with a test whose name holds WORD, one a line; fails (2) where none has.
+crates_naming() {
+  local files
+  # shellcheck disable=SC2086
+  files=$(git grep -lE "\bfn [a-z0-9_]*$1" -- crates) && files=$(crates_of $files) && [ -n "$files" ] && echo "$files" && return
+  echo "no test is named $1*: not run" >&2
+  return 2
+}
+# The tests whose names hold WORD, of the given crates that have one (without a crate, of every one that has).
+# A test's name says what the gate must know of it, so no list has to:
+#   seeded_*    it draws its cases from NRESE_FUZZ_SEED, which only a test of this name can read (crates/nrese-seed)
+#   checkout_*  it reads files outside its own crate; nothing refuses one that doesn't say so
+# A word that no crate has fails (2): never a pass that ran nothing.
+named_tests() {
+  local word=$1 own
   shift
-  [ "$empty" = fail ] || { "$guarded" test "$@"; return; }
-  out=$("$guarded" test "$@" 2>&1) || code=$?
-  printf '%s\n' "$out"
-  [ $code -ne 0 ] || grep -qE '^test result: [A-Za-z]+\. [1-9]' <<< "$out" \
-    || { echo "no test ran: cargo test $*" >&2; code=4; }
-  return $code
-}
-
-# The random tests of the given crates (scripts/lib/fuzz-targets.txt) with a few more seeds
-# than the one they run with otherwise: COUNT of them (push 3; quick 1, the first of push's), drawn
-# from the commit, so each push tries new ones and a failure replays (NRESE_FUZZ_SEED=<seed>). The
-# fuzz campaign runs many more.
-run_seeds() {
-  local count=$1 n seeds="" head
-  shift
-  # The first six hex digits of the full id: an abbreviation (--short) grows where another object
-  # shares the prefix, so the same commit would draw other seeds on another host (stable_seeds_at
-  # reads this line).
-  head=$(git rev-parse HEAD) || return 2
-  local base=$(( 16#${head:0:6} % 100000 + 1000 ))
-  for ((n = 0; n < count; n++)); do seeds+=" $((base + n))"; done
-  run_targets "random tests" scripts/lib/fuzz-targets.txt "$seeds" "$@"
-}
-
-# The tests a target list names (LIST, read by its one parser, scripts/lib/target_list.py: crate:target:filter,
-# target `lib` for the unit tests) of the given crates: once for each seed of SEEDS, or once as they are for
-# none. WHAT names them in a failure. A list the parser refuses or can't read fails (2): it never selects
-# nothing. Before any seed, each line must select a test its binary runs, by the compiled inventory (nextest's
-# list; without nextest, the line's own run must run one): an ignored test, one a `cfg` leaves out, a target
-# Cargo no longer builds fail here, the line named. The list is read once, into a copy both the check and the
-# runs read: the lines checked are the lines run, whatever changes the file meanwhile.
-run_targets() {
-  local what=$1 list=$2 seeds=$3
-  shift 3
-  [ $# -gt 0 ] || return 0
-  snapshot_of "$list" || { echo "$what: the list $list is refused (can't read it)" >&2; return 2; }
-  listed_targets "$what" "$list" "$snapshot" "$seeds" "$@"
-}
-
-# A private copy of LIST, read once, at $snapshot (its own directory, the same file name). A reader runs on
-# a checkout nothing else edits; the copy keeps what a step checks and what it runs one read of the list even
-# so. It goes with the run (temps).
-snapshot_of() {
-  local dir
-  dir=$(mktemp -d) || return 2
-  temps+=("$dir")
-  snapshot=$dir/${1##*/}
-  cat -- "$1" > "$snapshot"
-}
-
-# run_targets on its copy (COPY) of the list LIST.
-listed_targets() {
-  local what=$1 list=$2 copy=$3 seeds=$4
-  shift 4
-  local -a crates=() targets=() filters=() exprs=()
-  local crate target filter memory seed binary code=0 expr out i how lines inventory ran
-  lines=$(python scripts/lib/target_list.py lines "$copy" "$@") || { echo "$what: the list $list is refused" >&2; return 2; }
-  # The parser's checked output, read here in the shell, then an end mark no list line can be: a read that
-  # failed (the loop ends early, or never starts) never reaches the mark, and the step fails having run
-  # nothing, never a pass on fewer lines than were checked.
-  local whole=""
-  while IFS=$'\t' read -r crate target filter memory; do
-    [ "$crate" != "#end" ] || { whole=1; break; }
-    [ -n "$crate" ] || continue
-    crates+=("$crate") targets+=("$target") filters+=("$filter")
-    binary=$crate
-    [ "$target" = lib ] || binary="$crate::$target"
-    exprs+=("(binary_id($binary) & test($filter))")
-  done <<< "${lines//$'\r'/}"$'\n#end'
-  [ -n "$whole" ] || { echo "$what: the list $list wasn't read whole" >&2; return 2; }
-  [ ${#exprs[@]} -gt 0 ] || return 0
-  expr=$(IFS='|'; echo "${exprs[*]}")
-  # The runner, chosen once for the whole list: the one whose inventory checked the lines is the one that
-  # runs them (a second probe could pick nextest after the inventory was skipped).
-  local runner=cargo
-  if nextest; then runner=nextest; fi
-  if [ $runner = nextest ]; then
-    inventory=$(mktemp) || return 2
-    # shellcheck disable=SC2046
-    if ! "$guarded" nextest list --locked --message-format json $(package_args "${crates[@]}") > "$inventory" \
-        || ! python scripts/lib/target_list.py runnable "$copy" --nextest "$inventory" "$@"; then
-      echo "$what: a line of $list selects no test that runs (above), or the inventory failed"
-      rm -f -- "$inventory"
-      return 1
-    fi
-    rm -f -- "$inventory"
+  own=$(crates_naming "$word") || return 2
+  if [ $# -gt 0 ] && ! own=$(grep -Fxf <(printf '%s\n' "$@") <<< "$own"); then
+    echo "no test named $word* in $*"
+    return 0
   fi
-  for seed in ${seeds:-none}; do
-    local -a with=()
-    how=""
-    [ "$seed" = none ] || { with=("NRESE_FUZZ_SEED=$seed"); how="NRESE_FUZZ_SEED=$seed "; }
-    if [ $runner = nextest ]; then
-      # The pinned nextest asked again right before each run: another version there now ends the run with
-      # 3, no verdict (nextest()); one gone since the inventory fails the list, never a run by cargo test.
-      nextest || { echo "$what: cargo-nextest is gone since it checked $list" >&2; return 2; }
-      # One run per seed: every listed test of every given crate in parallel.
-      # shellcheck disable=SC2046
-      if ! out=$(env "${with[@]}" "$guarded" nextest run --locked --no-fail-fast \
-          $(package_args "${crates[@]}") -E "$expr" 2>&1); then
-        echo "$what fail${how:+ with ${how% }}:"
-        printf '%s\n' "$out" | grep -E '^ +FAIL|panicked at' -A1 | grep -v '^--' | sort -u | head -20
-        code=1
-      fi
-      continue
-    fi
-    for i in "${!crates[@]}"; do
-      local kind=(--test "${targets[i]}")
-      [ "${targets[i]}" = lib ] && kind=(--lib)
-      # shellcheck disable=SC2086
-      if ! out=$(env "${with[@]}" "$guarded" test --locked -q -p "${crates[i]}" "${kind[@]}" -- ${filters[i]} 2>&1); then
-        echo "$what fail: ${how}cargo test -p ${crates[i]} ${kind[*]} -- ${filters[i]}"
-        code=1
-        continue
-      fi
-      # libtest's count of the tests it ran (passed and failed; an ignored one didn't run). Only a count
-      # that was read and is above zero passes: a count that couldn't be read fails as none.
-      ran=$(printf '%s\n' "$out" | sed -n 's/^test result: [a-zA-Z]*\. \([0-9]*\) passed; \([0-9]*\) failed.*/\1 \2/p' \
-        | awk '{ n += $1 + $2 } END { print n + 0 }') || ran=""
-      if ! [[ "$ran" =~ ^[0-9]+$ ]] || [ "$ran" -eq 0 ]; then
-        echo "$what fail: ${list}: ${crates[i]}:${targets[i]}:${filters[i]} ran no test, or its count couldn't be read (${how}none listed, or each ignored or left out of the build)"
-        code=1
-      fi
-    done
+  # shellcheck disable=SC2086
+  run_tests --empty fail --named "$word" $own
+}
+# The random tests (seeded_*) of the given crates, or of every crate, once with each of SEEDS.
+seeded() {
+  local seeds=$1 seed code=0
+  shift
+  [ -n "$seeds" ] || { echo "random tests: no seeds drawn" >&2; return 2; }
+  for seed in $seeds; do
+    echo "--- NRESE_FUZZ_SEED=$seed"
+    NRESE_FUZZ_SEED=$seed NEXTEST_STATUS_LEVEL=slow named_tests seeded_ "$@" || code=1
   done
   return $code
 }
-
-# The crates whose state-explorer targets (LIST: quick's copy of scripts/lib/explorer-targets.txt, which
-# its run then reads too) a change of the given crates runs: each listed crate that is one of them or
-# depends on one (dependents_of). Fails (2) where the list is refused (its one parser,
-# scripts/lib/target_list.py) or the dependents can't be told.
-explorer_crates() {
-  local list=$1 dependents lines
+# With COUNT more seeds than the one they run with otherwise, the same for every commit (push 3; quick 1, the first of
+# push's; the nightly push's 3 for every crate). A new seed can happen on an old fault of the line and stop a sound
+# change (in 14 days to 24 Dec 2026 the seeds step alone stopped three gates of 324, each so), so new seeds are the
+# nightly's (fresh_seeds) and a sweep's (`check.sh seeds`).
+run_seeds() {
+  local count=$1
   shift
-  local -a listed=()
-  lines=$(python scripts/lib/target_list.py lines "$list") || { echo "the list $list is refused" >&2; return 2; }
-  mapfile -t listed < <(printf '%s\n' "$lines" | cut -f1 | grep . | sort -u)
-  [ ${#listed[@]} -gt 0 ] || return 0
+  seeded "$(seq -s ' ' 1000 $((999 + count)))" "$@"
+}
+# With COUNT new seeds, drawn from the commit and the run's day (NRESE_GATE_DAY, its submitter's: a confirming run on
+# another host draws the same), clear of the fixed ones and 1,000 apart, as a test may take its seed as the start of a
+# range: the nightly's. One that fails has found a fault. The next commit's run draws others, so the finding is kept
+# by hand that day: the fault mended, or its witness put into scripts/lib/known-faults.tsv.
+fresh_seeds() {
+  local count=$1 first
+  shift
+  first=$(git rev-parse HEAD) && first=$(printf '%s %s' "$first" "${NRESE_GATE_DAY:-$(date -u +%F)}" | sha256sum)
+  [[ $first =~ ^[0-9a-f]{6} ]] || { echo "random tests: no new seeds drawn" >&2; return 2; }
+  first=$((1000000 + 16#${first:0:6}))
+  seeded "$(seq -s ' ' $first 1000 $((first + 1000 * (count - 1))))" "$@"
+}
+
+# The walk of the store's session states (crates/nrese-store/src/session_step_tests.rs) for a change of a crate the
+# store depends on: quick runs no other test of a dependent. A change of the store has run it with the store's tests.
+explorer() {
+  local dependents
   dependents=$(dependents_of "$@") || return 2
-  printf '%s\n' "$@" "$dependents" | sort -u | grep -Fx -f <(printf '%s\n' "${listed[@]}")
-  return 0
+  ! grep -qx nrese-store <<< "$dependents" || run_tests --empty fail --named session_step_tests:: nrese-store
 }
 
-# The tests that read files outside their own crate (scripts/lib/source-scans.txt), every one on every run,
-# whatever crates changed: the crate selection follows a crate's own files and what it depends on, never what its
-# tests read (20 Dec 2026: a store change broke nrese-engine's scan of the store's sources, and the store's push
-# tier ran no engine test). Their measured cost is in the list's header. A list refused or unreadable fails the
-# step.
-source_scans() {
-  if snapshot_of scripts/lib/source-scans.txt; then
-    step "source scans" listed_targets "source scans" scripts/lib/source-scans.txt "$snapshot" ""
-  else
-    step "source scans" false
-  fi
-}
-
-# The given crates with probes: a `probes` module in their `it` test binary (tests/it/probes/ or
-# tests/it/probes.rs), where a reviewer's probe that found a fault is filed as the crate's test. A
-# crate at any depth under crates/, as crates_of finds them.
-probe_crates() {
-  local manifest dir name
-  while IFS= read -r manifest; do
-    dir=${manifest%/Cargo.toml}
-    [ -d "$dir/tests/it/probes" ] || [ -f "$dir/tests/it/probes.rs" ] || continue
-    name=$(sed -n 's/^name = "\(.*\)"/\1/p' "$manifest" | head -1)
-    printf '%s\n' "$@" | grep -qFx -- "$name" && echo "$name"
-  done < <(find crates -name Cargo.toml)
-  return 0
-}
+# The tests that read files outside their own crate (checkout_*), every one on every run, whatever crates changed: the
+# crate selection follows a crate's own files and what it depends on, never what its tests read (20 Dec 2026: a store
+# change broke nrese-engine's scan of the store's sources, and the store's push tier ran no engine test). Measured
+# that day: 6 s with nothing they read changed, 57 s after a store change's push of 517 s.
+source_scans() { step "source scans" named_tests checkout_; }
 
 # The W3C suites' data, required unless NRESE_W3C_OPTIONAL (the release gate's first W3C part,
 # 13 Oct 2026, skipped every suite for want of it and passed).
@@ -631,10 +476,11 @@ w3c_data() {
   fi
 }
 
-# A private bench host's names (the overlay NRESE_BENCH_PRIVATE names, benches/hosts.toml's header) are
-# refused where they would be published: by the commit tier for the staged change, and on the pusher's machine
-# for the commits a push publishes, before the fleet's tier, whose remembered pass knows neither the overlay
-# nor the messages (scripts/lib/private_terms.py). With no overlay there is nothing to check and nothing is read.
+# A private bench host's names (the overlay NRESE_BENCH_PRIVATE names, benches/hosts.toml's header) are refused where
+# they would be published, and so are new marks of internal records: by the commit tier for the staged change, and on
+# the submitting machine for the commits of a quick check and those a push publishes, before the fleet's tier, whose
+# remembered pass knows neither the overlay nor the messages (scripts/lib/private_terms.py). With no overlay there is
+# nothing to check and nothing is read.
 private_terms() {
   if [ -z "${NRESE_BENCH_PRIVATE:-}" ]; then
     echo "private terms: no overlay configured (NRESE_BENCH_PRIVATE), nothing to check"
@@ -671,10 +517,34 @@ side_steps() {
   if printf '%s\n' "${files[@]}" | grep -qE '^apps/nrese-console/'; then
     console
   fi
+  if printf '%s\n' "${files[@]}" | grep -qE "$OVER_RELEASE"; then
+    step "counting programs over the release" bash scripts/lib/over-release.sh
+  fi
 }
+# What can break the counting programs' build over the release: their own files, the release they name and this
+# tree's build settings, which the count lays over it. Never a crate's or the toolchain's: the release has its own.
+OVER_RELEASE='^(crates/nrese-store/examples/perf_lab/|benches/count/(src/|Cargo\.toml$|night\.toml$)|\.cargo/|scripts/lib/over-release\.sh$)'
+# The Windows part's build and clippy, cargo's arguments given. A compiler that runs out of memory (its own words, the
+# linker's, or Windows' for a full paging file; never a line of source it quotes) tells of the host or the job's memory
+# cap, not of the tree: cargo goes on once more, with half the compiler jobs; out of memory again, 75. Not the doc
+# tests, whose output is also the tests' own.
+windows_compile() {
+  local jobs=${CARGO_BUILD_JOBS:-4} log=$FLEET_OUT/$1.log code
+  for jobs in "$jobs" $((jobs > 1 ? jobs / 2 : 1)); do
+    CARGO_BUILD_JOBS=$jobs "$guarded" "$@" > "$log" 2>&1
+    code=$?
+    cat "$log"
+    [ $code -ne 0 ] && [ $code -ne 75 ] && grep -qE "$OUT_OF_MEMORY" "$log" || return $code
+    echo "the compiler ran out of memory with $jobs compiler jobs"
+  done
+  return 75
+}
+OUT_OF_MEMORY='^memory allocation of [0-9]+ bytes failed|^(rustc-)?LLVM ERROR: out of memory|^[^|]*(fatal error LNK1102|os error 1455)'
 # The suite contracts of the given module names, the crate scan (crate_scan) its own step: every
-# contract when none is given, none for `none` (benches/suite/tests/contracts.py select's answers).
+# contract when none is given, none for `none` (benches/suite/tests/contracts.py select's answers). As many test
+# classes at a time as a gate's job tells its Rust tests; one by one elsewhere.
 suite_contracts() {
+  local -x SUITE_BESIDE=${NEXTEST_TEST_THREADS:-1}
   local name
   local -a rest=()
   if [ $# -eq 0 ]; then
@@ -725,7 +595,10 @@ guards() {
   if printf '%s\n' "${files[@]}" | grep -qE '^"?(crates/nrese-(engine|exec|vector)/src/|scripts/check-lock-span\.py$)'; then
     step "lock span" python scripts/check-lock-span.py
   fi
-  if printf '%s\n' "${files[@]}" | grep -qE '(^|/)Cargo\.(toml|lock)$'; then
+  # What Cargo resolves a lock file from: the manifests, the toolchain and Cargo's settings, never a source; and
+  # the two checks themselves.
+  if printf '%s\n' "${files[@]}" | grep -qE \
+      '(^|/)Cargo\.(toml|lock)$|^(rust-toolchain|\.cargo/config)(\.toml)?$|^scripts/check-(locks|features)\.sh$'; then
     step locks bash scripts/check-locks.sh
     # No test-only feature in a product build (scripts/check-features.sh, DUR-4).
     step features bash scripts/check-features.sh
@@ -741,6 +614,9 @@ guards() {
   if printf '%s\n' "${files[@]}" | grep -qE '^(benches|scripts)/'; then
     step names bash scripts/check-names.sh
   fi
+  # The paths the documents name, in all of them on every change: a file that goes or moves breaks a document
+  # the change doesn't touch (scripts/check-doc-paths.py).
+  step "document paths" python scripts/check-doc-paths.py
 }
 # No run of spaces inside a product string: a string continued on the next line without its `\`
 # keeps that line's indentation, and the message reaches its reader with it.
@@ -757,6 +633,7 @@ harness() {
 # keeps an earlier tree's), and a host that can't install them fails that step by
 # name; the console is never passed unchecked (benches/suite/tests/test_console_step.py).
 console() {
+  echo "console: node $(node --version 2> /dev/null || echo none), npm at $(type -P npm || echo none)"
   step "console dependencies" npm --prefix apps/nrese-console ci --no-audit --no-fund
   [ "${results[-1]%% *}" = 0 ] || return 0
   step "console typecheck" npm --prefix apps/nrese-console run typecheck
@@ -872,7 +749,7 @@ exec_changed() {
 # fails: an empty list would gate nothing. A rename is listed by both its names (what was read
 # from where it left changed too), and a path as it is, not quoted (gate_files).
 
-gate_files() { git -c core.quotePath=false "$@"; }
+gate_files() { GIT_NO_REPLACE_OBJECTS=1 git -c core.quotePath=false "$@"; }
 changed_files() {
   if [ "$1" = commit ] && git rev-parse -q --verify MERGE_HEAD > /dev/null; then
     comm -12 <(gate_files diff --no-renames --name-only --cached HEAD | sort) \
@@ -898,7 +775,14 @@ if [ "$mode" = push ] && [ -z "${NRESE_ON_BUILD_HOST:-}" ]; then
   [ -n "$push_base" ] || { echo "no base for the push range: no upstream, and no origin/refactor/engine-v2" >&2; exit 2; }
   # What this push publishes, checked here on every push before the fleet's tier, whose remembered pass
   # knows neither the overlay nor the messages (private_terms): the range's commits and the branch.
-  private_terms push "$push_base" "$push_commit" "${NRESE_PUSH_REF:-}" || exit $?
+  # To main on the project's own repository, less what its refactor/engine-v2 shows now; no answer, nothing less.
+  shown=""
+  if [ "${NRESE_PUSH_REF:-}" = refs/heads/main ]; then
+    # shellcheck source=lib/gate-key.sh
+    . scripts/lib/gate-key.sh
+    shown=$(own_repository "${NRESE_PUSH_REMOTE:-}" && engine_v2_at "$NRESE_PUSH_REMOTE") || shown=unknown
+  fi
+  private_terms push "$push_base" "$push_commit" "${NRESE_PUSH_REF:-}" ${shown:+"$shown"} || exit $?
   # A measurement commit (refs/measure/*, benches/PROTOCOL.md §5) is a commit on an old side's tree,
   # which this tier isn't for: its one check is the measurement rule against the declared sides, the
   # side on a branch of the remote the push goes to (NRESE_PUSH_REMOTE, from the hook).
@@ -908,6 +792,16 @@ if [ "$mode" = push ] && [ -z "${NRESE_ON_BUILD_HOST:-}" ]; then
     exit $?
   fi
   ratchet || exit $?
+  # A package that took in the line since its published head: its files are what it changes against the line, as
+  # for its tier by hand and a landing on that line, not the line's too. The files only: the names check above
+  # read the whole range. Never a push that lands or goes to main (may_borrow), and only where the remote the
+  # push goes to tells its line; the commits as stored, no replace ref or graft.
+  if may_borrow "${NRESE_PUSH_REF:-}" && line=$(engine_v2_at "${NRESE_PUSH_REMOTE:-}") \
+    && left=$(export GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null
+      left=$(git merge-base "$push_commit" "$line" 2> /dev/null) \
+        && [ -n "$(git rev-list -1 "$left" --not "$push_base" 2> /dev/null)" ] && echo "$left"); then
+    push_base=$left
+  fi
 fi
 # The quick check checks one commit too (NRESE_PUSH_COMMIT, else HEAD), on its branch's files: from
 # NRESE_PUSH_BASE, else from where it left origin's refactor/engine-v2, never from its upstream: a
@@ -917,6 +811,11 @@ if [ "$mode" = quick ] && [ -z "${NRESE_ON_BUILD_HOST:-}" ]; then
     || { echo "no commit ${NRESE_PUSH_COMMIT:-HEAD} to check" >&2; exit 2; }
   push_base=${NRESE_PUSH_BASE:-$(git merge-base "$push_commit" refs/remotes/origin/refactor/engine-v2 2> /dev/null)}
   [ -n "$push_base" ] || { echo "no base for the branch: no origin/refactor/engine-v2 (fetch it)" >&2; exit 2; }
+  git merge-base --is-ancestor refs/remotes/origin/refactor/engine-v2 "$push_commit" 2> /dev/null \
+    || echo "=== quick: origin's refactor/engine-v2 isn't merged into $(git rev-parse --short "$push_commit"): not the check to file it with"
+  # What the landing would refuse to publish is told now, before a review and a job.
+  private_terms quick "$push_base" "$push_commit" \
+    "$([ "$push_commit" != "$(git rev-parse HEAD)" ] || git symbolic-ref -q HEAD)" || exit $?
   ratchet || exit $?
   # Its job runs the commit's own gate-job.sh: one from before its quick mode (its entries under the
   # cache's quick/, out of every older sweep) would run push's in its place, or have them swept.
@@ -973,9 +872,8 @@ if [[ $mode =~ ^(windows|stack|push|quick|nightly)$ ]] && [ -z "${NRESE_ON_BUILD
   list_hash=$(git hash-object "$list")
   identity=$(gate_identity "$push_commit") || { echo "the gate can't name its toolchain and flags (above): no $mode pass" >&2; exit 2; }
   # The Windows part's pass belongs to the commit's inputs, not its tree: a later commit with the
-  # same inputs carries it (scripts/lib/gate-key.sh windows_inputs). Either record names the commit
-  # first.
-  keyed=$tree on="$push_commit "
+  # same inputs carries it (scripts/lib/gate-key.sh windows_inputs).
+  keyed=$tree
   if [ "$mode" = windows ]; then
     keyed=inputs-$(windows_inputs "$push_commit") || { echo "no inputs of $push_commit to key its pass" >&2; exit 2; }
   fi
@@ -991,9 +889,11 @@ if [[ $mode =~ ^(windows|stack|push|quick|nightly)$ ]] && [ -z "${NRESE_ON_BUILD
   # A nightly pass is its day's (UTC): the advisories it reads change with no change of ours, so a later
   # day's nightly of the same tree runs again and reads them (advisories_reported); the same day's carries.
   day=""
-  [ "$mode" != nightly ] || day=" day=$(date -u +%F)"
+  # Its job is told the day (fleet-gate.sh), so a run that ends after midnight, or its confirmation, is that day's.
+  [ "$mode" != nightly ] || { export NRESE_GATE_DAY=$(date -u +%F); day=" day=$NRESE_GATE_DAY"; }
   key=$(gate_key "$mode" "$keyed" "$list_hash" "$identity$day")
-  # A Windows pass that ran every suite contract (its list empty) stands for any selection of them.
+  # A pass recorded here is taken without asking the fleet, so it stays in force when a later rerun of the
+  # same gate fails. A Windows pass that ran every suite contract (its list empty) stands for any selection.
   if record=$(gate_pass "$key") || { [ "$mode" = windows ] && [ -s "$list" ] \
       && record=$(gate_pass "$(gate_key "$mode" "$keyed" "$(git hash-object --stdin < /dev/null)" "$identity")"); }; then
     if [ "$mode" = windows ]; then
@@ -1005,29 +905,34 @@ if [[ $mode =~ ^(windows|stack|push|quick|nightly)$ ]] && [ -z "${NRESE_ON_BUILD
   fi
   # A pass of this commit on more files covers these when its other files reach no crate: its
   # workspace builds, lints and tests were these files' own, and the other files only added steps
-  # (scripts/lib/gate-key.sh gate_covering, reaches_no_crate above), and its runner's seeds are the
-  # same on every host (stable_seeds_at).
-  if [ "$mode" = push ] && stable_seeds_at "$push_commit" && record=$(gate_covering "$mode" "$keyed" "$list" "$identity" "$push_commit" reaches_no_crate); then
+  # (scripts/lib/gate-key.sh gate_covering, reaches_no_crate above).
+  if [ "$mode" = push ] && record=$(gate_covering "$mode" "$keyed" "$list" "$identity" "$push_commit" reaches_no_crate); then
     echo "=== $mode: $(git rev-parse --short "$push_commit") passed on the fleet before (this commit, these files and others reaching no crate)"
     exit 0
   fi
   bash scripts/lib/fleet-gate.sh "$mode" "$list" "$tree" "$list_hash" "$identity" "$where" "$push_commit" "${push_base:-}"
   case $? in
-    0) [ "$mode" != push ] || gate_list_keep "$list" "$list_hash"
-       gate_record "$key" "$on$(cat "$where")"; exit 0 ;;
+    0) { IFS= read -r ran && IFS= read -r on; } < "$where" && [ -n "$ran" ] && [ -n "$on" ] \
+         || { echo "where the gate ran can't be read whole: no $mode pass" >&2; exit 75; }
+       [ "$mode" != push ] || gate_list_keep "$list" "$list_hash"
+       [[ $ran != *" lane=borrowed"* ]] || key="$key borrowed"  # marked (scripts/lib/gate-key.sh)
+       gate_record "$key" "$on $ran"; exit 0 ;;  # the commit it ran on, which may be another of this tree
     1) exit 1 ;;
     *) echo "no fleet verdict for $(git rev-parse --short "$push_commit") (tree $tree): no $mode pass; the $mode" \
          "tier runs on the fleet only" >&2
+       # What to do next, where the gate knows it (fleet-gate.sh elsewhere), as the last line.
+       cat "$where" >&2
        exit 75 ;;
   esac
 fi
 
 # The commit tier runs here, always: it builds nothing, so no build host or guard applies to it.
+# A sweep (seeds) runs where it is called too: it names its crates, and no pass stands for its range.
 # For the other tiers this machine selects the changed files. With a build host
 # (scripts/lib/remote.sh), the host runs every step on a snapshot of this working tree; without
 # one, or with NRESE_BUILD_HOST=local, this script runs them here. Either way a passed tier is
 # remembered.
-if [ "$mode" != commit ] && [ -z "${NRESE_ON_BUILD_HOST:-}" ]; then
+if [ "$mode" != commit ] && [ "$mode" != seeds ] && [ -z "${NRESE_ON_BUILD_HOST:-}" ]; then
   build_host=${NRESE_BUILD_HOST:-$(git config --get nrese.buildHost)}
   # A machine's guard marks it busy (low memory or disk); then a local build goes to the build host.
   if [ "$build_host" = local ] && [ -f "${NRESE_GUARD_BUSY:-$HOME/owlrs-guard/BUSY}" ]; then
@@ -1058,7 +963,7 @@ fi
 
 case "$mode" in
   commit)
-    # Checks of a few seconds, with no build: rustfmt, and for the files changed against HEAD
+    # Checks of a few seconds, with no build, for the files changed against HEAD: their crates' format,
     # their lock files, Docker names and the bench harness's format. The compile, the lints and
     # the tests run on the fleet before anything lands: the push tier for the pushed commit's exact
     # tree, the merge check's Windows part for its Windows inputs (scripts/lib/gate-key.sh
@@ -1067,7 +972,7 @@ case "$mode" in
     step "private terms" private_terms commit
     # A refusal ends the tier: a later step's output (rustfmt's diff) could show the line it refused.
     [ "${results[-1]%% *}" = 0 ] || exit "${results[-1]%% *}"
-    step fmt cargo fmt --all --check
+    step fmt fmt_changed "${files[@]}"
     step "message strings" message_strings
     if printf '%s\n' "${files[@]}" | grep -qE '(^|/)Cargo\.(toml|lock)$'; then
       step locks bash scripts/check-locks.sh
@@ -1094,6 +999,7 @@ case "$mode" in
       { echo "check.sh push: the gate's file list ($NRESE_FILES_FROM) can't be read: not run" >&2; exit 2; }
     mapfile -t files < <(printf '%s' "$list_text")
     mapfile -t changed < <(changed_crates "${files[@]}")
+    crates_told || exit 2
     mapfile -t dependents < <([ ${#changed[@]} -gt 0 ] && dependents_of "${changed[@]}")
     echo "=== changed: ${changed[*]:-none}; depending on them: ${dependents[*]:-none}"
     step fmt cargo fmt --all --check
@@ -1102,11 +1008,12 @@ case "$mode" in
       # dependent is compiling against the new API, and the dependents' tests are built and run,
       # which checks every target of theirs.
       step clippy lint "${changed[@]}"
+      # Quick's step on the landed tree: a package's own quick may be older than the step, and two packages can
+      # break a link together.
+      step docs "$guarded" doc --locked --workspace --no-deps
       w3c_data
-      step test run_tests "${changed[@]}" "${dependents[@]}" -- "${dependents[@]}"
+      step test run_tests --empty none-there "${changed[@]}" "${dependents[@]}" -- "${dependents[@]}"
       step seeds run_seeds 3 "${changed[@]}"
-      step locks bash scripts/check-locks.sh
-      step features bash scripts/check-features.sh
       step "crates alone" crates_alone "${changed[@]}" "${dependents[@]}"
     fi
     # nrese-exec's unsafe primitives under Miri (scripts/miri.sh), and its doc tests: the
@@ -1120,53 +1027,41 @@ case "$mode" in
     side_steps "${files[@]}"
     ;;
   quick)
-    # The push tier's own steps on the gate's file list, fewer (the header): what finds a mechanical
-    # fault of the changed crates in minutes. Not the dependents' tests, the changed crates' other
-    # integration tests, Miri, the W3C suites, the bench harness or the console. The suite contracts
-    # the files reach, by push's rule (reached_contracts): a change to the gate's own scripts is checked
-    # before review.
+    # The push tier's own steps on the gate's file list, fewer, but clippy over the whole
+    # workspace: a package's one job before it is filed; its landing's push tier runs the rest: the
+    # dependents' tests, each dependent compiled alone, Miri.
     if [ -z "${NRESE_FILES_FROM:-}" ]; then
       echo "check.sh quick on a build host needs the gate's file list (NRESE_FILES_FROM): not run" >&2
       exit 2
     fi
     mapfile -t files < "$NRESE_FILES_FROM"
     mapfile -t changed < <(changed_crates "${files[@]}")
+    crates_told || exit 2
     echo "=== changed: ${changed[*]:-none}"
     step fmt cargo fmt --all --check
     step "message strings" message_strings
-    # A crate without unit tests or probes passes those steps (nothing selected); a build or test
-    # failure fails them.
+    # Changed crates that hold no test pass that step; a build or test failure fails it.
     if [ ${#changed[@]} -gt 0 ]; then
-      step clippy lint "${changed[@]}"
-      step "unit tests" run_tests --empty pass --lib "${changed[@]}"
-      mapfile -t probed < <(probe_crates "${changed[@]}")
-      [ ${#probed[@]} -eq 0 ] || step probes run_tests --empty pass --in it probes:: "${probed[@]}"
+      step clippy "$guarded" clippy --locked --workspace --all-targets
+      # The whole workspace, as clippy: a link breaks in the crate that points at the changed one.
+      step docs "$guarded" doc --locked --workspace --no-deps
+      w3c_data
+      step test run_tests --empty none-there "${changed[@]}"
     fi
-    # The committed generated views against the code that generates them (nrese-server's
-    # generated_views_tests.rs): always, as a changed document can drift as well as the code; and
-    # failing where that test is gone.
-    step "generated views" run_tests --empty fail --in it generated_views nrese-server
     if [ ${#changed[@]} -gt 0 ]; then
       step seeds run_seeds 1 "${changed[@]}"
-      # One read of the explorer list: the crates found and the lines run come from the same copy.
-      if ! snapshot_of scripts/lib/explorer-targets.txt || ! found=$(explorer_crates "$snapshot" "${changed[@]}"); then
-        step explorer false  # its targets couldn't be told (above): never a pass that ran none
-      elif [ -n "$found" ]; then
-        mapfile -t explored <<< "$found"
-        step explorer listed_targets "explorer tests" scripts/lib/explorer-targets.txt "$snapshot" "" "${explored[@]}"
-      fi
-      # Push's checks that build no test, on every crate change as push has them: the lock files, the
-      # test-only features, and each changed crate compiled on its own (push's dependents are built by
-      # its test step, which quick doesn't run).
-      step locks bash scripts/check-locks.sh
-      step features bash scripts/check-features.sh
+      step explorer explorer "${changed[@]}"
+      # Each changed crate compiled on its own, as push has it (push's dependents are built by its test
+      # step, which quick doesn't run).
       step "crates alone" crates_alone "${changed[@]}"
+    fi
+    # Its compile-fail rows, which no other step here runs.
+    if exec_changed "${files[@]}"; then
+      step "doc tests (nrese-exec)" "$guarded" test --locked --doc -p nrese-exec
     fi
     if deny_reached "${files[@]}"; then deny_steps; fi
     source_scans
-    guards "${files[@]}"
-    mapfile -t reached < <(printf '%s\n' "${files[@]}" | reached_contracts)
-    suite_contracts "${reached[@]}"
+    side_steps "${files[@]}"
     ;;
   windows)
     # Inside its fleet job only, which readies the Windows host (scripts/lib/windows-job.sh).
@@ -1174,10 +1069,10 @@ case "$mode" in
     mapfile -t everything < <(workspace_packages)
     [ ${#everything[@]} -gt 0 ] || { echo "no workspace packages found" >&2; exit 2; }
     w3c_data
-    step build "$guarded" build --locked --workspace --all-targets
+    step build windows_compile build --locked --workspace --all-targets
     # Lints of the code only Windows compiles (cfg(windows)), which no Linux tier sees: the push
     # tier lints the changed crates on Linux alone (PR #68).
-    step clippy "$guarded" clippy --locked --workspace --all-targets
+    step clippy windows_compile clippy --locked --workspace --all-targets
     step test run_tests "${everything[@]}"
     step "doc tests" "$guarded" test --locked --workspace --doc --no-fail-fast
     # The suite contracts its range reaches, as its gate sent them (NRESE_CONTRACTS, from
@@ -1206,6 +1101,11 @@ case "$mode" in
     # - count past 64 bits: a COUNT past 2^64 (the n³ statements of 2.7 M equal identities) fails as
     #   the engine's range limit and never answers a wrapped number (nrese-sparql's
     #   a_count_past_64_bits_fails_as_a_range_limit, #[ignore]d for its size: alone, by its exact name).
+    # - fixed seeds: push's three (run_seeds), for every crate: push runs them for the changed crates only, so
+    #   a change that breaks another crate's random test at one of them is found here, not by the next change
+    #   to that crate.
+    # - fresh seeds: ten new seeds of every random test (fresh_seeds), so an old fault of the line is found
+    #   here, where it stops nobody's landing.
     # - stack guard: the product's routes at the deepest nesting the parser accepts, and each shape's
     #   stack within its allowance (stack_guard), in the release profile, one build and then each test
     #   alone by its exact name; a red guard names each shape over its allowance in the summary.
@@ -1214,6 +1114,7 @@ case "$mode" in
     # - receipt: one outcome per test of the inventory, each step's selection whole: no test it
     #   selected without an outcome, none with two, none outside the inventory; a known open fault
     #   that fails counted and named apart, one that passes red.
+    # - docs: the workspace's, without a warning, as in quick and push, which build none where no crate changed.
     # - crate scan and suite contracts: every contract of the suite, unselected (suite_contracts with no
     #   names). Push, quick and the Windows gate run only those a change reaches, so this is where every
     #   tree the nightly runs gets them whole (a tree it passed before is carried, as for its other
@@ -1232,9 +1133,12 @@ case "$mode" in
     step "test (full forms)" reported full-forms run_tests "${everything[@]}"
     count=equality_answer_tests::a_count_past_64_bits_fails_as_a_range_limit
     step "count past 64 bits" reported count ignored_test nrese-sparql it "$count"
+    step "fixed seeds" run_seeds 3 "${everything[@]}"
+    step "fresh seeds" fresh_seeds 10 "${everything[@]}"
     stack_guard reported
     stack=()
     for name in "${stack_tests[@]}"; do stack+=("stack-$name=exact:nrese-server::it/query_threads_tests::$name"); done
+    step docs "$guarded" doc --locked --workspace --no-deps
     known=()
     if grep -q '^[^#]' scripts/lib/known-faults.tsv; then
       step "known open faults" reported known known_faults
@@ -1251,6 +1155,7 @@ case "$mode" in
     # nightly submits it; its references run in Docker, which the gate's job never reaches): the store's
     # owl2-dl answers against HermiT and Openllet (benches/reasoning/dl/outside.sh, its planted faults
     # first) on generated OWL 2 DL, in two blocks, each run to its end; the last step judges both:
+    # - outside build: the test binary, as outside.sh builds it, so its own build finds nothing left to do.
     # - outside (fixed seeds): seeds 0..1999, the same every night.
     # - outside (fresh seeds): 1,000 more, from the commit and the day, clear of 0..4999.
     # - outside counts (scripts/lib/outside-counts.py): each block's cases compared and dropped by reason.
@@ -1261,12 +1166,14 @@ case "$mode" in
     #   counted: a key over a property that isn't simple (outside the references' OWL 2 DL), cases where
     #   the references split, on a row or a key control (neither is an oracle then), or give no answer,
     #   writes the store declines as undecided.
-    # Budget, each block its own end, their cleanup included, or it fails: the fixed block within 30
-    # minutes of the start, the fresh block within 45. Measured over the fourteen runs of 3 to 7 Dec 2026
-    # on its host: the fixed block, a cold release build included, 741 to 1,175 s, 1,345 s under a
-    # presence cap; the fresh block 215 to 528 s; both 995 to 1,542 s, about 1,765 s capped.
+    # Budget: the build, a cold one in release, 30 minutes in a step of its own, as a full host's slow build
+    # says nothing about the answers. From its end each block has its own, its cleanup included, or it fails:
+    # the fixed block within 30 minutes, the fresh one within 45. Measured over the fourteen runs of 23 to 26 Dec
+    # 2026 on its host: the build 371 to 979 s; the fixed block after it 502 to 864 s in the eleven that ended,
+    # while three were cut 783 to 869 s after a build of 14 to 16 minutes.
     out=${FLEET_OUT:-$(mktemp -d)}/outside
     mkdir -p "$out" || exit 2
+    step "outside build" timeout --kill-after=20 1800 cargo test --locked --release -p nrese-store --test it --no-run
     began=$SECONDS
     first=$(printf '%s %s' "$(git rev-parse HEAD)" "$(date -u +%F)" | sha256sum | cut -c1-6)
     first=$((5000 + 1000 * (16#$first % 1000000)))
@@ -1287,28 +1194,24 @@ case "$mode" in
     step features bash scripts/check-features.sh
     suite_contracts
     step names bash scripts/check-names.sh
+    step "document paths" python scripts/check-doc-paths.py
     step "cargo-deny version" deny_version
     step deny cargo deny --all-features check
     step "deny (bench harness)" cargo deny --manifest-path benches/nrese-bench-harness/Cargo.toml \
       --config deny.toml --all-features check
     console
     ;;
+  seeds)
+    [[ "${2:-} ${3:-}" =~ ^[0-9]+\ [1-9][0-9]*$ ]] || { echo "usage: scripts/check.sh seeds FIRST COUNT [CRATE...]" >&2; exit 2; }
+    for name in "${@:4}"; do
+      crates_naming seeded_ | grep -qxF "$name" || { echo "no crate $name with a test named seeded_*" >&2; exit 2; }
+    done
+    step seeds seeded "$(seq -s ' ' "$2" $(($2 + $3 - 1)))" "${@:4}"
+    ;;
   *)
-    echo "usage: scripts/check.sh commit|push|quick|windows [COMMIT]|stack [COMMIT]|nightly [COMMIT]|nightly-outside|all" >&2
+    echo "usage: scripts/check.sh commit|push|quick|windows [COMMIT]|stack [COMMIT]|nightly [COMMIT]|nightly-outside|seeds FIRST COUNT [CRATE...]|all" >&2
     exit 2
     ;;
 esac
 
-echo
-echo "=== summary"
-failed=0
-for result in "${results[@]}"; do
-  echo "  $result"
-  case ${result%% *} in
-    0) ;;
-    75) failed=75 ;;
-    *) [ $failed -eq 75 ] || failed=1 ;;
-  esac
-done
-[ $failed -ne 75 ] || echo "the PC's guard held or stopped a build (exit 75): no verdict, not the tree's failure"
-exit $failed
+summary

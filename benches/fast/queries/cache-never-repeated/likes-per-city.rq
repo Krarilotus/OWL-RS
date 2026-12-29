@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT ?c (COUNT(*) AS ?n) WHERE { ?p e:likes ?u . ?u e:city ?c } GROUP BY ?c ORDER BY DESC(?n) ?c LIMIT 10

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::support::in_memory_store_config;
 use nrese_reasoner::rulesets::Ruleset;
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::{
     ReadContext, ReadScope, SparqlQueryRequest, SparqlUpdateRequest, StatementPattern, StoreService,
 };
@@ -31,8 +31,11 @@ fn store() -> StoreService {
 
 fn reader(by_support: bool) -> ReadScope {
     ReadScope::Graphs(Arc::new(GraphAccess {
-        graphs: vec![format!("{EX}open")],
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: vec![format!("{EX}open")],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: by_support,
         ..GraphAccess::default()
@@ -83,8 +86,11 @@ fn readers_see_the_inferences_their_graphs_support() {
     assert_eq!(classes(&store, &reader(false), "a"), ["<D>", "<E>", "<F>"]);
     assert_eq!(classes(&store, &reader(false), "b"), ["<D>", "<E>", "<F>"]);
     let hidden = ReadScope::Graphs(Arc::new(GraphAccess {
-        graphs: vec![format!("{EX}open")],
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: vec![format!("{EX}open")],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         ..GraphAccess::default()
     }));
     assert!(classes(&store, &hidden, "a").is_empty());
@@ -171,8 +177,11 @@ fn readers_past_the_cap_see_what_their_graphs_derive() {
     store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
     let reading = |graph: &str| {
         ReadScope::Graphs(Arc::new(GraphAccess {
-            graphs: vec![format!("{EX}{graph}")],
-            default_graph: true,
+            patterns: GraphPatterns {
+                graphs: vec![format!("{EX}{graph}")],
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
             inferred: true,
             inferred_by_support: true,
             ..GraphAccess::default()
@@ -287,7 +296,10 @@ fn an_updates_where_reads_what_its_requester_reads() {
         let writer = Requester::new(
             reader(true),
             WriteScope::Graphs(Arc::new(GraphAccess {
-                graphs: vec![format!("{EX}open")],
+                patterns: GraphPatterns {
+                    graphs: vec![format!("{EX}open")],
+                    ..GraphPatterns::default()
+                },
                 ..GraphAccess::default()
             })),
         );
@@ -379,7 +391,10 @@ fn patients(
     let writer = Requester::new(
         reader(true),
         WriteScope::Graphs(Arc::new(GraphAccess {
-            graphs: vec![format!("{EX}open")],
+            patterns: GraphPatterns {
+                graphs: vec![format!("{EX}open")],
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         })),
     );
@@ -852,8 +867,11 @@ fn a_cancelled_pending_read_fails_and_keeps_no_view() {
     );
     assert_eq!(store.support_statistics(), made);
     let other = ReadScope::Graphs(Arc::new(GraphAccess {
-        graphs: vec![format!("{EX}open"), format!("{EX}unused")],
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: vec![format!("{EX}open"), format!("{EX}unused")],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..GraphAccess::default()
@@ -901,8 +919,11 @@ fn a_cancelled_statement_read_fails_and_keeps_no_view() {
     // A reader of `open` and one more graph: its view is new.
     let new_reader = |i: usize| {
         ReadScope::Graphs(Arc::new(GraphAccess {
-            graphs: vec![format!("{EX}open"), format!("{EX}unused{i}")],
-            default_graph: true,
+            patterns: GraphPatterns {
+                graphs: vec![format!("{EX}open"), format!("{EX}unused{i}")],
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
             inferred: true,
             inferred_by_support: true,
             ..GraphAccess::default()
@@ -1054,7 +1075,7 @@ fn smallest(answered: impl Fn(usize) -> bool) -> usize {
     high
 }
 
-/// Spec: crates/nrese-store/src/support.rs (`Reading::committed`): under compact equality a
+/// Spec: crates/nrese-store/src/scopes/mod.rs (`Layer::committed`): under compact equality a
 /// reader who sees every inference is charged as before the withheld claim. Where every
 /// populated graph is its own it reads the publication itself: `true` within the smallest
 /// total query memory that answers the reader of every graph. Where it can't read a populated
@@ -1236,6 +1257,46 @@ fn a_status_before_a_read_withholds_only_a_supported_readers_and_does_no_support
     );
 }
 
+/// Spec: crates/nrese-store/src/service.rs (`status_without_dl`): before a read, a reader by
+/// support "is told `not-certified` whatever its read tells", which "says nothing of the data".
+/// So it is told the same where `ex:secret`, which it can't read, holds a triple term and a
+/// subproperty axiom that copies it into the inferences. The reader of every graph is told of
+/// the triple term, and only in that store.
+#[test]
+fn a_status_before_a_read_says_nothing_of_a_hidden_triple_term_the_rules_copy() {
+    let open = "GRAPH ex:open { ex:a ex:p ex:b }";
+    let hidden = "GRAPH ex:secret { ex:z ex:says <<( ex:a ex:p ex:b )>> . \
+                  ex:says <http://www.w3.org/2000/01/rdf-schema#subPropertyOf> ex:claims }";
+    let [alone, beside] = ["", hidden].map(|more| {
+        let store = reasoned_store(false, &format!("{open} {more}"));
+        let copied = StatementPattern {
+            predicate: Some(nrese_rdf::NamedNode::new_unchecked(format!("{EX}claims"))),
+            ..StatementPattern::default()
+        };
+        let copies = (store.statements(&ReadContext::new(ReadScope::All), &copied))
+            .unwrap()
+            .len();
+        let told = |scope| {
+            let ask = format!("PREFIX ex: <{EX}> ASK {{ ex:a ex:p ex:b }}");
+            let prepared = store
+                .prepare_query(&SparqlQueryRequest::new(ask, scope))
+                .unwrap();
+            store.status_without_dl(&prepared).map(|c| c.header())
+        };
+        let every = told(ReadScope::All).is_some_and(|s| s.contains("triple term"));
+        (copies, every, told(reader(true)))
+    });
+    println!("SEEN triple term: alone {alone:?}, beside {beside:?}");
+    let setup = |(copies, every, _): &(usize, bool, Option<String>)| (*copies, *every);
+    assert_eq!(
+        (setup(&alone), setup(&beside)),
+        ((0, false), (1, true)),
+        "the setup: the copies, and whether the reader of every graph is told of them"
+    );
+    let withheld = Some("not-certified".to_owned());
+    assert_eq!((alone.2, beside.2), (withheld.clone(), withheld));
+}
+
 /// Spec: crates/nrese-store/src/service.rs (`pin_query`): under compact equality [`reader`]
 /// reads the publication, which admits into the store's result cache, so its SELECT of the
 /// one fact in `ex:open` is pinned; read again, it keeps its row, told `not-certified`.
@@ -1382,8 +1443,11 @@ fn updated_sets_equal_fresh_ones_across_commits() {
     let narrow = reader(true);
     let reading = |graphs: &[&str]| {
         ReadScope::Graphs(Arc::new(GraphAccess {
-            graphs: graphs.iter().map(|graph| format!("{EX}{graph}")).collect(),
-            default_graph: true,
+            patterns: GraphPatterns {
+                graphs: graphs.iter().map(|graph| format!("{EX}{graph}")).collect(),
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
             inferred: true,
             inferred_by_support: true,
             ..GraphAccess::default()

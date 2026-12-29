@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::{
     DlAnswers, MutationCommand, MutationError, MutationTicket, ReadScope, Requester,
     SparqlQueryRequest, SparqlUpdateRequest, StoreError, WriteScope,
@@ -163,8 +163,11 @@ fn a_left_out_part_is_named_as_the_data_writes_it() {
 /// A reader of the default graph and `open` only.
 fn open_only() -> Arc<GraphAccess> {
     Arc::new(GraphAccess {
-        graphs: vec![format!("{EX}open")],
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: vec![format!("{EX}open")],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..GraphAccess::default()

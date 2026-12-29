@@ -3,7 +3,7 @@
 
 use nrese_owl::fuzz::Rng;
 use nrese_owl::{Diagnostic, Statement, Term, TermKind, Terms, read};
-use nrese_rdf::{BlankNode, Literal, NamedNode};
+use nrese_rdf::{BlankNode, Literal};
 
 use super::{EX, Table, XSD, load, rendered};
 
@@ -238,8 +238,7 @@ fn graph(rng: &mut Rng, table: &mut Table) -> (Vec<Statement>, bool, u64) {
             min,
             datatype,
         ] = data_restriction;
-        let zero =
-            Literal::new_typed_literal("0", NamedNode::new_unchecked(format!("{XSD}integer")));
+        let zero = Literal::new_typed_literal("0", nrese_rdf::vocab::xsd::INTEGER);
         let zero = table.id(zero.into());
         let [i, cx, rg, fl, f] = ["i", "cx", "rg", "fl", "f"].map(|x| blank(table, x));
         let facet = [[f, min, zero], [f, ty, a]][usize::from(facets == 3)];
@@ -317,13 +316,10 @@ fn shuffled(statements: &[Statement], rng: &mut Rng) -> Vec<Statement> {
 /// fails the test, which would state nothing of it; a kind whose set differs is shown by the
 /// fewest statements that still show it, in both orders.
 #[test]
-fn what_the_reader_leaves_out_is_the_same_in_every_order() {
+fn seeded_what_the_reader_leaves_out_is_the_same_in_every_order() {
     const GRAPHS: usize = 200;
     const ORDERS: usize = 6;
-    let seed: u64 = std::env::var("NRESE_FUZZ_SEED")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(0);
+    let seed = nrese_seed::seed().unwrap_or(0);
     let mut rng = Rng::new(seed ^ 0x006f_7264_6572);
     let mut table = Table::default();
     let (mut reached, mut twice, mut facets) = ([0usize; KINDS.len()], 0, [0usize; 4]);

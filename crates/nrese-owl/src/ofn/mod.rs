@@ -124,6 +124,8 @@ impl<'a> FunctionalReader<'a> {
             rules_unread: None,
             // Functional syntax has no list cells.
             list_cell_outside: None,
+            // A description there is no node.
+            described_individuals: Vec::new(),
             qualified_data_max: model.qualified_data_max,
             // Read for the QL TBox only, from triples.
             values: None,

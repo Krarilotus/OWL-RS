@@ -283,7 +283,7 @@ fn a_private_snapshot_searches_what_it_sees_and_leaves_the_shared_indexes() {
     let vector = |v: &[f32]| -> Term {
         Literal::new_typed_literal(
             nrese_vector::lexical(v),
-            NamedNode::new_unchecked(nrese_vector::DATATYPE),
+            nrese_rdf::Datatype::new(NamedNode::new_unchecked(nrese_vector::DATATYPE)).unwrap(),
         )
         .into()
     };

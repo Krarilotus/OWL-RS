@@ -17,9 +17,8 @@ use std::time::Duration;
 
 use nrese_exec::{Budget, ChargedVec, Reservation};
 use nrese_rdf::{NamedOrBlankNode, Term};
-use nrese_sparql::{
-    CancellationToken, QueryEvaluationError, ServiceCall, ServiceClient, ServiceResults,
-};
+use nrese_sparql::QueryEvaluationError::{self, Service, ServiceRefused, ServiceTimedOut};
+use nrese_sparql::{CancellationToken, ServiceCall, ServiceClient, ServiceResults};
 use nrese_sparql_results::{QueryResultsFormat, QueryResultsParser, SliceQueryResultsParserOutput};
 use nrese_store::FederationConfig;
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
@@ -48,9 +47,21 @@ impl HttpServiceClient {
     }
 }
 
-/// The endpoint's failure, `what` said of it.
-fn failed(endpoint: &str, what: impl std::fmt::Display) -> QueryEvaluationError {
-    QueryEvaluationError::Service(format!("SERVICE <{endpoint}>: {what}").into())
+type Kind = fn(Box<dyn std::error::Error + Send + Sync>) -> QueryEvaluationError;
+
+/// The failure of a call to the endpoint, `what` said of it.
+fn failed(kind: Kind, endpoint: &str, what: impl std::fmt::Display) -> QueryEvaluationError {
+    kind(format!("SERVICE <{endpoint}>: {what}").into())
+}
+
+/// The failure of a request without a whole answer; it can't be sent where the IRI is no URL.
+fn unanswered(endpoint: &str, error: reqwest::Error) -> QueryEvaluationError {
+    let (kind, why): (Kind, _) = match (error.is_builder(), error.is_timeout()) {
+        (true, _) => (ServiceRefused, ""),
+        (_, true) => (ServiceTimedOut, ": too late (federation.timeout)"),
+        _ => (Service, ""),
+    };
+    failed(kind, endpoint, format_args!("{error}{why}"))
 }
 
 impl ServiceClient for HttpServiceClient {
@@ -67,6 +78,7 @@ impl ServiceClient for HttpServiceClient {
         } = call;
         if !self.config.allows(endpoint) {
             return Err(failed(
+                ServiceRefused,
                 endpoint,
                 "the endpoint is not in federation.allow (NRESE_FEDERATION_ALLOW)",
             ));
@@ -84,7 +96,7 @@ impl ServiceClient for HttpServiceClient {
             let mut response = request
                 .send()
                 .await
-                .map_err(|error| failed(endpoint, error))?;
+                .map_err(|error| unanswered(endpoint, error))?;
             let status = response.status();
             let media_type = response
                 .headers()
@@ -103,7 +115,7 @@ impl ServiceClient for HttpServiceClient {
                 let Some(chunk) = response
                     .chunk()
                     .await
-                    .map_err(|error| failed(endpoint, error))?
+                    .map_err(|error| unanswered(endpoint, error))?
                 else {
                     break;
                 };
@@ -111,6 +123,7 @@ impl ServiceClient for HttpServiceClient {
             }
             if !status.is_success() {
                 return Err(failed(
+                    Service,
                     endpoint,
                     format_args!("{status}: {}", String::from_utf8_lossy(&body)),
                 ));
@@ -133,7 +146,8 @@ impl ServiceClient for HttpServiceClient {
             }
         })?;
         parse(&media_type, &body, self.config.max_rows, answer).map_err(|error| match error {
-            QueryEvaluationError::Service(error) => failed(endpoint, error),
+            Service(error) => failed(Service, endpoint, error),
+            ServiceRefused(error) => failed(ServiceRefused, endpoint, error),
             error => error,
         })
     }
@@ -141,7 +155,7 @@ impl ServiceClient for HttpServiceClient {
 
 /// The endpoint's failure to give an answer that parses.
 fn unparsed(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> QueryEvaluationError {
-    QueryEvaluationError::Service(error.into())
+    Service(error.into())
 }
 
 /// The solutions of a SPARQL results document of the media type `media_type`, each row
@@ -177,14 +191,13 @@ fn parse(
             let variables = solutions.variables().to_vec();
             let mut rows = Vec::new();
             for solution in solutions {
-                if rows.len() == max_rows {
-                    return Err(unparsed(format!(
-                        "more than {max_rows} rows (federation.max_rows)"
-                    )));
-                }
                 let solution = solution.map_err(unparsed)?;
-                answer.charge(row_bytes(variables.iter().map(|v| solution.get(v))))?;
-                rows.push(variables.iter().map(|v| solution.get(v).cloned()).collect());
+                if rows.len() == max_rows {
+                    let refused = format!("more than {max_rows} rows (federation.max_rows)");
+                    return Err(ServiceRefused(refused.into()));
+                }
+                answer.charge(row_bytes(solution.values()))?;
+                rows.push(solution.into_values());
             }
             Ok(ServiceResults { variables, rows })
         }
@@ -193,31 +206,32 @@ fn parse(
 
 /// At most what a row of `values` holds once kept: its place in the rows (twice, as they
 /// double when they grow), a slot per value and the values' text.
-fn row_bytes<'t>(values: impl Iterator<Item = Option<&'t Term>>) -> usize {
+fn row_bytes(values: &[Option<Term>]) -> usize {
     2 * size_of::<Vec<Option<Term>>>()
-        + values
-            .map(|value| size_of::<Option<Term>>() + value.map_or(0, text_bytes))
-            .sum::<usize>()
+        + size_of_val(values)
+        + values.iter().flatten().map(text_bytes).sum::<usize>()
 }
 
 /// At most the heap a term holds: its IRI, label or literal parts, its triple's parts.
-fn text_bytes(term: &Term) -> usize {
-    match term {
-        Term::NamedNode(n) => n.as_str().len(),
-        Term::BlankNode(b) => b.as_str().len(),
-        Term::Literal(l) => {
-            l.value().len() + l.language().map_or(0, str::len) + l.datatype().as_str().len()
-        }
-        Term::Triple(t) => {
-            let subject = match &t.subject {
-                NamedOrBlankNode::NamedNode(n) => n.as_str().len(),
-                NamedOrBlankNode::BlankNode(b) => b.as_str().len(),
-            };
-            size_of::<nrese_rdf::Triple>()
-                + subject
-                + t.predicate.as_str().len()
-                + text_bytes(&t.object)
-        }
+fn text_bytes(mut term: &Term) -> usize {
+    let mut bytes = 0;
+    loop {
+        bytes += match term {
+            Term::NamedNode(n) => return bytes + n.as_str().len(),
+            Term::BlankNode(b) => return bytes + b.as_str().len(),
+            Term::Literal(l) => {
+                let language = l.language().map_or(0, str::len);
+                return bytes + l.value().len() + language + l.datatype().as_str().len();
+            }
+            Term::Triple(t) => {
+                term = &t.object;
+                let subject = match &t.subject {
+                    NamedOrBlankNode::NamedNode(n) => n.as_str().len(),
+                    NamedOrBlankNode::BlankNode(b) => b.as_str().len(),
+                };
+                size_of::<nrese_rdf::Triple>() + subject + t.predicate.as_str().len()
+            }
+        };
     }
 }
 

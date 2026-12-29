@@ -17,10 +17,12 @@ pub(crate) enum Site {
     /// Groundings of the rule program the support sets' builds ran to their end (the sets
     /// computed or updated, the re-derived facts, a reader's closure).
     SupportGrounding,
+    /// Reads of the ontology for whether `owl2-dl` decides the rules' clash (`Dl::undecided`).
+    ClashRead,
 }
 
 thread_local! {
-    static COUNTS: [Cell<u64>; 3] = const { [Cell::new(0), Cell::new(0), Cell::new(0)] };
+    static COUNTS: [Cell<u64>; 4] = const { [const { Cell::new(0) }; 4] };
 }
 
 /// What [`on_first`] left to run: the site's index and the action.

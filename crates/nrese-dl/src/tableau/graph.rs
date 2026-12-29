@@ -7,7 +7,8 @@
 //!   or rule that made them).
 //! - **Lists without a trail:** a fact is linked into its node's list as the new head; a
 //!   cut removes facts newest first, so restoring each head from the removed fact's
-//!   `next` gives back the old lists exactly.
+//!   `next` gives back the old lists exactly. A node is in its parent's list of children
+//!   the same way.
 //! - **Trail:** only node flags and representatives change in place (pruning, merging).
 //! - **Merges have dependencies:** a merged node keeps what its merge depended on, and
 //!   following a node to its representative collects them ([`Graph::find_with`]): a fact
@@ -52,6 +53,9 @@ pub mod flag {
 #[derive(Debug, Clone, Copy)]
 pub struct HotNode {
     pub parent: u32,
+    /// The newest node made as its child, and the next older child of its own parent.
+    pub first_child: u32,
+    pub next_sibling: u32,
     pub representative: u32,
     /// Heads of the node's lists in the tables.
     pub label: u32,
@@ -65,8 +69,6 @@ pub struct HotNode {
     /// The individual's index for a named root, else [`NONE`].
     pub named: u32,
     pub flags: u32,
-    /// The hash of the node's blocking signature, from the last blocking pass.
-    pub blocking_hash: u128,
 }
 
 const _: () = assert!(std::mem::size_of::<HotNode>() == 64);
@@ -259,13 +261,17 @@ impl Graph {
     pub fn new_node(&mut self, parent: u32, named: u32) -> u32 {
         let id = self.nodes.len() as u32;
         self.touch(id);
-        let (depth, flags) = if parent == NONE {
-            (0, flag::ROOT)
+        let (depth, flags, next_sibling) = if parent == NONE {
+            (0, flag::ROOT, NONE)
         } else {
-            (self.nodes[parent as usize].depth + 1, 0)
+            let parent = &mut self.nodes[parent as usize];
+            let next = std::mem::replace(&mut parent.first_child, id);
+            (parent.depth + 1, 0, next)
         };
         self.nodes.push(HotNode {
             parent,
+            first_child: NONE,
+            next_sibling,
             representative: id,
             label: NONE,
             first_out: NONE,
@@ -277,7 +283,6 @@ impl Graph {
             depth,
             named,
             flags,
-            blocking_hash: 0,
         });
         self.merge_deps.push(DepSetId::EMPTY);
         self.born.push(DepSetId::EMPTY);
@@ -603,7 +608,13 @@ impl Graph {
             }
         }
         self.equalities.truncate(mark.equalities as usize);
-        self.nodes.truncate(alive);
+        while self.nodes.len() > alive
+            && let Some(node) = self.nodes.pop()
+        {
+            if node.parent != NONE {
+                self.nodes[node.parent as usize].first_child = node.next_sibling;
+            }
+        }
         self.merge_deps.truncate(alive);
         self.born.truncate(alive);
         let d = &mut self.dead;
@@ -837,6 +848,31 @@ impl Graph {
             }
         }
         false
+    }
+
+    /// The live descendants of `node`, oldest first. Below a dead node none is live: what
+    /// takes a node away, a merge, a prune or a retraction, takes its descendants too.
+    pub fn descendants(&self, node: u32) -> Vec<u32> {
+        let mut found = Vec::new();
+        let (mut of, mut looked_at) = (node, 0);
+        loop {
+            let mut child = self.nodes[of as usize].first_child;
+            while child != NONE {
+                #[cfg(test)]
+                super::prune_tests::count_read();
+                let c = &self.nodes[child as usize];
+                if c.live() {
+                    found.push(child);
+                }
+                child = c.next_sibling;
+            }
+            let Some(&next) = found.get(looked_at) else {
+                break;
+            };
+            (of, looked_at) = (next, looked_at + 1);
+        }
+        found.sort_unstable();
+        found
     }
 
     /// The amortised bytes of the tables (capacity), for the memory measure.

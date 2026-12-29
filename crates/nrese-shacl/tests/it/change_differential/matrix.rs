@@ -22,6 +22,8 @@ struct Row {
     after: BTreeSet<ResultKey>,
     before_failures: BTreeMap<String, usize>,
     after_failures: BTreeMap<String, usize>,
+    /// The failures the row's entry point reports, where they aren't `after_failures`.
+    actual_failures: Option<BTreeMap<String, usize>>,
 }
 
 impl Row {
@@ -41,6 +43,7 @@ impl Row {
             after: after.into_iter().collect(),
             before_failures: BTreeMap::new(),
             after_failures: BTreeMap::new(),
+            actual_failures: None,
         }
     }
 
@@ -101,7 +104,7 @@ fn pin<A: PartialEq<B> + std::fmt::Debug, B: std::fmt::Debug>(
 /// Runs every row, or the row `NRESE_SHACL_CASE` names. A draw's or saved case's selector
 /// runs that case, so every selector runs a case or fails.
 pub(super) fn run() {
-    let outer = std::env::var("NRESE_FUZZ_SEED").unwrap_or_else(|_| "0".into());
+    let outer = nrese_seed::seed().unwrap_or(0).to_string();
     let selector = std::env::var("NRESE_SHACL_CASE").ok();
     if selector
         .as_ref()
@@ -120,7 +123,7 @@ pub(super) fn run() {
         }
         ran.insert(case_id.clone());
         let mut known = BTreeSet::new();
-        let replay = super::random::replay("matrix", &outer, &case_id);
+        let replay = super::random::replay("pinned_matrix", &outer, &case_id);
         for (padding, allowance) in allowances.iter_mut().enumerate() {
             // Every message's first line is the row's replay command.
             let context = format!(
@@ -203,7 +206,7 @@ pub(super) fn run() {
                         &location,
                         "actual failures",
                         &actual.failures,
-                        &row.after_failures,
+                        row.actual_failures.as_ref().unwrap_or(&row.after_failures),
                     );
                 }
                 if case.fresh_value {

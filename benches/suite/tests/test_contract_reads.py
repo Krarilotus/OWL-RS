@@ -163,7 +163,10 @@ CARGO = '#!/bin/sh\necho "cargo $*" >> "$FAKE/calls"\n[ "$1" != metadata ] || ec
 STUBS = {
     "scripts/fetch-w3c-tests.sh": "#!/bin/sh\nexit 0\n",
     "scripts/check-names.sh": "#!/bin/sh\nexit 0\n",
-    "scripts/lib/source-scans.txt": "",  # no test reads a file outside its crate (check.sh source_scans)
+    "scripts/check-doc-paths.py": "",  # every path the documents name exists (check.sh guards)
+    "scripts/cargo-guarded.sh": "#!/bin/sh\nexit 0\n",
+    "crates/scan/Cargo.toml": '[package]\nname = "scan"\n',
+    "crates/scan/src/lib.rs": "fn checkout_read() {}\n",  # check.sh source_scans
     f"{TESTS}/isolation.py": 'import os, sys\nopen(os.environ["FAKE"] + "/calls", "a")'
                              '.write("suite " + " ".join(sys.argv[1:]) + "\\n")\n',
     f"{TESTS}/test_a.py": 'READS = ("docs/a.txt",)\n',
@@ -197,10 +200,10 @@ class PushTier(unittest.TestCase):
         shutil.copy(ROOT / "scripts/check.sh", self.repo / "scripts/check.sh")
         (self.repo / TESTS).mkdir(parents=True)
         shutil.copy(ROOT / TESTS / "contracts.py", self.repo / TESTS / "contracts.py")
-        (self.repo / "scripts/lib").mkdir()
-        shutil.copy(ROOT / "scripts/lib/target_list.py", self.repo / "scripts/lib/target_list.py")
         for rel, text in STUBS.items():
+            (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / rel).write_text(text, newline="\n")
+        (self.repo / "scripts/cargo-guarded.sh").chmod(0o755)  # check.sh runs it, as the tree's is
         for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "base"],
                      ["update-ref", "refs/remotes/origin/refactor/engine-v2", "HEAD"]):
             subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True, env=self.env,

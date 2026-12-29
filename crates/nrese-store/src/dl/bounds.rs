@@ -55,6 +55,12 @@ mod kinds_tests;
 #[path = "bounds_carry.rs"]
 mod carry;
 
+#[path = "bounds_plain.rs"]
+mod plain;
+#[cfg(test)]
+pub(crate) use carry_tests::transaction_keeps_record;
+pub(crate) use plain::keeps_record;
+
 #[cfg(test)]
 #[path = "bounds_carry_tests.rs"]
 mod carry_tests;
@@ -383,13 +389,13 @@ fn routed_to_rules_within(
 /// Whether the commit `tx` leaves standing `off`, the reason its base is off the RL route,
 /// so the store stays off it: no statement of the profile's reason deleted
 /// (`nrese_owl::profile::Outside::stands_without`), or the closure still leaving out a list
-/// axiom (`lists_left_out`, the commit's; `None` where it isn't known). An insert takes no
+/// axiom (`lists_left_out`, the commit's). An insert takes no
 /// reason away: one that changes how the reader types a term changes the schema or retypes a
 /// property, which every carry-over reads. `None`, no reason recorded: the commit reads.
-fn stays_off(off: Option<&Off>, tx: &impl PendingView, lists_left_out: Option<bool>) -> bool {
+fn stays_off(off: Option<&Off>, tx: &impl PendingView, lists_left_out: bool) -> bool {
     match off {
         Some(Off::Profile(outside)) => tx.deleted().all(|q| outside.stands_without(quad_triple(q))),
-        Some(Off::Lists) => lists_left_out == Some(true),
+        Some(Off::Lists) => lists_left_out,
         None => false,
     }
 }
@@ -412,7 +418,7 @@ fn stopped_before_upper(base: u64, memory_hit: &std::sync::atomic::AtomicBool) -
 }
 
 /// What the RL route was decided on: the TBox signature as the reader typed it, the
-/// built-in annotation properties among its annotation properties, the SHACL properties
+/// built-in annotation properties among its names and annotation properties, the SHACL properties
 /// whose statements were read as SHACL content (`Ontology::shacl`), and the ids of
 /// `rdf:type`, `owl:sameAs` and `rdf:first` (`None`: not in the dictionary then).
 pub(crate) struct Kinds {
@@ -432,11 +438,14 @@ impl Kinds {
     ) -> Result<Arc<Self>, nrese_exec::Stop> {
         let id = |iri: &str| lookup(iri).map(TermId::raw);
         let mut signature = nrese_owl::profile::signature_within(ontology, poll)?;
-        signature.annotations.extend(
-            nrese_owl::BUILTIN_ANNOTATIONS
-                .iter()
-                .filter_map(|iri| id(iri)),
-        );
+        // Used or not, so that a first use changes no kind.
+        for builtin in nrese_owl::BUILTIN_ANNOTATIONS
+            .iter()
+            .filter_map(|iri| id(iri))
+        {
+            signature.annotations.insert(builtin);
+            signature.names.insert(builtin);
+        }
         Ok(Arc::new(Self {
             signature,
             shacl: ontology.shacl.clone(),
@@ -826,7 +835,7 @@ fn route_kept(
 }
 
 /// The one guard list of every carry-over that keeps the store off the RL route without
-/// reading it (the delta, an unavailable U1, [`Bounds::keeps_record`]): the base's reason
+/// reading it (the delta, an unavailable U1): the base's reason
 /// stands ([`stays_off`]) and the transaction's changes leave what the reader reads of the
 /// base as it was but for them ([`probed_assertions`]). `tx`'s changed triples, for U1's own
 /// part ([`upper_keeps`]); `None`: the commit reads. Its probes ask `stop`, the commit's.
@@ -834,7 +843,7 @@ fn carried_off_route(
     off: Option<&Off>,
     tx: &impl PendingView,
     pending: &Snapshot,
-    lists_left_out: Option<bool>,
+    lists_left_out: bool,
     stop: &dyn Fn() -> bool,
 ) -> Option<Vec<Triple>> {
     if !stays_off(off, tx, lists_left_out) {
@@ -891,30 +900,42 @@ fn upper_keeps(upper: &Upper, triples: &[Triple]) -> bool {
 /// [`REIFIED_CANDIDATES`] of them; more is told as a reified triple, so the carry-over reads
 /// again, as is a probe that can't tell; none of the pending changes.
 fn changes_reified(tx: &impl PendingView, probe: &carry::Probe<'_>) -> bool {
-    let base = tx.base();
+    let Some(roles) = reifiers(tx.base()) else {
+        return false;
+    };
+    let mut changed = tx.inserted().chain(tx.deleted()).map(quad_triple);
+    changed.any(|triple| reified(tx.base(), probe, roles, triple))
+}
+
+/// The three roles of a reifier (`owl:annotatedSource`, `owl:annotatedProperty`,
+/// `owl:annotatedTarget`), where `base` knows all: without one it has no reified triple.
+fn reifiers(base: &Snapshot) -> Option<[TermId; 3]> {
     let id = |local: &str| {
         let iri = format!("http://www.w3.org/2002/07/owl#{local}");
         base.lookup(nrese_rdf::NamedNodeRef::new_unchecked(&iri).into())
     };
-    let (Some(source), Some(property), Some(target)) = (
-        id("annotatedSource"),
-        id("annotatedProperty"),
-        id("annotatedTarget"),
-    ) else {
-        return false;
-    };
-    // One past the bound: more than it are told by their count alone.
-    let sources =
-        |s: u64| probe.subjects(base, source, TermId::from_raw(s), REIFIED_CANDIDATES + 1);
+    Some([
+        id("annotatedSource")?,
+        id("annotatedProperty")?,
+        id("annotatedTarget")?,
+    ])
+}
+
+/// [`changes_reified`]'s answer for one triple, by the roles' ids ([`reifiers`]).
+fn reified(
+    base: &Snapshot,
+    probe: &carry::Probe<'_>,
+    [source, property, target]: [TermId; 3],
+    [s, p, o]: Triple,
+) -> bool {
     let holds = |node: TermId, role: TermId, term: u64| {
         probe.exists(base, Some(node), role, Some(TermId::from_raw(term))) != Some(false)
     };
-    let mut changed = tx.inserted().chain(tx.deleted()).map(quad_triple);
-    changed.any(|[s, p, o]| {
-        sources(s).is_none_or(|nodes| {
-            nodes.len() > REIFIED_CANDIDATES
-                || (nodes.iter()).any(|&node| holds(node, property, p) && holds(node, target, o))
-        })
+    // One past the bound: more than it are told by their count alone.
+    let nodes = probe.subjects(base, source, TermId::from_raw(s), REIFIED_CANDIDATES + 1);
+    nodes.is_none_or(|nodes| {
+        nodes.len() > REIFIED_CANDIDATES
+            || (nodes.iter()).any(|&node| holds(node, property, p) && holds(node, target, o))
     })
 }
 
@@ -924,126 +945,6 @@ fn changes_reified(tx: &impl PendingView, probe: &carry::Probe<'_>) -> bool {
 /// answers the join of a node's three roles in a fixed number of seeks, and a commit past it
 /// reads, which is correct.
 const REIFIED_CANDIDATES: usize = 32;
-
-impl Bounds {
-    /// Whether what the reader left out at `tx`'s base, as the base's commit recorded it, is
-    /// what it leaves out of the data as `tx`'s changes leave it: where their commit would
-    /// take its record without reading the ontology (the commit's record: the RL route kept,
-    /// or the delta executor's change, [`carried_off_route`]), and every change is on the short
-    /// list whose effect on the reader the base's declarations fix ([`listed`]). `false`
-    /// where the bounds describe another revision than the base's. The list axioms the
-    /// closure leaves out are no part of the record.
-    ///
-    /// Taken as the commit takes it ([`Self::keeps_route`]): no bounds guard is held across
-    /// the engine or the dictionary (`docs/architecture/contracts.md`). Under the state only
-    /// the revision check, the RL route's kinds (an `Arc`, cloned), and U1's part
-    /// ([`upper_keeps`], which reads U1 alone, never keeping it: a commit installs its change
-    /// in place); every probe of the transaction runs without it. Its probes ask `stop`, the
-    /// reading request's.
-    pub(crate) fn keeps_record(&self, tx: &impl PendingView, stop: &dyn Fn() -> bool) -> bool {
-        #[cfg(test)]
-        seam::at(self, seam::Point::Record);
-        let base = tx.base().revision();
-        let route = lock(&self.state)
-            .as_ref()
-            .filter(|s| s.revision == base)
-            .map(|s| (s.kinds.clone(), s.off.clone()));
-        if route.is_none() || !listed(tx, stop) {
-            return false;
-        }
-        let Ok(pending) = tx.pending_snapshot_within(self.kept()) else {
-            return false;
-        };
-        match route {
-            Some((Some(kinds), _)) => route_kept(&kinds, tx, &pending, stop),
-            // Off the route: kept while its reason stands, the closure's lists not known here.
-            Some((None, off)) => {
-                let Some(triples) = carried_off_route(off.as_deref(), tx, &pending, None, stop)
-                else {
-                    return false;
-                };
-                let state = lock(&self.state);
-                matches!(
-                    state.as_ref().filter(|s| s.revision == base),
-                    Some(State { kinds: None, upper: Ok(upper), .. })
-                        if upper_keeps(upper, &triples)
-                )
-            }
-            None => false,
-        }
-    }
-}
-
-/// Whether every change of `tx`, inserted or deleted, is on the short list whose effect on
-/// what the reader reads the base's declarations fix, so a read inside the transaction may
-/// take its base's clean record ([`Bounds::keeps_record`], beside the commit's own tests):
-/// `s a C` with `C` declared `owl:Class`, `s p o` with `p` declared `owl:ObjectProperty`
-/// and `o` an IRI, `s p "v"` with `p` declared `owl:DatatypeProperty`; each declared so and
-/// as no other kind by the reader's own table (`nrese_owl::DECLARATION_KINDS`: `rdfs:Class`
-/// is a class, `owl:NamedIndividual` an individual), its subject (and its object, an IRI)
-/// named and outside RDF's, RDFS's, OWL's, XSD's and SHACL's namespaces, no reserved or SHACL
-/// name ([`reserved_named`]), not the ontology's node ([`header`]) and not a reification's
-/// node (no `owl:annotatedSource`). The commit's tests already refuse a reified triple
-/// ([`changes_reified`]).
-///
-/// Why a list: the commit's tests prove "the reader reads the data as before" from guards
-/// over the syntax, for any change the RL route or the delta takes, and each review of them
-/// found another change that alters what the reader reports. A change on this list alters
-/// nothing the reader reads but an individual's membership or value under a name whose
-/// kind the base declares; any other reads its own ontology, the cost before the record
-/// was taken at all, never another record. Each lookup is a counted probe asking `stop`, the
-/// reading request's ([`carry::Probe`]); one that can't tell declines.
-fn listed(tx: &impl PendingView, stop: &dyn Fn() -> bool) -> bool {
-    use nrese_owl::EntityKind;
-    let base = tx.base();
-    let id = |iri: &str| base.lookup(nrese_rdf::NamedNodeRef::new_unchecked(iri).into());
-    let owl = |local: &str| id(&format!("http://www.w3.org/2002/07/owl#{local}"));
-    let Some(rdf_type) = id(RDF_TYPE) else {
-        return false;
-    };
-    let source = owl("annotatedSource");
-    // The reader's declaring classes, by id, each with the kind it declares.
-    let declaring: Vec<(TermId, EntityKind)> = (nrese_owl::DECLARATION_KINDS.iter())
-        .filter_map(|&(iri, kind)| id(iri).map(|t| (t, kind)))
-        .collect();
-    let probe = carry::Probe::of(base, stop);
-    let has =
-        |s: u64, p: TermId, o: Option<TermId>| probe.exists(base, Some(TermId::from_raw(s)), p, o);
-    // Whether `t` is declared `kind` by `admitting` and by no class of another kind.
-    let only = |t: u64, admitting: Option<TermId>, kind: EntityKind| {
-        admitting.is_some_and(|a| has(t, rdf_type, Some(a)) == Some(true))
-            && (declaring.iter())
-                .all(|&(d, k)| k == kind || has(t, rdf_type, Some(d)) == Some(false))
-    };
-    let named = |t: u64| {
-        TermId::from_raw(t).kind() == nrese_engine::TermKind::Iri
-            && !iri(tx, t).is_some_and(|i| vocabulary(&i) || own_namespace(&i))
-    };
-    let plain = |t: u64| {
-        !header(tx, &probe, t) && source.is_none_or(|source| has(t, source, None) == Some(false))
-    };
-    let (class, object, data) = (owl("Class"), owl("ObjectProperty"), owl("DatatypeProperty"));
-    let mut changed = tx.inserted().chain(tx.deleted()).map(quad_triple);
-    changed.all(|triple @ [s, p, o]| {
-        let iri_object = TermId::from_raw(o).kind() == nrese_engine::TermKind::Iri;
-        let kind = || {
-            if TermId::from_raw(p) == rdf_type {
-                named(o) && only(o, class, EntityKind::Class)
-            } else if iri_object {
-                named(o) && only(p, object, EntityKind::ObjectProperty)
-            } else {
-                TermId::from_raw(o).kind().is_literal() && only(p, data, EntityKind::DataProperty)
-            }
-        };
-        named(s) && kind() && plain(s) && (!iri_object || plain(o)) && !reserved_named(tx, triple)
-    })
-}
-
-/// Whether `iri` is in XSD's or SHACL's namespace (beside [`vocabulary`]'s three).
-fn own_namespace(iri: &str) -> bool {
-    iri.starts_with("http://www.w3.org/2001/XMLSchema#")
-        || iri.starts_with("http://www.w3.org/ns/shacl#")
-}
 
 impl std::fmt::Debug for Bounds {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1084,11 +985,15 @@ pub(crate) enum UpperError {
 struct LazyUpper {
     snapshot: Snapshot,
     upper: UpperVersion,
+    /// Whether U1's only gaps are data values ([`View::invents_only`]), read once.
+    invents_only: bool,
     /// L's taxonomy memberships beyond the RL closure, kept charged to `kept` until dropped.
     lower: ChargedVec<Triple>,
     kept: Arc<nrese_exec::Budget>,
     builds: BuildCell<(), Snapshot>,
     built: OnceLock<Arc<Snapshot>>,
+    /// [`View::equates_beyond_lower`] of any name.
+    equates: OnceLock<bool>,
     /// The store's bounds, for the lock tests' seam ([`seam::Point::UpperSnapshot`]).
     #[cfg(test)]
     bounds: usize,
@@ -1277,6 +1182,15 @@ impl View {
         self.upper.is_some()
     }
 
+    /// Whether U1's only gaps are data values, one it invents
+    /// ([`nrese_dl::bounds::INVENTED_VALUE`]) or one it can't read ([`UNREAD_VALUE`]): then it
+    /// bounds no answer, but a candidate of it the exact engines prove is one. Not where they
+    /// could prove one from a value outside the datatype map being impossible
+    /// ([`nrese_dl::bounds::Program::leaves_room`]).
+    pub(crate) fn invents_only(&self) -> bool {
+        self.upper.as_ref().is_some_and(|lazy| lazy.invents_only)
+    }
+
     /// Whether a fact matching `(subject, predicate, object)` exists in L ∪ U1, answering
     /// directly without materialising the derived upper snapshot when U1 has no equality classes,
     /// and respecting the caller's deadline and stop whenever materialisation is required.
@@ -1291,6 +1205,45 @@ impl View {
         self.upper.as_ref().map(|upper| {
             upper.exists_until(&self.lower, subject, predicate, object, deadline, stop)
         })
+    }
+
+    /// Whether U1 equates `name` (any, for `None`: found once) with another name that L doesn't
+    /// equate with it, U1's own terms aside. Its classes hold every equality of two terms it has
+    /// ([`UpperVersion::classes`]), so no snapshot is built. A name's class is looked at only where
+    /// some name is equated so.
+    pub(crate) fn equates_beyond_lower(&self, name: Option<TermId>) -> bool {
+        let Some(LazyUpper { upper, equates, .. }) = &self.upper else {
+            return false;
+        };
+        let (classes, id) = (upper.classes(), TermId::from_raw);
+        let known = self.lower.equality_classes();
+        let held = |a: u64, b: u64| match &known {
+            Some(known) => known.representative(id(a)) == known.representative(id(b)),
+            None => {
+                let (s, p, o) = (Some(id(a)), Some(id(upper.same_as())), Some(id(b)));
+                let same = QuadPattern {
+                    subject: s,
+                    predicate: p,
+                    object: o,
+                    ..QuadPattern::all()
+                };
+                self.lower.exists_in(ReadModel::Materialised, &same)
+            }
+        };
+        let own = |t: &u64| !upper.is_internal(*t);
+        let apart = |name: u64, class: &[u64]| {
+            (class.iter()).any(|&other| other != name && own(&other) && !held(name, other))
+        };
+        match name.map(TermId::raw) {
+            Some(name) => {
+                self.equates_beyond_lower(None)
+                    && (classes.class_of(name)).is_some_and(|class| apart(name, class))
+            }
+            None => *equates.get_or_init(|| {
+                let named = |class: &[u64]| class.iter().copied().find(own);
+                (classes.classes()).any(|(_, c)| named(c).is_some_and(|name| apart(name, c)))
+            }),
+        }
     }
 
     /// L ∪ U1 as a derived [`Snapshot`], built on first use through an opaque [`BuildCell`]
@@ -1488,7 +1441,7 @@ pub(crate) fn prepare_with_memory(
         && reading.is_none_or(|id| !changed().any(|[s, p, o]| p == id.raw() && s != o));
     if let Some((None, upper, off)) = current
         && let Some(triples) =
-            carried_off_route(off.as_deref(), tx, &pending, Some(lists_left_out), &stop)
+            carried_off_route(off.as_deref(), tx, &pending, lists_left_out, &stop)
     {
         match upper.as_deref() {
             // The delta executor changes U1 for `tx`'s asserted changes, U1's part told by U1.
@@ -1531,7 +1484,7 @@ pub(crate) fn prepare_with_memory(
                         });
                 match change {
                     Ok(Some((version, change))) => {
-                        let proves_consistency = version.proves_consistency();
+                        let proves_consistency = version.proves_consistency(&pending);
                         let mut published = PublicationBasis::upper(before)
                             .expect("the delta advances the base publication's upper bound");
                         published.upper = Ok(version);
@@ -1582,7 +1535,7 @@ pub(crate) fn prepare_with_memory(
     #[cfg(test)]
     seam::at(&store.dl().bounds, seam::Point::Read);
     let treatments = &store.config().dl.treatments;
-    let Ok(read) = source::fold_pending(tx, treatments, None, &stop) else {
+    let Ok(read) = source::fold_pending(tx, treatments, &stop) else {
         return stopped_before_upper(base, &memory_hit);
     };
     let ontology = read.ontology;
@@ -1631,7 +1584,7 @@ pub(crate) fn prepare_with_memory(
     Preparation {
         base,
         decided_by: "upper-bound",
-        proves_consistency: upper.as_ref().is_ok_and(|u| u.proves_consistency()),
+        proves_consistency: upper.as_ref().is_ok_and(|u| u.proves_consistency(&pending)),
         prepared: Prepared::Rebuilt(Box::new(upper)),
         anonymous,
         left_out: Some(left_out),
@@ -2063,7 +2016,8 @@ pub(crate) fn holds_ill_typed(
 ) -> Option<bool> {
     let memory = store.memory_stop();
     let certificate = crate::service::Certificate::of(snapshot)?;
-    let found = certificate.ill_typed(snapshot, &|| stopped() || memory.exceeded())?;
+    let stop = || stopped() || memory.exceeded();
+    let found = certificate.ill_typed(snapshot, &stop, memory.watch())?;
     Some(found.is_some())
 }
 
@@ -2075,9 +2029,9 @@ pub(crate) fn find_ill_typed_after(
 ) -> crate::service::IllTyped {
     #[cfg(test)]
     crate::service::hooks::run(&crate::service::hooks::BEFORE_ILL_TYPED_SEARCH);
-    let stop = || stopped() || memory.exceeded();
-    let base = crate::service::Certificate::of(tx.base())?.ill_typed(tx.base(), &stop)?;
-    super::query::ill_typed_after(tx, base, &stop)
+    let (stop, room) = (|| stopped() || memory.exceeded(), memory.watch());
+    let base = crate::service::Certificate::of(tx.base())?.ill_typed(tx.base(), &stop, room)?;
+    super::query::ill_typed_after(tx, base, &stop, room).ok()
 }
 
 fn anonymous_report(ontology: &ReadView) -> Option<String> {
@@ -2131,8 +2085,7 @@ fn afresh(store: &StoreService, snapshot: &Snapshot) -> Rebuilt {
     // normalisation polled on the read's deadline and the memory watch, as U1's build is
     // ([`nrese_exec::POLL_UNITS`]'s rule): stopped, nothing is recorded.
     let early = || stops(&deadline);
-    let Ok(read) = source::fold_snapshot(snapshot, &store.config().dl.treatments, None, &early)
-    else {
+    let Ok(read) = source::fold_snapshot(snapshot, &store.config().dl.treatments, &early) else {
         let stopped = GaveUp::new("the upper bound's preparation was stopped");
         return (Err(stopped.by_memory(&memory_hit)), None, None, None);
     };
@@ -2444,15 +2397,17 @@ fn parts(
     for &t in lower.iter() {
         lower_triples.push(encode(t)).ok()?;
     }
+    let (incomplete, invented) = (&upper.program.incomplete, nrese_dl::bounds::INVENTED_VALUE);
+    let invents_only = (!incomplete.is_empty() || upper.values_unread())
+        && incomplete.iter().all(|&(_, w)| w == invented)
+        && upper.program.leaves_room;
     let mut view = View {
         revision,
         lower: snapshot.clone(),
         lower_facts: lower.len(),
         upper: None,
         unavailable: {
-            let incomplete = &upper.program.incomplete;
             let uncovered = (!incomplete.is_empty()).then(|| {
-                let invented = nrese_dl::bounds::INVENTED_VALUE;
                 // An invented data value is named beside whichever gap comes first.
                 let also = match incomplete.iter().any(|&(_, why)| why == invented) {
                     true if incomplete[0].1 != invented => format!("; {invented}"),
@@ -2474,7 +2429,7 @@ fn parts(
         named_gap_classes: HashSet::new(),
         named_gap_predicates: HashSet::new(),
         facts: upper.stack.len(),
-        proves_consistency: upper.proves_consistency(),
+        proves_consistency: upper.proves_consistency(snapshot),
         rules: false,
     };
     let classes = upper.classes();
@@ -2543,10 +2498,12 @@ fn parts(
     view.upper = Some(LazyUpper {
         snapshot: snapshot.clone(),
         upper: upper.clone(),
+        invents_only,
         lower,
         kept: Arc::clone(kept),
         builds: BuildCell::default(),
         built: OnceLock::new(),
+        equates: OnceLock::new(),
         #[cfg(test)]
         bounds,
     });
@@ -2619,7 +2576,7 @@ fn diagnostic_upper(store: &StoreService, afresh: bool) -> Option<UpperVersion> 
     let kept = store.dl().bounds.kept();
     let task = store.dl_stop(None);
     let stop = || task.reached();
-    let ontology = source::fold_snapshot(&snapshot, &store.config().dl.treatments, None, &stop)
+    let ontology = source::fold_snapshot(&snapshot, &store.config().dl.treatments, &stop)
         .ok()?
         .ontology;
     let mut poll = nrese_owl::Poll::new(&stop).ok()?;

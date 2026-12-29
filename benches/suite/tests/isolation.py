@@ -35,17 +35,23 @@ a test starts takes its environment from inherit() or environment(), the suite's
     pytest:    tests/conftest.py imports it
     unittest:  python benches/suite/tests/isolation.py discover -s benches/suite/tests
                (scripts/check.sh's suite step; it is `python -m unittest` with the isolation first)
+               SUITE_BESIDE=N: N test classes at a time, each in a process and an isolation of its own (name
+               modules or classes then: one test's name runs its class, which is red for the tests not asked for)
     every contract is that and the crate scan, not a test_*.py (the gate's own step, run once):
                python benches/suite/tests/isolation.py crate_scan
 """
 from __future__ import annotations
 
 import atexit
+import collections
+import concurrent.futures
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -189,10 +195,52 @@ def _remove() -> None:
     shutil.rmtree(OWN, True)
 
 
+def classes(suite: unittest.TestSuite) -> collections.Counter:
+    """The test classes of `suite`, by the name a run of each takes, with their number of tests. A module that can't
+    be imported is a class of its own: its run says why."""
+    found = collections.Counter()
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            found.update(classes(test))
+        elif type(test).__module__ == "unittest.loader":
+            found[test.id().rpartition(".")[2]] += 1
+        else:
+            found[test.id().rpartition(".")[0]] += 1
+    return found
+
+
+def beside(asked: collections.Counter, side: int) -> bool:
+    """Runs each class of `asked` in a process of its own, `side` at a time: what a failed one said, as it ends, then
+    one summary. A class passes when it ran as many tests as it was asked for and none failed: one whose set-up skips
+    it whole ran none."""
+    def run(name: str) -> tuple[str, bool, int, str]:
+        done = subprocess.run([sys.executable, __file__, name], cwd=START, stdin=subprocess.DEVNULL, text=True,
+                              encoding="utf-8", errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        ran = re.findall(r"^Ran (\d+) tests? in ", done.stdout, re.M)
+        skipped = re.findall(r"^OK \(skipped=(\d+)\)$", done.stdout, re.M)
+        return name, done.returncode == 0 and ran[-1:] == [str(asked[name])], int((skipped or [0])[-1]), (
+            f"{done.stdout}(exit {done.returncode})")
+
+    started, failed, left = time.monotonic(), [], 0
+    with concurrent.futures.ThreadPoolExecutor(side) as pool:
+        for ended in concurrent.futures.as_completed([pool.submit(run, name) for name in asked]):
+            name, passed, skipped, said = ended.result()
+            left += skipped
+            if not passed:
+                failed.append(name)
+                print(f"=== {name}: failed, or not all of its {asked[name]} tests ran\n{said}", flush=True)
+    print(f"Ran {asked.total()} tests in {time.monotonic() - started:.3f}s, {side} classes at a time\n")
+    print(f"FAILED ({', '.join(failed)})" if failed else f"OK (skipped={left})", flush=True)
+    return not failed
+
+
 class Program(unittest.TestProgram):
     """unittest's main: discovery reads its paths where the run started, the tests run in SCRATCH."""
 
     def runTests(self):
+        side = int(os.environ.pop("SUITE_BESIDE", "1"))
+        if side > 1 and len(asked := classes(self.test)) > 1:
+            sys.exit(not beside(asked, side))
         os.chdir(SCRATCH)
         super().runTests()
 

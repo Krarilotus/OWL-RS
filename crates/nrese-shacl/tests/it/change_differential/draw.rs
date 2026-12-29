@@ -2,35 +2,68 @@ use std::fmt::Write as _;
 
 use nrese_rdf::Quad;
 
-use super::case::{Case, Evaluation, Step, quads};
-use super::gaps::EntryPoint;
-use crate::incremental_tests::{Rng, fuzz};
+use super::case::{Case, Step, quads};
+use crate::incremental_tests::Rng;
 
 const SAME_AS: &str = "http://www.w3.org/2002/07/owl#sameAs";
-/// Restriction for the known gap `shapes-change-repeats-shared-result`, removed with it: a
-/// drawn case is left out whole, before any comparison, where full validation through the
-/// shapes change entry point reports a new result more than once (one result reached by two
-/// routes). Decided from full validation alone; every nesting still draws from all shapes,
-/// and a result with one reporting route, nested or not, is compared.
-const SHAPES_CHANGES_MAY_REPEAT: bool = false;
 const OBJECTS: [&str; 5] = ["\"a\"", "\"a\"@en", "\"a\"@de", "1", "\"1\"^^xsd:decimal"];
+/// A check that fails once for each value of ex:p2 at its subjects: drawn into every third
+/// case's shapes, so the batch compares focus-node failures that edits bring and take away.
+/// One statement per line, as a shrink cuts the shapes.
+const FAILING: &str = "\nex:F sh:targetSubjectsOf ex:p2 ; sh:sparql ex:Fail .
+ex:Fail sh:select '''SELECT $this ?failure WHERE { $this <http://example.com/p2> ?v BIND(true AS ?failure) }''' .\n";
 const TEMPLATES: [&str; 2] = [
     "SELECT $this ?value WHERE { $this <http://example.com/p0> ?value FILTER(isLiteral(?value)) }",
     "SELECT $this ?value ('unexpected'@en AS ?message) WHERE { $this <http://example.com/p1> ?value }",
 ];
 
 fn seed(index: u64) -> u64 {
-    let mut value = (fuzz(0x312d_7368_6163_6c00) ^ index).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut value =
+        (nrese_seed::varied(0x312d_7368_6163_6c00) ^ index).wrapping_add(0x9e37_79b9_7f4a_7c15);
     value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     value ^ (value >> 31)
 }
 
+/// Every second case holds no `owl:sameAs`: only without equality are the two orders of names
+/// compared with each other, and nearly every free draw has some.
 pub(super) fn case(index: u64) -> Case {
-    let rng = &mut Rng(seed(index));
-    if index.is_multiple_of(4) {
-        return equality_case(rng, index / 4);
+    let (draw, equality) = (index / 2, index.is_multiple_of(2));
+    let rng = &mut Rng(seed(if equality { draw } else { !draw }));
+    if draw.is_multiple_of(4) {
+        return match equality {
+            true => equality_case(rng, draw / 4),
+            false => nested_case(rng),
+        };
     }
+    let mut case = drawn_case(rng, equality);
+    if index % 3 == 1 {
+        let shapes =
+            (case.shapes.iter_mut()).chain(case.steps.iter_mut().flat_map(|s| &mut s.shapes));
+        for shapes in shapes {
+            shapes.push_str(FAILING);
+        }
+    }
+    case
+}
+
+/// Random data, shapes and changes; `owl:sameAs` among the statements only with `equality`.
+fn drawn_case(rng: &mut Rng, equality: bool) -> Case {
+    let quad = |rng: &mut Rng, inferred| {
+        loop {
+            let quad = quad(rng, inferred);
+            if equality || quad.predicate.as_str() != SAME_AS {
+                return quad;
+            }
+        }
+    };
+    let initial = |rng: &mut Rng, max, inferred| {
+        let mut quads = Vec::new();
+        for _ in 0..rng.below(max) {
+            add(&mut quads, quad(rng, inferred));
+        }
+        quads
+    };
     let mut asserted = initial(rng, 14, false);
     let mut inferred = initial(rng, 8, true);
     let mut case = Case::new(shapes(rng), "", Step::default());
@@ -66,6 +99,53 @@ pub(super) fn case(index: u64) -> Case {
                 .flat_map(|step| step.add.iter().chain(&step.infer)),
         )
         .any(|quad| quad.predicate.as_str() == SAME_AS);
+    case
+}
+
+/// Spec (docs/design/shacl.md, commit gate): a change that only a nested shape reads shows at
+/// the focus nodes its parent's path leads from. A free draw all but never holds one: its shapes
+/// mostly refer back, which compares both full reports, and its few statements seldom lie on both
+/// paths. Here the nested shape reads a link that starts at the focus node, under any path of the
+/// parent's, and the statement at the link's end goes and comes back.
+fn nested_case(rng: &mut Rng) -> Case {
+    let (first, second) = (rng.below(4), rng.below(4));
+    let (nested, end) = if rng.below(2) == 0 {
+        (
+            format!("sh:path ex:p{first} ; sh:class ex:C0"),
+            "ex:n1 a ex:C0 .".to_owned(),
+        )
+    } else {
+        (
+            format!("sh:path ( ex:p{first} ex:p{second} ) ; sh:minCount 1"),
+            format!("ex:n1 ex:p{second} ex:n2 ."),
+        )
+    };
+    // `sh:node` takes a node shape only (SHACL section 4.7.1).
+    let node = "[ sh:property ex:S1 ]";
+    let refers = match rng.below(7) {
+        0 => format!("sh:node {node}"),
+        1 => format!("sh:not {node}"),
+        2 => format!("sh:and ( {node} )"),
+        3 => format!("sh:or ( {node} )"),
+        4 => format!("sh:xone ( {node} )"),
+        5 => format!("sh:qualifiedValueShape {node} ; sh:qualifiedMinCount 1"),
+        _ => "sh:property ex:S1".to_owned(),
+    };
+    let shapes = format!(
+        "ex:S0 sh:targetNode ex:n0 ; sh:path {} ; {refers} .\nex:S1 {nested} .",
+        path(rng, 2),
+    );
+    let mut data = format!("ex:n0 ex:p{first} ex:n1 . {end}");
+    for _ in 0..rng.below(7) {
+        let (subject, object) = (rng.below(4), rng.below(4));
+        match rng.below(3) {
+            0 => write!(data, " ex:n{subject} a ex:C{} .", rng.below(2)),
+            _ => write!(data, " ex:n{subject} ex:p{} ex:n{object} .", rng.below(4)),
+        }
+        .unwrap();
+    }
+    let mut case = Case::new(shapes, &data, Step::delete(&end));
+    case.steps.push(Step::insert(&end));
     case
 }
 
@@ -130,25 +210,6 @@ fn equality_case(rng: &mut Rng, index: u64) -> Case {
         }
     }
     case
-}
-
-/// The known gap whose trigger a drawn case's `evaluations` hold, if a restriction leaves it out.
-pub(super) fn left_out(evaluations: &[Evaluation]) -> Option<&'static str> {
-    let repeats = |evaluation: &Evaluation| {
-        let new = |key| !evaluation.before.results.contains_key(key);
-        evaluation.entry == EntryPoint::Shapes
-            && (evaluation.after.results.iter()).any(|(key, count)| *count > 1 && new(key))
-    };
-    (!SHAPES_CHANGES_MAY_REPEAT && evaluations.iter().any(repeats))
-        .then_some("shapes-change-repeats-shared-result")
-}
-
-fn initial(rng: &mut Rng, max: u64, inferred: bool) -> Vec<Quad> {
-    let mut quads = Vec::new();
-    for _ in 0..rng.below(max) {
-        add(&mut quads, quad(rng, inferred));
-    }
-    quads
 }
 
 fn difference(left: &[Quad], right: &[Quad]) -> Vec<Quad> {

@@ -6,6 +6,8 @@ use std::path::Path;
 use nrese_rdf::{Dataset, Quad};
 use nrese_rdf_io::{RdfFormat, RdfParser, RdfSerializer};
 
+use crate::turtle_tests::Trickle;
+
 /// `NRESE_W3C_REQUIRED` set and not empty (check.sh and CI set it). P07's
 /// `nrese-corpus::required()` replaces this.
 fn required() -> bool {
@@ -173,10 +175,94 @@ fn what_rdf_xml_cant_hold_is_an_error() {
     assert!(write(&parse("<http://e/s> <http://e/p> \"fine\" .")[0]).is_ok());
 }
 
-/// `xml:lang` takes any text in XML, but a literal's language must be a BCP 47 tag: found by
-/// fuzzing (`nrese-fuzz`), the RDF/XML reader took `"bar"@es/wn` and wrote N-Quads that
-/// didn't read back. Now it refuses the document, as the other readers do; unchecked, it
-/// still takes it.
+/// A blank node label N-Triples allows reads back from our own RDF/XML: U+2070, U+200C and
+/// U+1F600 are XML name characters (XML 1.0 §2.3 `NameStartChar`) that aren't letters,
+/// first in a label and inside it.
+#[test]
+fn blank_node_labels_with_non_letter_name_characters_round_trip() {
+    for c in ['\u{2070}', '\u{200C}', '\u{1F600}'] {
+        for label in [format!("{c}a"), format!("a{c}b")] {
+            let text = format!("_:{label} <http://e/p> <http://e/o> .\n");
+            let quads: BTreeSet<Quad> = RdfParser::from_format(RdfFormat::NQuads)
+                .for_slice(text.as_bytes())
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let mut writer = RdfSerializer::from_format(RdfFormat::RdfXml).for_writer(Vec::new());
+            for quad in &quads {
+                writer.serialize_quad(quad).unwrap();
+            }
+            let written = writer.finish().unwrap();
+            let mut back: Dataset = RdfParser::from_format(RdfFormat::RdfXml)
+                .for_slice(&written)
+                .collect::<Result<_, _>>()
+                .unwrap_or_else(|error| {
+                    panic!("{label:?}: {error}\n{}", String::from_utf8_lossy(&written))
+                });
+            back.canonicalize();
+            let mut expected: Dataset = quads.into_iter().collect();
+            expected.canonicalize();
+            assert_eq!(
+                back,
+                expected,
+                "{label:?}\n{}",
+                String::from_utf8_lossy(&written)
+            );
+        }
+    }
+}
+
+/// `rdf:nodeID` and `rdf:ID` must be XML names (the RDF/XML grammar's `nodeIdAttr` and
+/// `idAttr`: an `NCName`); `×`, `÷` and
+/// U+037E are outside `NameStartChar` and `NameChar` (XML 1.0 §2.3), first or inside.
+#[test]
+fn names_xml_excludes_are_refused_in_node_ids_and_ids() {
+    let read = |attribute: &str, value: &str| {
+        let document = format!(
+            "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:e=\"http://example.com/\">\
+             <rdf:Description {attribute}=\"{value}\"><e:p rdf:resource=\"http://example.com/o\"/></rdf:Description></rdf:RDF>"
+        );
+        RdfParser::from_format(RdfFormat::RdfXml)
+            .with_base_iri("http://example.com/doc")
+            .unwrap()
+            .for_slice(document.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+    };
+    for attribute in ["rdf:nodeID", "rdf:ID"] {
+        assert!(read(attribute, "ab").is_ok(), "{attribute}");
+        for c in ['\u{D7}', '\u{F7}', '\u{37E}'] {
+            for value in [format!("{c}a"), format!("a{c}b")] {
+                assert!(read(attribute, &value).is_err(), "{attribute} {value:?}");
+            }
+        }
+    }
+}
+
+/// An element with a refused term is read on under the same rules: an `rdf:ID` twice in it ends
+/// its count, and one that it shares with a later element takes nothing from that one. Under
+/// another base the same name is another `rdf:ID`.
+#[test]
+fn an_element_read_on_for_its_count_keeps_its_ids_to_itself() {
+    let document = r#"<r:RDF xml:base="urn:x:" xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:">
+<e:C r:about="bad iri"><e:p r:ID="a">1</e:p><e:q r:ID="a">2</e:q></e:C>
+<e:C r:about="urn:s"><e:p r:ID="a">1</e:p></e:C></r:RDF>"#;
+    let rebased = document.replace("<e:q ", "<e:q xml:base=\"urn:y:\" ");
+    // Its class, the first property, and the four statements its `rdf:ID` makes; then the second's.
+    for (document, held) in [(document, (6, true)), (&rebased, (11, false))] {
+        let results: Vec<_> = RdfParser::from_format(RdfFormat::RdfXml)
+            .recovering()
+            .for_slice(document.as_bytes())
+            .collect();
+        let lost: Vec<_> = (results.iter())
+            .filter_map(|result| match result {
+                Err(nrese_rdf_io::RdfParseError::Syntax(error)) => Some(error.statement()?.lost),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lost, [held]);
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 6);
+    }
+}
+
 /// A recovering RDF/XML parser skips the rest of the outermost node element an error is
 /// in, wherever in it the error is (deep inside, or at an end tag), and goes on after it;
 /// XML that isn't well-formed still stops it.
@@ -240,6 +326,10 @@ fn recovering_parsers_skip_bad_node_elements_and_go_on() {
     assert!(subjects(&results).is_empty(), "{results:?}");
 }
 
+/// `xml:lang` takes any text in XML, but a literal's language must be a BCP 47 tag: found by
+/// fuzzing (`nrese-fuzz`), the RDF/XML reader took `"bar"@es/wn` and wrote N-Quads that
+/// didn't read back. Now it refuses the document, as the other readers do; unchecked, it
+/// still takes it.
 #[test]
 fn xml_lang_must_be_a_language_tag() {
     let document = |lang: &str| {
@@ -307,7 +397,8 @@ const PAST: nrese_rdf::TermTooDeep = nrese_rdf::TermTooDeep {
 };
 
 /// RDF/XML reads a triple term nested to the ceiling, and refuses one nested past it, however
-/// far, with the depth refusal; all on a thread with a small stack.
+/// far, with the depth refusal, at the byte after the start tag that passes it (a byte order mark
+/// counted); all on a thread with a small stack.
 #[test]
 fn rdf_xml_reads_triple_terms_to_the_ceiling_and_refuses_past_it() {
     let ceiling = nrese_rdf::MAX_TRIPLE_TERM_DEPTH;
@@ -319,8 +410,112 @@ fn rdf_xml_reads_triple_terms_to_the_ceiling_and_refuses_past_it() {
                 let refused = depths(&nested_triple_terms(levels));
                 assert_eq!(refused, Err(Some(PAST)), "{levels} levels");
             }
+            let document = format!("\u{FEFF}{}", nested_triple_terms(ceiling + 1));
+            let mut quads =
+                RdfParser::from_format(RdfFormat::RdfXml).for_slice(document.as_bytes());
+            let Some(Err(nrese_rdf_io::RdfParseError::Syntax(refused))) = quads.next() else {
+                panic!("a refusal");
+            };
+            let last = "parseType=\"Triple\">";
+            let end = document.rfind(last).map(|at| (at + last.len()) as u64);
+            assert_eq!(Some(refused.location().start.offset), end);
         })
         .expect("a thread")
         .join()
         .expect("read and refused");
+}
+
+/// A recovering RDF/XML parser gives each element it skips once, whatever else is wrong in it:
+/// its span in the document (a byte order mark counted) and the start of the document it reads
+/// under; from a slice and a reader alike. XML that stops being well-formed inside an element
+/// skipped ends the document with that error.
+#[test]
+fn recovering_rdf_xml_gives_the_elements_it_skips() {
+    let several = r#"<r:Description r:about="bad iri"><e:p x="1" x="2">&none;</e:p><e:q xml:lang="a/b"/></r:Description>"#;
+    let empty = r#"<r:Description r:about="also bad"/>"#;
+    let at_its_end = r#"<r:Description r:about="c"><e:p r:resource="d">text</e:p></r:Description>"#;
+    let root = "<r:RDF xml:base=\"http://example.org/\"\n xmlns:r=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:e=\"http://example.org/ns#\">";
+    let good = r#"<r:Description r:about="ok" e:p="1"/>"#;
+    let document =
+        format!("\u{FEFF}{root}\n{several} <!-- between -->\n{empty}{at_its_end}{good}</r:RDF>");
+    let read = |document: &str, slice: bool| {
+        let parser = RdfParser::from_format(RdfFormat::RdfXml).recovering();
+        let items: Vec<_> = match slice {
+            true => parser.for_slice(document.as_bytes()).collect(),
+            false => parser.for_reader(document.as_bytes()).collect(),
+        };
+        let skipped: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                Ok(_) => None,
+                Err(nrese_rdf_io::RdfParseError::Syntax(error)) => Some(error),
+                Err(error) => panic!("{error}"),
+            })
+            .map(|error| {
+                let statement = error.statement().map(|s| {
+                    let span = s.span.start.offset as usize..s.span.end.offset as usize;
+                    (document[span].to_owned(), s.context.clone())
+                });
+                (statement, error.message().to_owned())
+            })
+            .collect();
+        let last = matches!(items.last(), Some(Err(error)) if error.ends_document());
+        (items.len() - skipped.len(), skipped, last)
+    };
+    for slice in [true, false] {
+        let (quads, skipped, _) = read(&document, slice);
+        let statements: Vec<_> = skipped.into_iter().map(|(s, _)| s).collect();
+        let expected =
+            [several, empty, at_its_end].map(|text| Some((text.to_owned(), root.to_owned())));
+        assert_eq!((quads, statements), (1, expected.to_vec()));
+
+        let broken = document.replace("</e:p><e:q", "</e:q><e:q");
+        let (quads, skipped, ends) = read(&broken, slice);
+        assert_eq!((quads, skipped.len(), ends), (0, 2, true), "{skipped:?}");
+        assert!(skipped[1].1.contains("not well-formed"), "{skipped:?}");
+    }
+}
+
+/// The span of what is skipped is exact wherever it starts: at an element that fails in its own
+/// start tag, further in, or as the document's root, at text of any kind between two elements,
+/// and after a byte order mark or a comment; read whole and byte by byte.
+#[test]
+fn a_skipped_span_is_exact_wherever_it_starts() {
+    let names = "xmlns:r=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:e=\"http://example.org/ns#\"";
+    let own = r#"<r:Description r:about="bad iri"><e:p>1</e:p></r:Description>"#;
+    let empty = r#"<r:Description r:about="bad iri"/>"#;
+    let inside = r#"<r:Description r:about="http://example.org/s"><e:p r:resource="bad iri"/></r:Description>"#;
+    let root = inside.replacen(' ', &format!(" {names} "), 1);
+    let wrapper = format!("<r:RDF {names}>");
+    let (mark, comment) = ("\u{FEFF}", "<!-- a comment -->");
+    for (before, skipped, after) in [
+        (format!("{wrapper}{comment}\n"), own, "</r:RDF>"),
+        (format!("{mark}{wrapper}"), empty, "</r:RDF>"),
+        (format!("{wrapper}{comment}\n"), inside, "</r:RDF>"),
+        (format!("{mark}{wrapper}"), "stray", "</r:RDF>"),
+        // The line break is the text's.
+        (format!("{wrapper}{comment}"), "\nstray", "</r:RDF>"),
+        (wrapper.clone(), "<![CDATA[é]]>", "</r:RDF>"),
+        (wrapper, "&missing;", "</r:RDF>"),
+        (mark.to_owned(), &root, ""),
+        (format!("{comment}\n"), &root, "\n"),
+    ] {
+        let document = format!("{before}{skipped}{after}");
+        let parser = || RdfParser::from_format(RdfFormat::RdfXml).recovering();
+        let pieces = Trickle(document.as_bytes());
+        let whole: Vec<_> = parser().for_slice(document.as_bytes()).collect();
+        for items in [whole, parser().for_reader(pieces).collect()] {
+            let errors = items.into_iter().filter_map(Result::err);
+            let spans: Vec<_> = errors
+                .map(|error| match error {
+                    nrese_rdf_io::RdfParseError::Syntax(error) => {
+                        let span = &error.statement().expect("a skipped statement").span;
+                        document[span.start.offset as usize..span.end.offset as usize].to_owned()
+                    }
+                    error => panic!("{error}"),
+                })
+                .collect();
+            assert_eq!(spans, [skipped], "{document}");
+        }
+    }
 }

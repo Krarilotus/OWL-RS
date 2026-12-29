@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::{
     MutationCommand, MutationPipeline, MutationTicket, QlRewritingMode, ReadScope, Requester,
     SolutionsResultFormat, SparqlQueryRequest, SparqlUpdateRequest, StoreConfig, StoreService,
@@ -243,8 +243,11 @@ fn a_reader_of_some_graphs_isnt_told_of_a_hidden_import() {
 /// (`inferred = "visible"`) or, `by_support`, those its graphs support.
 fn reader_of_some_graphs(by_support: bool) -> ReadScope {
     ReadScope::Graphs(Arc::new(GraphAccess {
-        graphs: vec!["http://example.org/open".to_owned()],
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: vec!["http://example.org/open".to_owned()],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: by_support,
         ..GraphAccess::default()

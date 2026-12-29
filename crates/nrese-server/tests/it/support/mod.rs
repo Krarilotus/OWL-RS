@@ -6,8 +6,11 @@ use nrese_store::{StoreConfig, StoreService};
 use tower::util::ServiceExt;
 
 use nrese_server::policy::PolicyConfig;
-use nrese_server::{AppState, DeploymentPosture, build_app};
+use nrese_server::{AppState, DeploymentPosture};
 
+pub use described::{body_is_as_described, build_app};
+
+mod described;
 pub mod held_service;
 
 pub fn test_app() -> Result<axum::Router, Box<dyn std::error::Error>> {
@@ -32,7 +35,7 @@ pub fn test_app_with_posture(
     reasoner_config: ReasonerConfig,
     deployment_posture: DeploymentPosture,
 ) -> Result<axum::Router, Box<dyn std::error::Error>> {
-    let store = started(StoreService::new(StoreConfig::default())?, &reasoner_config)?;
+    let store = StoreService::new(StoreConfig::default())?;
     let reasoner = ReasonerService::new(reasoner_config);
     let state = AppState::new(
         store,
@@ -64,25 +67,12 @@ pub fn test_state_with_store_config(
     policy: PolicyConfig,
     reasoner_config: ReasonerConfig,
 ) -> Result<AppState, Box<dyn std::error::Error>> {
-    let store = started(StoreService::new(store_config)?, &reasoner_config)?;
+    let store = StoreService::new(store_config)?;
     Ok(test_state_with_store(store, policy, reasoner_config))
 }
 
-/// `store` as the server starts it: the inferred stack materialised for the configured
-/// ruleset (its axioms, for an empty store) unless it is current (nrese-server's main).
-fn started(
-    store: StoreService,
-    reasoner_config: &ReasonerConfig,
-) -> Result<StoreService, Box<dyn std::error::Error>> {
-    if let Some(program) = reasoner_config.materialised_program()
-        && !store.reasoning_is_current(&program)
-    {
-        store.rematerialise(&program)?;
-    }
-    Ok(store)
-}
-
-/// An app serving `store` as it is (already loaded or materialised).
+/// An app serving `store`, already loaded or materialised; its open brings the inferences in
+/// line with `reasoner_config` where they aren't.
 pub fn test_app_with_store(
     store: StoreService,
     policy: PolicyConfig,
@@ -185,7 +175,7 @@ fn memory_with_room() -> Option<std::path::PathBuf> {
 
 pub fn minimal_fixture_path() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/ontologies/minimal_services.ttl")
+        .join("../nrese-store/tests/fixtures/minimal_services.ttl")
 }
 
 pub async fn body_text(

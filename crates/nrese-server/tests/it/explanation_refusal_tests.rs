@@ -2,13 +2,12 @@ use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{HeaderMap, Request, StatusCode};
 use nrese_reasoner::{ReasonerConfig, ReasoningMode};
-use nrese_server::build_app;
 use nrese_store::{StoreConfig, StoreService};
 use serde_json::Value;
 use tower::util::ServiceExt;
 
 use crate::access_control_tests::{policy_of, token};
-use crate::support::test_state_with_store_config;
+use crate::support::{build_app, test_state_with_store_config};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 type Response = (StatusCode, HeaderMap, Bytes);
@@ -343,7 +342,8 @@ async fn explanation_refusal_precedes_parameters_and_work() -> TestResult {
     assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
     let body: Value = serde_json::from_slice(&answer.2)?;
     assert_eq!(body["owl2_dl"]["minimal"], true, "{body}");
-    assert_work(&store, before, [2, 2, 1, 1, 2, 1]);
+    // The rules and the engines are asked of one version of the store.
+    assert_work(&store, before, [1, 2, 1, 1, 2, 1]);
     Ok(())
 }
 

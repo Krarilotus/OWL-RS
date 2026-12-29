@@ -19,8 +19,7 @@ use std::sync::Arc;
 use nrese_exec::{Budget, ChargedVec, Reservation};
 use smallvec::SmallVec;
 
-use super::ir::Violation;
-use crate::eval::{Poller, Stopped};
+use super::ir::{RuleId, Violation};
 
 /// A budget without a limit, for a report nothing charges yet.
 pub(crate) fn unlimited() -> Arc<Budget> {
@@ -30,12 +29,14 @@ pub(crate) fn unlimited() -> Arc<Budget> {
 /// The words a group's buffer starts with.
 const FIRST_WORDS: usize = 64;
 
-/// The violations of one rule (by name and arity): `records` of `stride` words each, flat.
+/// The violations of one rule (by id and arity): `records` of `stride` words each, flat.
 #[derive(Debug)]
 struct Group {
     name: String,
     /// The name's bytes, charged when the group is made.
     _name: Reservation,
+    /// The rule's place in its program ([`super::ir::Rule::source`]).
+    source: Option<u32>,
     stride: usize,
     /// Sections keep their order: an evaluation's violations, then the datatype checks'.
     section: u32,
@@ -79,35 +80,6 @@ impl Group {
         }
         self.records = kept;
         self.words.truncate(kept * stride);
-    }
-
-    /// Subtracts sorted witnesses of the same rule and width, in place.
-    fn remove_previous(&mut self, before: &Self, poll: &Poller<'_>) -> Result<(), Stopped> {
-        let stride = self.stride;
-        let mut old = 0;
-        let mut kept = 0;
-        for i in 0..self.records {
-            if poll.tick() {
-                return Err(Stopped);
-            }
-            while old < before.records && before.record(old) < self.record(i) {
-                old += 1;
-                if poll.tick() {
-                    return Err(Stopped);
-                }
-            }
-            if old < before.records && before.record(old) == self.record(i) {
-                continue;
-            }
-            if kept != i {
-                self.words
-                    .copy_within(i * stride..(i + 1) * stride, kept * stride);
-            }
-            kept += 1;
-        }
-        self.records = kept;
-        self.words.truncate(kept * stride);
-        Ok(())
     }
 }
 
@@ -163,6 +135,14 @@ impl<'v> Iterator for Iter<'v> {
     type Item = (&'v str, &'v [u64]);
 
     fn next(&mut self) -> Option<Self::Item> {
+        let ((name, _), record) = self.firing()?;
+        Some((name, record))
+    }
+}
+
+impl<'v> Iter<'v> {
+    /// The next violation, with the rule that fired.
+    fn firing(&mut self) -> Option<(RuleId<'v>, &'v [u64])> {
         loop {
             let run = &self.groups[self.start..self.end];
             let mut best: Option<(usize, &'v [u64])> = None;
@@ -176,7 +156,7 @@ impl<'v> Iterator for Iter<'v> {
             }
             if let Some((i, record)) = best {
                 self.at[i] += 1;
-                return Some((run[i].name.as_str(), record));
+                return Some(((run[i].name.as_str(), run[i].source), record));
             }
             // The run is done: the next one starts where it ended.
             self.start = self.end;
@@ -232,18 +212,23 @@ impl Violations {
         &self.budget
     }
 
-    /// The group of the rule `name` with `stride` variables, made if new; `None` once the
-    /// report has refused (it records nothing more). Not after [`Violations::finish`].
+    /// The group of the check `name`, no program's rule, with `stride` variables, made if new;
+    /// `None` once the report has refused (it records nothing more). Not after
+    /// [`Violations::finish`].
     pub fn group(&mut self, name: &str, stride: usize) -> Option<GroupId> {
+        self.group_of((name, None), stride)
+    }
+
+    /// [`Self::group`] of a rule: rules of one name have groups of their own.
+    pub(crate) fn group_of(&mut self, rule: RuleId<'_>, stride: usize) -> Option<GroupId> {
+        let (name, source) = rule;
         assert!(!self.finished, "a finished list records nothing more");
         if self.refused {
             return None;
         }
-        if let Some(i) = self
-            .groups
-            .iter()
-            .position(|g| g.section == self.section && g.stride == stride && g.name == name)
-        {
+        if let Some(i) = self.groups.iter().position(|g| {
+            (g.section, g.stride, g.source) == (self.section, stride, source) && g.name == name
+        }) {
             return Some(GroupId(i));
         }
         let made = (|| {
@@ -253,6 +238,7 @@ impl Violations {
             Some(Group {
                 name: name.to_owned(),
                 _name: charge,
+                source,
                 stride,
                 section: self.section,
                 records: 0,
@@ -298,7 +284,7 @@ impl Violations {
         true
     }
 
-    /// Sorts each section by rule name and each group's records, without duplicates; in
+    /// Sorts each section by rule and each group's records, without duplicates; in
     /// place, so it can't be refused.
     pub fn finish(&mut self) {
         if self.finished {
@@ -309,7 +295,7 @@ impl Violations {
             group.compact();
         }
         self.groups.sort_unstable_by(|a, b| {
-            (a.section, &a.name, a.stride).cmp(&(b.section, &b.name, b.stride))
+            (a.section, &a.name, a.stride, a.source).cmp(&(b.section, &b.name, b.stride, b.source))
         });
     }
 
@@ -339,68 +325,6 @@ impl Violations {
     /// No violation found, and none missed.
     pub fn consistent(&self) -> bool {
         !self.refused && self.groups.iter().all(|g| g.records == 0)
-    }
-
-    /// The introduced witnesses, compared by rule and bindings. If the base's report is
-    /// incomplete, a witness it didn't list can't be classified as new: keep the refusal.
-    pub(crate) fn remove_previous(
-        &mut self,
-        before: &Self,
-        poll: &Poller<'_>,
-    ) -> Result<(), Stopped> {
-        if !before.complete() {
-            self.refused = true;
-            self.groups.clear();
-            return Ok(());
-        }
-        self.finish();
-        debug_assert!(before.finished);
-        for group in self.groups.iter_mut() {
-            for old in before.groups.iter() {
-                if poll.tick() {
-                    return Err(Stopped);
-                }
-                if old.name == group.name && old.stride == group.stride {
-                    group.remove_previous(old, poll)?;
-                }
-            }
-        }
-        self.groups.retain(|group| group.records != 0);
-        Ok(())
-    }
-
-    /// Takes this report out of the comparison's workspace and charges its retained
-    /// witnesses to `memory`. A refusal in either budget stays a refusal.
-    pub(crate) fn charged_to(
-        self,
-        memory: &Arc<Budget>,
-        poll: &Poller<'_>,
-    ) -> Result<Self, Stopped> {
-        if Arc::ptr_eq(&self.budget, memory) {
-            return Ok(self);
-        }
-        let mut report = Self::new(Arc::clone(memory));
-        let (groups, _held) = self.groups.into_parts();
-        'groups: for old in groups {
-            if poll.tick() {
-                return Err(Stopped);
-            }
-            report.section = old.section;
-            let Some(group) = report.group(&old.name, old.stride) else {
-                break;
-            };
-            for i in 0..old.records {
-                if poll.tick() {
-                    return Err(Stopped);
-                }
-                if !report.record(group, old.record(i).iter().copied()) {
-                    break 'groups;
-                }
-            }
-        }
-        report.refused |= self.refused;
-        report.finish();
-        Ok(report)
     }
 
     /// Every violation is listed: the budget had room for all of them.
@@ -435,20 +359,24 @@ impl Violations {
 
     /// The first listed violation, owned (for its explanation).
     pub fn first(&self) -> Option<Violation> {
-        self.iter().next().map(|(rule, bindings)| Violation {
-            rule: rule.to_owned(),
-            bindings: bindings.to_vec(),
-        })
+        self.owned().next()
     }
 
     /// The listed violations, owned: for oracles and tests.
     pub fn to_vec(&self) -> Vec<Violation> {
-        self.iter()
-            .map(|(rule, bindings)| Violation {
+        self.owned().collect()
+    }
+
+    fn owned(&self) -> impl Iterator<Item = Violation> + '_ {
+        let mut listed = self.iter();
+        std::iter::from_fn(move || {
+            let ((rule, source), bindings) = listed.firing()?;
+            Some(Violation {
                 rule: rule.to_owned(),
+                source,
                 bindings: bindings.to_vec(),
             })
-            .collect()
+        })
     }
 }
 
@@ -476,58 +404,4 @@ fn grow(g: &mut Group) -> bool {
     }
     g.compact();
     g.words.len() <= capacity / 2 && g.words.len() + g.stride <= capacity
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    fn report(words: &[u64]) -> Violations {
-        let mut report = Violations::unlimited();
-        let group = report.group("rule", 1).unwrap();
-        for &word in words {
-            assert!(report.record(group, [word]));
-        }
-        report.finish();
-        report
-    }
-
-    /// Spec: an introduced-only judgement cannot certify a complete answer if it could
-    /// not list all old witnesses. With a complete list it removes exactly equal witnesses.
-    #[test]
-    fn a_witness_difference_requires_a_complete_base_report() {
-        let mut before = Violations::new(Arc::new(Budget::new(1)));
-        assert!(before.group("rule", 1).is_none());
-        before.finish();
-        let mut after = report(&[1]);
-        after.remove_previous(&before, &Poller::never()).unwrap();
-        assert!(
-            !after.complete() && !after.consistent(),
-            "an incomplete base report must retain the refusal"
-        );
-
-        let mut after = report(&[1, 2]);
-        after
-            .remove_previous(&report(&[1, 3]), &Poller::never())
-            .unwrap();
-        assert!(after.complete());
-        assert_eq!(after.iter().collect::<Vec<_>>(), [("rule", &[2][..])]);
-    }
-
-    /// Spec: a cancellation during witness comparison interrupts the judgement.
-    #[test]
-    fn a_witness_difference_stops_while_comparing_bindings() {
-        let fired = AtomicBool::new(false);
-        let stop = || fired.load(Ordering::Relaxed);
-        let poll = Poller::new(&stop).unwrap();
-        assert!(!poll.attempt(nrese_exec::POLL_UNITS as usize - 2));
-        fired.store(true, Ordering::Relaxed);
-
-        let mut after = report(&[1]);
-        assert!(
-            after.remove_previous(&report(&[1]), &poll).is_err(),
-            "a stopped comparison must interrupt the judgement"
-        );
-    }
 }

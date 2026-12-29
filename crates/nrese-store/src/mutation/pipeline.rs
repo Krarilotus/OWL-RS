@@ -17,7 +17,7 @@ use super::record::ReasoningRunRecord;
 use super::ticket::{MutationTicket, publishing};
 use crate::config::ShaclGate;
 use crate::delta::MutationDeltaPreview;
-use crate::error::StoreError;
+use crate::error::{StoreError, StoreResult};
 use crate::graph_store::{GraphDeleteReport, GraphTarget, GraphWriteReport, GraphWriteRequest};
 use crate::service::{ConsistencyReport, PublicationBasis, StoreService, severity};
 use crate::update::{SparqlUpdateRequest, UpdateExecutionReport};
@@ -61,6 +61,10 @@ impl Drop for MutationPipeline {
 }
 
 impl MutationPipeline {
+    /// The write path of a store whose inferences are in line with `reasoner`'s rules already
+    /// ([`Self::open`] brings them in line). Over another store, reads until its first write
+    /// have the inferences as they are stored, `not-certified` unless the store's record
+    /// vouches for them.
     pub fn new(store: Arc<StoreService>, reasoner: Arc<ReasonerService>) -> Self {
         let rules = reasoner
             .config()
@@ -79,6 +83,23 @@ impl MutationPipeline {
             #[cfg(any(test, feature = "fault-points"))]
             holds: Arc::default(),
         }
+    }
+
+    /// The write path of `store` under `reasoner`'s rules, the inferences brought in line with
+    /// them first ([`StoreService::settle_inferences`]): how a program that embeds the store
+    /// opens it. After a write that didn't finish, or a change of rules, that is a rebuild, and
+    /// its error (the process's memory limit, say) is returned. A store has one pipeline at a
+    /// time: opening another replaces its rules and mode. Where the rules name a language string
+    /// without its tag, the store is opened with [`crate::StoreConfig::rules_name_untagged`].
+    pub fn open(store: Arc<StoreService>, reasoner: Arc<ReasonerService>) -> StoreResult<Self> {
+        store.settle_inferences(reasoner.config())?;
+        if reasoner.config().names_untagged() && store.untagged_language_strings() == 0 {
+            let dir = store.config().data_dir.display();
+            tracing::warn!(
+                "the rules of the store in {dir} name a language string without a language, and the store holds none that is stated: one opened for writing without these rules has plain strings instead. Name the plain string in the rules"
+            );
+        }
+        Ok(Self::new(store, reasoner))
     }
 
     pub(crate) fn prepare_from_start(self) -> Arc<Self> {
@@ -127,7 +148,14 @@ impl MutationPipeline {
     /// Retires this pipeline: another one with other rules takes over its store, and this
     /// one's writes are refused ([`MutationError::Retired`]) from now on.
     pub fn retire(&self) {
-        self.preparation.retire();
+        self.preparation.retire(false);
+    }
+
+    /// [`Self::retire`] of a removed repository's pipeline: no other takes over its store, so a
+    /// write that has stopped looking and hasn't claimed its commit is refused too. Waits for a
+    /// commit already claimed to be published.
+    pub(crate) fn retire_removed(&self) {
+        self.preparation.retire(true);
     }
 
     /// Whether [`Self::retire`] was called.
@@ -251,6 +279,7 @@ impl MutationPipeline {
         requester: &crate::Requester,
         ticket: &MutationTicket,
     ) -> Result<MutationCommitReport, MutationError> {
+        ticket.claim(command.kind())?;
         self.apply_noted(command, requester, ticket, None)
     }
 
@@ -263,8 +292,10 @@ impl MutationPipeline {
         ticket: &MutationTicket,
         note: Option<nrese_engine::CommitNote<'p>>,
     ) -> Result<MutationCommitReport, MutationError> {
+        let kind = command.kind();
         let write_stop = WriteStop::new(self, ticket);
-        write_stop.finish(self.apply_noted_inner(command, requester, ticket, note, &write_stop))
+        let result = self.apply_noted_inner(command, requester, ticket, note, &write_stop);
+        ticket.told(kind, write_stop.finish(result))
     }
 
     fn apply_noted_inner<'p>(
@@ -277,7 +308,15 @@ impl MutationPipeline {
     ) -> Result<MutationCommitReport, MutationError> {
         let kind = command.kind();
         let known_error = |error| ticket.end_error(error);
-        let store_error = |source| known_error(MutationError::Store { kind, source });
+        // Every store refusal of this write as its writer may be told it, the SHACL gate's
+        // and the preflight's included (`ReadScope::told_refusal`).
+        let store_error = |source| {
+            // A write's envelope has no limit of its own ([`StoreService::envelope`]).
+            let source = requester
+                .read
+                .told_refusal(source, &self.store.envelope(None));
+            known_error(MutationError::Store { kind, source })
+        };
         write_stop.check_entry()?;
         // A read replica's content is its primary's: refused before anything is interned.
         if let Err(refused) = self.store.refuse_on_replica() {
@@ -313,7 +352,8 @@ impl MutationPipeline {
             }
             #[cfg(test)]
             crate::service::hooks::run(&crate::service::hooks::AFTER_PREFLIGHT);
-            let tx = self.store.engine().transaction();
+            let tx = (self.store.engine().try_transaction())
+                .map_err(|error| store_error(error.into()))?;
             let held_since = trace_ql.then(std::time::Instant::now);
             let Some(rules) = &rules else {
                 break (tx, None, held_since);
@@ -324,12 +364,6 @@ impl MutationPipeline {
             }
             let entry = preparation.entry.lock();
             let covered = cached(&entry, ground_key(tx.base())).is_some();
-            if !covered {
-                self.store
-                    .engine()
-                    .check_writable()
-                    .map_err(|error| store_error(error.into()))?;
-            }
             if covered || self.store.config().replica || rayon::current_thread_index().is_some() {
                 break (tx, Some(entry), held_since);
             }
@@ -383,7 +417,6 @@ impl MutationPipeline {
             // The violations' list draws on the request's envelope: past it, the list stops
             // and the commit is still rejected (the change is inconsistent either way).
             let report_memory = Arc::new(envelope.part());
-            let working_memory = || self.store.operation_memory();
             // A rebuild's own report judges only over a base its record assessed consistent.
             let replica = self.store.config().replica;
             let base_consistent = matches!(
@@ -399,7 +432,6 @@ impl MutationPipeline {
                     &mut tx,
                     &operation,
                     &report_memory,
-                    &working_memory,
                     base_consistent,
                 )
                 .map_err(|interrupted| write_stop.interrupted(&memory, interrupted, store_error))?;
@@ -713,12 +745,17 @@ impl MutationPipeline {
             );
             #[cfg(any(test, feature = "fault-points"))]
             self.wait_hold(HoldPoint::CommitClaim);
-            write_stop.begin_commit()?;
+            let claimed = write_stop.begin_commit()?;
             // What the commit touched, for the support graph sets kept for readers under
             // graph access (only while there are any).
             let supports = self.store.supports();
             let touched = supports.wants_commits().then(|| supports.touched(&tx));
             let before = tx.base().revision();
+            // Nothing pending publishes no version: keep the one the DL gate checked, only then.
+            let unchanged = dl.as_ref().is_some_and(|(gate, _, _)| gate.record_verdict)
+                && tx.pending() == (0, 0)
+                && tx.inferred_pending() == (0, 0);
+            let base = unchanged.then(|| tx.base().clone());
             // Its rights hold from here through the publication (contracts.md, lock order).
             let rights = ticket.hold_rights()?;
             // In quarantine (the base's record holds the rules' hold) the commit checks only its
@@ -728,6 +765,9 @@ impl MutationPipeline {
             let quarantined = crate::service::Certificate::assessment(tx.base(), replica).held;
             if quarantined {
                 self.store.forget_marker(writer).map_err(store_error)?;
+            } else if literal_equality {
+                let marked = self.store.literals_equated(writer, tx.base());
+                marked.map_err(store_error)?;
             }
             // The commit's membership changes are noted in the rewriting its publication gets,
             // the store's, before it publishes; a publication without one notes nothing.
@@ -752,6 +792,7 @@ impl MutationPipeline {
                 );
             }
             drop(tagging);
+            drop(claimed);
             #[cfg(test)]
             if committed.is_err() {
                 crate::service::hooks::run(&crate::service::hooks::AFTER_FAILED_COMMIT);
@@ -775,11 +816,16 @@ impl MutationPipeline {
                     summary.revision,
                 );
                 if gate.record_verdict {
-                    self.store.dl().record(crate::dl::DlStatus {
+                    let status = crate::dl::DlStatus {
                         revision: summary.revision,
                         consistency: gate.checked,
                         left_out,
-                    });
+                    };
+                    // Nothing published: the verdict is the checked version's, not a newer one's.
+                    if let Some(base) = base.as_ref().filter(|_| summary.revision == before) {
+                        PublicationBasis::record_dl(base, status.clone());
+                    }
+                    self.store.dl().record(status);
                 }
             }
             // A no-op keeps its base. A commit that changed the reading cannot keep a program
@@ -804,7 +850,9 @@ impl MutationPipeline {
             #[cfg(test)]
             crate::service::hooks::run(&crate::service::hooks::BEFORE_REVALIDATION);
             // In quarantine the commit checked only its own facts: revalidate everything, so
-            // the store leaves quarantine once the data is repaired. The commit itself stands.
+            // the store leaves quarantine once the data is repaired. The commit itself stands:
+            // where this fails, its caller got what it asked for, the store says whether it is
+            // still in quarantine, and the log says why.
             if quarantined
                 && let Err(error) = self
                     .store
@@ -829,7 +877,7 @@ impl MutationPipeline {
             &shacl_view,
             |view, after| self.view_reason(view, Some(after), &|_| None, &resources),
         )?;
-        write_stop.begin_commit()?;
+        let claimed = write_stop.begin_commit()?;
         let rights = ticket.hold_rights()?;
         if tx.pending() != (0, 0) || tx.inferred_pending() != (0, 0) {
             self.store
@@ -847,6 +895,7 @@ impl MutationPipeline {
                     source: StoreError::Engine(error),
                 }
             })?;
+        drop(claimed);
         drop(rights);
         #[cfg(test)]
         crate::service::hooks::run(&crate::service::hooks::AFTER_WRITE_PUBLICATION);
@@ -916,7 +965,7 @@ const STOP_RETIRED: u8 = 2;
 /// The first stop that fires latches its cause (retirement wins if both hold). A write cut
 /// short by retirement always ends [`MutationError::Retired`] rather than committing or
 /// returning a partial rejection, while a write during which no stop fired still commits
-/// if it reaches the commit claim.
+/// if it reaches the commit claim, unless its store was removed.
 struct WriteStop<'a> {
     pipeline: &'a MutationPipeline,
     ticket: &'a MutationTicket,
@@ -991,6 +1040,8 @@ impl<'a> WriteStop<'a> {
     ) -> MutationError {
         match error {
             StoreError::MaterialisationCancelled => self.caller_error(),
+            // The rebuild's install, not this write's.
+            StoreError::Installed { cause, .. } => store_error(*cause),
             error => store_error(error),
         }
     }
@@ -1030,14 +1081,17 @@ impl<'a> WriteStop<'a> {
         Ok(())
     }
 
-    fn begin_commit(&self) -> Result<(), MutationError> {
-        if self.retired_fired() {
+    /// Claims the commit. No removal comes between the claim and the drop of what this
+    /// returns, which the caller keeps until the commit is published.
+    fn begin_commit(&self) -> Result<parking_lot::MutexGuard<'a, bool>, MutationError> {
+        let removed = self.pipeline.preparation.installation.lock();
+        if *removed || self.retired_fired() {
             return Err(self.retired_error());
         }
         if !self.ticket.begin_commit() {
             return Err(MutationError::Cancelled);
         }
-        Ok(())
+        Ok(removed)
     }
 
     fn finish(

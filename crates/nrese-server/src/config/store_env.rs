@@ -42,6 +42,10 @@ pub(super) fn parse_store_config(
         },
         total_query_memory_bytes: settings::MAX_TOTAL_QUERY_MEMORY_BYTES
             .read_memory_limit(source, machine)? as usize,
+        pattern_limits: nrese_sparql::value::PatternLimits {
+            text: (settings::PATTERN_TEXT.read_bytes_limit(source)?).unwrap_or(0),
+            work: (settings::PATTERN_WORK.read_usize_limit(source)?).unwrap_or(0),
+        },
         huge_pages: settings::HUGE_PAGES.read_choice(
             source,
             &[
@@ -117,11 +121,16 @@ pub(super) fn parse_store_config(
                 nrese_store::InvalidStatements::Strict,
             ],
         )?,
+        quarantine_context_bytes: settings::QUARANTINE_CONTEXT_BYTES.read_bytes_u64(source)?,
+        quarantine_text_bytes: settings::QUARANTINE_TEXT_BYTES.read_bytes_u64(source)?,
         gates_undecided: settings::GATES_UNDECIDED
             .read_choice(source, &[UndecidedPolicy::Mark, UndecidedPolicy::Refuse])?,
         shacl_gate: parse_shacl_gate(source)?,
         shacl_reject_results: settings::SHACL_REJECT_RESULTS.read_usize_limit(source)?,
         dl: parse_dl(source)?,
+        // As found for the commands that only read (`main.rs`).
+        format: nrese_store::StoreFormat::Raised,
+        rules_name_untagged: false, // set at the open too
         // The role is `replication.mode`'s, set at the open (`main.rs`).
         replica: false,
     })

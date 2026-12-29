@@ -32,10 +32,11 @@ import tomllib
 import uuid
 from collections import defaultdict
 from collections.abc import Mapping
+from functools import cached_property
 from pathlib import Path
 
-from .adapters import ADAPTERS, Context, Endpoint, Nrese, adapter, count_all, post, timed_out
-from . import hosts, ns
+from .adapters import ADAPTERS, Context, Endpoint, Nrese, NreseOxigraph, adapter, count_all, timed_out
+from . import clib, hosts, ns
 from .answers import Recorder, capped_post
 from .runtime import (KINDS, ApptainerRuntime, DockerRuntime, DryRuntime, Mount, ProcessRuntime, RootfsRuntime,
                       run_quiet, shell)
@@ -44,6 +45,7 @@ from .datasets import Store
 from .manifest import OPERATIONAL_SETTINGS, Manifest, ManifestError, append_attempts, image_ids
 from .manifest import git as checkout_state
 from .schema import FIELDS, Result, Writer, problems, read
+from .status import verdict
 from .summary import adjudications, summarise
 from .workloads import plans
 
@@ -54,7 +56,7 @@ ROOT = Path(__file__).resolve().parents[3]  # the checkout: the containers' name
 EXPLICIT_ONLY = {"anzograph"}
 IMAGE_LABEL = "owlrs.built-from"  # a suite-built image's context and its tree id (receipts: images)
 SOURCE_LABEL = "owlrs.source-commit"  # the source commit an image built from a checkout compiled (images.sh)
-QUALIFIED_ANSWERS = {"ok", "deviates"}  # a cell's answers qualify when every query's verdict is one of these
+QUALIFIED_ANSWERS = {"ok", "integer-type", "deviates"}  # a cell's answers qualify when every query's verdict is one of these
 
 
 def arguments(argv: list[str]) -> argparse.Namespace:
@@ -119,15 +121,6 @@ def bash() -> str:
             if (parent / "usr/bin/bash.exe").exists():
                 return str(parent / "usr/bin/bash.exe")
     sys.exit("no Git Bash found: set NRESE_BASH to its bash.exe")
-
-
-def verdict(system: dict, workload: dict) -> str | None:
-    have = set(system.get("capabilities", []))
-    missing = [c for c in workload.get("needs", []) if c not in have]
-    alternatives = workload.get("any", [])
-    if alternatives and not have & set(alternatives):
-        missing.append(" or ".join(alternatives))
-    return ", ".join(missing) or None
 
 
 def slug(text: str) -> str:
@@ -237,6 +230,7 @@ class Suite:
         self.made_exports: list[Path] = []  # build exports (P1e), removed after each build
         self.made_images: list[str] = []
         self.written: list[Result] = []
+        self.offered: dict[str, list[bool]] = {}  # cell -> per run, whether the client that acknowledges at once was to ask it
         self.hashed: dict[str, str | None] = {}  # /data input -> its SHA-256 (data_hashes)
         self.built: dict[str, dict] = {}  # program -> the checkout it was built from in this run
         self.image_sources: dict[str, object] = {}  # image id -> where it came from (image_source)
@@ -245,6 +239,7 @@ class Suite:
         self.manifest: Manifest | None = None
         self.answers = (Recorder(self.results, args.answers_reference, adjudications())
                         if args.answers == "full" and not args.dry_run else None)
+        self.prompt_answers = self.answers and Recorder(self.results, args.answers_reference, adjudications())
 
     @property
     def writer(self) -> Writer:
@@ -258,6 +253,11 @@ class Suite:
     @writer.setter
     def writer(self, writer: Writer):
         self._writer = writer
+
+    @cached_property
+    def prompt_writer(self) -> Writer:
+        """The run's prompt.csv (schema.py), created at its first row."""
+        return Writer(self.results / "prompt.csv", echo=lambda line: print(f"{line} (acknowledged at once)"), checkout=self.root)
 
     # --- helpers ---
     def say(self, text: str):
@@ -281,9 +281,42 @@ class Suite:
                                 timeout=timeout, environ=environ).returncode
 
     def emit(self, base: dict, **fields):
-        result = Result(**{**base, **fields})
+        row = {**base, **fields}
+        if row.pop("prompt", False):
+            self.prompt_writer.write(Result(**row))
+            return
+        result = Result(**row)
         self.writer.write(result)
         self.written.append(result)
+
+    @cached_property
+    def prompt_library(self) -> Path | None:
+        """The library that makes the client acknowledge at once (prompt_ack.c); None without Linux and a C compiler."""
+        library = self.results / "logs" / "prompt_ack.so"
+        try:
+            built = sys.platform == "linux" and self.host_command(
+                ["cc", "-shared", "-fPIC", "-O2", "-o", str(library), str(self.root / "benches/suite/prompt_ack.c"), "-ldl"],
+                library.with_suffix(".log")) == 0
+        except OSError:
+            built = False
+        return library if built else None
+
+    def client(self, command: list[str], log: Path, prompt: bool):
+        """Runs the harness's client, for the prompt view acknowledging at once: refused where it did so after fewer
+        receives than the queries it had answered."""
+        told = log.with_suffix(".acks")
+        self.host_command(command, log, **({"environ": {
+            **os.environ, "LD_PRELOAD": str(self.prompt_library), "PROMPT_ACK_COUNT": str(told)}} if prompt else {}))
+        if prompt:
+            mix = json.loads(Path(command[command.index("--report-json") + 1]).read_text(encoding="utf-8"))
+            # A warm-up that timed out had nothing to receive.
+            sent = (sum(len(q.get("latencies_ms") or []) for q in mix["queries"]) + int(command[command.index("--warmup") + 1])
+                    * sum(q.get("first_ms") is not None for q in mix["queries"]) + ((mix.get("throughput") or {}).get("completed") or 0))
+            if not told.exists():  # the library writes it at the client's end, for no receive too
+                raise ValueError("the client left no count of its receives: it didn't run with the library that acknowledges at once")
+            received = int(told.read_text(encoding="utf-8"))
+            if received < sent:
+                raise ValueError(f"the client acknowledged {received} receives at once for {sent} queries")
 
     def stop_server(self, ctx: Context, system, base: dict, served: bool):
         """Stops a system's server; a server that served gets its serve row: its peak with the
@@ -626,6 +659,7 @@ class Suite:
         ctx = Context(self.runtime, self.root, work, logs, self.data, plan.mounts, self.args.timeout_s,
                       {**self.settings, "QUERY_TIMEOUT_S": str(self.args.query_timeout_s)}, run_id, plan.small)
         ctx.services = tuple(plan.services)
+        ctx.clients = max(getattr(plan, "clients", None) or [0])
         base = dict(date=self.date, host=self.host, runtime=self.runtime.kind, system=key, version="-",
                     publish=self.publish(key), workload=plan.workload, tier=plan.tier, regime=regime, run=run)
         self.say(f"\n{key} / {plan.workload} {plan.tier} / {regime} / run {run}")
@@ -675,6 +709,7 @@ class Suite:
                 self.emit(base, task="restart", ms=endpoint.restart_ms if endpoint.restart_ms is not None else "")
             if endpoint.index_status != "ok":
                 return
+            n = None
             if self.settings.get("SKIP_COUNT") == "1":
                 # A lazy reasoner's count of everything forces its whole closure (Jena's
                 # rules on LUBM 10 ran out of heap there); the queries alone then decide.
@@ -686,23 +721,33 @@ class Suite:
                           ms="" if system.answers_only else ms, rows=n if n is not None else "",
                           note=error or ("the rules run at this first query" if system.lazy(regime) else ""))
             if plan.queries or plan.external:
-                for i, mode in enumerate(modes):
+                # The suite's own queries are asked a second time by a client that acknowledges at once.
+                both = (not (self.args.dry_run or plan.external or system.answers_only) and self.prompt_library
+                        and self.runtime.direct(endpoint.server, endpoint.query))
+                self.offered.setdefault(receipts.cell_key(plan.workload, plan.tier, key), []).append(bool(both) and system.persistent and not in_memory)
+                views = [(mode, prompt) for mode in modes for prompt in ((False, True) if both else (False,))]
+                for i, (mode, prompt) in enumerate(views):
                     if i > 0:
-                        # A restart in the next mode: the cache starts empty, so each
-                        # query's first execution is a miss in every mode.
+                        # A restart for the next view: every cache starts empty, so each
+                        # query's first execution is a miss in every mode and for either client.
                         if not system.persistent or in_memory:
                             break
-                        self.stop_server(ctx, system, {**base, "cache": modes[i - 1]}, served=True)
+                        self.stop_server(ctx, system, base, served=endpoint is not None)
                         endpoint = None
-                        ctx.cache = mode
-                        endpoint = system.serve(ctx, store, regime)
-                    if plan.external:
-                        self.external(ctx, plan, key, endpoint, {**base, "cache": mode}, run)
-                    else:
-                        self.queries(ctx, plan, key, system, endpoint, {**base, "cache": mode}, run)
-                base["cache"] = modes[-1]
+                    ctx.cache = mode if mode != "-" else "off"
+                    base |= {"cache": mode, "prompt": prompt}
+                    try:
+                        endpoint = endpoint or self.restarted(ctx, store, system, regime, n)
+                        if plan.external:
+                            self.external(ctx, plan, key, endpoint, base, run)
+                        else:
+                            self.queries(ctx, plan, key, system, endpoint, base, run)
+                    except Exception as e:  # the prompt view's failure costs that view alone
+                        if not prompt:
+                            raise
+                        self.emit(base, task="query", item="*", status="failed", note=str(e))
         except Exception as e:  # a system that fails mustn't stop the suite
-            self.emit(base, task="load" if endpoint is None else "serve", status="failed", note=str(e)[:300])
+            self.emit(base, task="load" if endpoint is None else "serve", status="failed", note=str(e))
         finally:
             def stop():
                 self.stop_server(ctx, system, base, served=endpoint is not None)
@@ -715,11 +760,22 @@ class Suite:
                     self.runtime.attempt(self.runtime.remove_store, store)
                 self.runtime.attempt(lambda: shutil.rmtree(self.runtime.owned_path(str(work))))
 
+    def restarted(self, ctx: Context, store: str, system, regime: str, held: int | None) -> Endpoint:
+        """The next view's server, by the steps the first one went through before it was timed: its version asked, its
+        service index there, everything it holds counted, as many statements as the first one's (`held`)."""
+        endpoint = system.serve(ctx, store, regime)
+        system.version(ctx, endpoint)
+        if endpoint.index_status != "ok":
+            raise RuntimeError(f"its service index: {endpoint.index_status} {endpoint.index_note}")
+        if self.settings.get("SKIP_COUNT") != "1" and (counted := count_all(ctx, endpoint))[0] != held:
+            raise RuntimeError(f"it holds {counted[0]} statements, the first server {held} {counted[2]}")
+        return endpoint
+
     def external(self, ctx: Context, plan, key: str, endpoint: Endpoint, base: dict, run: int):
         """A benchmark's own driver (Plan.external) against the endpoint; its rows as ours."""
         suffix = "" if base["cache"] == "-" else f"-cache-{base['cache']}"
         out = ctx.logs / f"external{suffix}.json"
-        values = {"endpoint": endpoint.query, "update": endpoint.update or "", "out": str(out),
+        values = {"endpoint": endpoint.query.partition("?")[0], "update": endpoint.update or "", "out": str(out),
                   "system": key, "run": str(run)}
         command = [part.format(**values) for part in plan.external]
         rc = self.host_command(command, ctx.logs / f"external{suffix}.txt")
@@ -740,17 +796,22 @@ class Suite:
                                      key, base["cache"], run, query, ctx.logs, self.args.query_timeout_s)
 
     def queries(self, ctx: Context, plan, key: str, system, endpoint: Endpoint, base: dict, run: int):
-        suffix = "" if base["cache"] == "-" else f"-cache-{base['cache']}"
+        prompt = base.get("prompt", False)
+        suffix = ("" if base["cache"] == "-" else f"-cache-{base['cache']}") + ("-prompt" if prompt else "")
+        answers = self.prompt_answers if prompt else self.answers
+        address = self.runtime.direct(endpoint.server, endpoint.query) if prompt else endpoint.query
+        captured = ctx.logs / "prompt" if prompt else ctx.logs  # each view's own answers, by the route it was timed by
+        captured.mkdir(exist_ok=True)
         report = ctx.logs / f"queries{suffix}.json"
         selected = sorted(plan.queries.glob("*.rq"))
         # A log is replayed as it is: each entry once, in order, without a warm-up.
         warmup, runs = ("0", "1") if plan.replay else ("1", str(self.args.query_runs))
-        if self.answers and not plan.replay:
+        if answers and not plan.replay:
             for query in selected:
                 item = (plan.workload, plan.tier, base["regime"], query.name)
-                self.answers.expect(item, key, tuple(plan.all_inputs()))
-                self.answers.check(item, plan.answers.get(query.stem))
-        command = [self.harness(), "query-mix", "--endpoint", endpoint.query, "--queries", str(plan.queries),
+                answers.expect(item, key, tuple(plan.all_inputs()))
+                answers.check(item, plan.answers.get(query.stem))
+        command = [self.harness(), "query-mix", "--endpoint", str(address), "--queries", str(plan.queries),
                    "--label", key, "--warmup", warmup, "--runs", runs,
                    "--timeout-s", str(self.args.query_timeout_s), "--report-json", str(report)]
         if self.args.order == "shuffled" and not plan.replay:
@@ -764,12 +825,14 @@ class Suite:
             # than allowing a failed launcher to reuse it as this run's success.
             if not self.args.dry_run and report.exists():
                 raise ValueError(f"report already exists: {report}")
-            self.host_command(command, ctx.logs / f"queries{suffix}.txt")
+            if address is None:
+                raise ValueError("the server can't be reached at its own address")
+            self.client(command, ctx.logs / f"queries{suffix}.txt", prompt)
             if self.args.dry_run:
                 return
             mix = json.loads(report.read_text(encoding="utf-8"))
             queries = mix["queries"]
-            if sorted(q["id"] for q in queries) != [q.stem for q in selected]:
+            if sorted(q["id"] for q in queries) != sorted(q.stem for q in selected):
                 raise ValueError("query report must contain each selected case exactly once")
             if any(not q.get("error") and (q.get("first_ms") is None or q.get("rows") is None
                    or len(q.get("latencies_ms") or []) != int(runs)) for q in queries):
@@ -777,40 +840,41 @@ class Suite:
         except (OSError, ValueError, KeyError, TypeError) as e:
             error = f"invalid query report: {e}"
             self.emit(base, task="query", item="*", status="failed", note=error)
-            if self.answers and not plan.replay:
+            if answers and not plan.replay:
                 for query in selected:
-                    self.answers.capture(capped_post, endpoint.query,
-                                         (plan.workload, plan.tier, base["regime"], query.name),
-                                         key, base["cache"], run, query, ctx.logs, self.args.query_timeout_s,
-                                         prior_error=error)
+                    answers.capture(capped_post, str(address), (plan.workload, plan.tier, base["regime"], query.name),
+                                    key, base["cache"], run, query, captured, self.args.query_timeout_s,
+                                    prior_error=error)
             return
         for clients in plan.clients:
             # Concurrent clients, one level at a time: the slowest query's p99 as the time,
             # completed queries as rows, queries per second in the note.
-            level = ctx.logs / f"clients-{clients}{suffix}.json"
-            self.host_command([self.harness(), "query-mix", "--endpoint", endpoint.query, "--queries",
-                               str(plan.queries), "--label", key, "--warmup", "0", "--runs", "1",
-                               "--timeout-s", str(self.args.query_timeout_s), "--clients", str(clients),
-                               "--duration-s", str(plan.duration_s), "--report-json", str(level)],
-                              ctx.logs / f"clients-{clients}{suffix}.txt")
+            level, why = ctx.logs / f"clients-{clients}{suffix}.json", ""
             try:
+                self.client([self.harness(), "query-mix", "--endpoint", str(address), "--queries",
+                             str(plan.queries), "--label", key, "--warmup", "0", "--runs", "1",
+                             "--timeout-s", str(self.args.query_timeout_s), "--clients", str(clients),
+                             "--duration-s", str(plan.duration_s), "--report-json", str(level)],
+                            ctx.logs / f"clients-{clients}{suffix}.txt", prompt)
                 throughput = json.loads(level.read_text(encoding="utf-8")).get("throughput")
-            except (OSError, ValueError):
-                throughput = None
+            except (OSError, ValueError) as error:
+                throughput, why = None, f": {error}"
             if not throughput:
-                self.emit(base, task="query", item=f"clients-{clients}", status="failed", note="no throughput report")
+                self.emit(base, task="query", item=f"clients-{clients}", status="failed", note=f"no throughput report{why}")
                 continue
             p99 = max((q["p99_ms"] for q in throughput["per_query"] if q.get("p99_ms") is not None), default=None)
             self.emit(base, task="query", item=f"clients-{clients}", repeat=1,
                       status="ok" if not throughput["errors"] else "failed", ms=p99 if p99 is not None else "",
                       rows=throughput["completed"],
                       note=f"{throughput['queries_per_s']:.1f} queries/s; {throughput['errors']} errors; "
-                           f"time = the slowest query's p99")
+                           f"time = the slowest query's p99"
+                           + "".join(f"; first of {e['count']} {e['kind']}: {e['first']}"
+                                     for e in throughput.get("first_errors", [])))
         for q in queries:
             if q.get("error"):
                 timeout = "timed out" in q["error"].lower() or "timeout" in q["error"].lower()
                 self.emit(base, task="query", item=q["id"], status="timeout" if timeout else "failed",
-                          note=q["error"][:300])
+                          note=q["error"])
                 continue
             expected = (plan.expected or {}).get(q["id"])
             wrong = expected is not None and q.get("rows") != expected
@@ -825,12 +889,12 @@ class Suite:
                 self.emit(base, task="query", item=q["id"], repeat=i, status="wrong" if wrong else "ok",
                           ms="" if system.answers_only or latency is None else latency,
                           rows=q.get("rows") if q.get("rows") is not None else "", note=note)
-        if self.answers and not plan.replay:
+        if answers and not plan.replay:
             failures = {q["id"]: q["error"] for q in queries if q.get("error")}
             for query in selected:
-                self.answers.capture(capped_post, endpoint.query, (plan.workload, plan.tier, base["regime"], query.name),
-                                     key, base["cache"], run, query, ctx.logs, self.args.query_timeout_s,
-                                     prior_error=failures.get(query.stem))
+                answers.capture(capped_post, str(address), (plan.workload, plan.tier, base["regime"], query.name),
+                                key, base["cache"], run, query, captured, self.args.query_timeout_s,
+                                prior_error=failures.get(query.stem))
 
     def writes(self, ctx: Context, endpoint: Endpoint, base: dict):
         report = ctx.logs / "write-scaling.json"
@@ -894,7 +958,9 @@ class Suite:
         """A kit's own driver (Plan.driver) for `keys` on one tier: its steps in order, then
         every results.csv they wrote below {results} into the run's results.csv. {results} is
         this run's own (its stamp): kits append, and an earlier run into the same results
-        directory would be imported again."""
+        directory would be imported again. Of a qualifying run ({results}/qualify) only its counts
+        and its failures count: it ran untimed, and the kit may have failed it for two engines'
+        counts, which no single row says."""
         out = self.results / "driver" / slug(f"{self.stamp}-{plan.workload}-{plan.tier}")
         logs = self.results / "logs" / slug(f"{self.stamp}-driver-{plan.workload}-{plan.tier}")
         values = {"results": str(out), "systems": ",".join(keys), "tier": plan.tier, "runs": str(self.args.runs)}
@@ -909,7 +975,12 @@ class Suite:
             return
         imported = 0
         for path in sorted(out.rglob("results.csv")) if out.exists() else []:
+            qualifying = "qualify" in path.relative_to(out).parts
             for row in read(path):
+                if qualifying and row["task"] in ("reason", "load"):
+                    if row["status"] == "ok":
+                        continue
+                    row["ms"] = ""
                 result = Result(**{k: row.get(k, "") for k in FIELDS})
                 if problems(result):
                     self.say(f"    {path}: a row the schema refuses ({'; '.join(problems(result))}): left out")
@@ -1011,11 +1082,16 @@ class Suite:
         if not self.ensure_images(images):
             return 1
         # Every image the run's containers use, resolved to its ID now, before anything is timed
-        # (ns.pin_images): one that can't be stops the run; none is pulled or re-resolved later.
+        # (ns.pin_images): one that can't be stops the run; none is pulled or re-resolved later. So does
+        # a build named by the job whose server wouldn't start in NRESE's image (clib.py).
         if self.args.runtime == "docker" and not self.args.dry_run:
             try:
                 ns.pin_images(list(images), self.root)
-            except ns.ImageError as error:
+                # nrese-oxigraph is an Nrese too, on a build of its own.
+                if nrese := next((system for _, _, system, _ in chosen
+                                  if isinstance(system, Nrese) and not isinstance(system, NreseOxigraph)), None):
+                    clib.refuse_newer(["release/nrese-server"], nrese.rust_image(ctx), self.root, "suite")
+            except (ns.ImageError, clib.TooNew) as error:
                 self.say(f"images: {error}")
                 return 1
         if self.manifest and self.args.runtime == "docker":
@@ -1107,9 +1183,13 @@ class Suite:
         ctx = self.context_for_images()
         pins = ns.pinned(self.root)  # the ids the containers ran (runtime.py), never a tag looked up again
         child = plan.kind in ("kit", "driver")
-        out = {}
+        out, plans = {}, {}
         for key, system in cells:
             cell = receipts.cell_key(plan.workload, plan.tier, key)
+            if plan.queries and not plan.external:  # what it was to do, by which its rows are judged whole (versus.py)
+                plans[cell] = {"queries": sorted(q.stem for q in plan.queries.glob("*.rq")), "repeats": 1 if plan.replay else self.args.query_runs,
+                               "views": ["plain", "prompt"] if self.offered.get(cell) and all(self.offered[cell]) else ["plain"],
+                               "answers": "captured" if self.answers and not plan.replay else "counts"}
             rows = [receipts.csv_row(r) for r in self.written
                     if (r.workload, r.tier, r.system) == (plan.workload, plan.tier, key)]
             pair = summarise(rows).get((plan.workload, plan.tier, key))
@@ -1132,7 +1212,7 @@ class Suite:
                 "data": mine if child else self.data_receipt(plan, key),
                 "outcome": pair.outcome() if pair else {"outcome": "skipped"},
                 "answers": "pending" if self.answers else "not captured"}
-        self.manifest.update(cells=out, data_hash_s=round(self.hash_s, 1))
+        self.manifest.update(cells=out, plans=plans, data_hash_s=round(self.hash_s, 1))
 
     def build_receipt(self, system) -> dict:
         """What the cell's compiled programs were: built in this run from a checkout (its state when
@@ -1640,6 +1720,8 @@ def main(argv: list[str], systems: dict, workloads: dict, root: Path) -> int:
             raise
     finally:
         if suite.answers and suite.runtime.attempt(lambda: print(f"answers: {suite.answers.write()}")):
+            if suite.prompt_answers.expected:
+                suite.runtime.attempt(lambda: print(f"answers: {suite.prompt_answers.write(suite.results / 'prompt-answers.json')}"))
             suite.runtime.attempt(suite.answer_receipts)  # written: the receipts' answers are this run's
         suite.runtime.attempt(suite.cleanup)
         atexit.unregister(suite.cleanup)

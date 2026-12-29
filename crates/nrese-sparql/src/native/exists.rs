@@ -6,7 +6,8 @@
 //!
 //! - **Uncorrelated.** Where P reads μ only through variables its own patterns bind, μ
 //!   agrees with one of P's solutions on the variables they share: a semi-join (UNDEF
-//!   compatible with any value).
+//!   compatible with any value). Values few beside P's statements are looked up in the index
+//!   instead, where P is triple patterns that meet in one ([`Context::looked_up`]; `MINUS` too).
 //! - **Correlated filters.** Filters at the top of P may read other variables of μ
 //!   (`FILTER EXISTS { ?y :age ?b FILTER(?b > ?a) }`). P without them is joined to μ's
 //!   distinct values of the variables involved, and the filters run on the joined rows.
@@ -16,26 +17,37 @@
 //!   decides that before the query starts.
 //!
 //! An `EXISTS` nested in an expression (`FILTER(?x || EXISTS {…})`, `BIND(EXISTS {…} AS
-//! ?b)`, an OPTIONAL's condition) becomes a boolean column that the expression reads in
-//! its place ([`Context::with_exists`]).
+//! ?b)`, an OPTIONAL's condition, an ORDER BY key) becomes a boolean column that the
+//! expression reads in its place ([`Context::with_exists`]). One in an aggregate's argument
+//! is refused as unsupported, as is one in an ORDER BY key whose pattern has a triple term
+//! with variables.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nrese_rdf::{Literal, Term, Variable};
 use nrese_sparql_syntax::algebra::{
     AggregateExpression, Expression, GraphPattern, OrderExpression,
 };
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern};
+use nrese_sparql_syntax::visit::{Node, NodeMut};
 
+use nrese_engine::{Seek, TermId};
 use nrese_exec::join::{
     anti_join_in_place, compatible_mask, outer_join_with_undef, semi_join_in_place,
 };
-use nrese_exec::{IdTable, UNDEF};
+use nrese_exec::narrow::row_index;
+use nrese_exec::{IdTable, Reservation, UNDEF};
 
+use super::known_rows::ASKED_ROWS;
 use super::{
-    Context, GraphScope, NativeResult, Solutions, bound_variables, expr, has_undef, pushdown,
-    shared_columns, supported,
+    Context, GraphScope, NativeResult, Slot, Solutions, bound_variables, expr, has_undef, pushdown,
+    search, shared_columns, sort_scratch_bytes, supported,
 };
+
+/// Whether a table of `rows` rows can be sorted: its last row has a row number.
+pub(super) fn sortable(rows: usize) -> bool {
+    row_index(rows.saturating_sub(1)).is_ok()
+}
 
 /// Whether the native executor evaluates `expression` on solutions of `outer` (the
 /// variables in scope where it stands), `EXISTS` included.
@@ -52,7 +64,9 @@ pub(super) fn supported_expression(expression: &Expression, outer: &[Variable]) 
 fn top_filters(pattern: &GraphPattern) -> (Vec<&Expression>, &GraphPattern) {
     let mut conjuncts = Vec::new();
     let mut inner = pattern;
-    while let GraphPattern::Filter { expr, inner: next } = inner {
+    while let GraphPattern::Filter { expr, inner: next } = inner
+        && !super::search::holds(expr)
+    {
         pushdown::conjuncts_of(expr, &mut conjuncts);
         inner = next;
     }
@@ -135,6 +149,13 @@ pub(super) fn correlation_safe(pattern: &GraphPattern, outer: &[Variable]) -> bo
     }
 }
 
+/// Whether evaluation puts the values of the solutions outside, over `outer`, into an `EXISTS`
+/// instead of joining it: where it draws (`draws`), or `pattern`, the part of it that is
+/// evaluated, isn't [`correlation_safe`].
+pub(super) fn puts_in(pattern: &GraphPattern, draws: bool, outer: &[Variable]) -> bool {
+    draws || !correlation_safe(pattern, outer)
+}
+
 /// Every variable `pattern` mentions where the outside can see it (a subquery's own
 /// variables only if it projects them).
 pub(super) fn mentioned(pattern: &GraphPattern) -> Vec<Variable> {
@@ -213,7 +234,9 @@ fn walk_pattern(pattern: &GraphPattern, out: &mut Walk) {
         GraphPattern::Extend { inner, bindings } => {
             walk_pattern(inner, out);
             for (variable, expression) in bindings {
-                push(out, variable);
+                if !super::substitute::compares(variable) {
+                    push(out, variable);
+                }
                 walk_expression(expression, out);
             }
         }
@@ -376,7 +399,72 @@ fn split(
     }
 }
 
+/// What `arm` filters if it is what `first`, a basic graph pattern, has no solution for: `{ … FILTER NOT
+/// EXISTS { first } }`, as the OWL 2 QL rewriting adds the solutions only it finds. Evaluation joins that
+/// `EXISTS` ([`correlation_safe`]), so beside `first` in a union its rows are the ones to join.
+pub(super) fn new_beside<'p>(
+    arm: &'p GraphPattern,
+    first: &GraphPattern,
+) -> Option<&'p GraphPattern> {
+    match arm {
+        GraphPattern::Filter {
+            expr: Expression::Not(exists),
+            inner,
+        } if matches!(first, GraphPattern::Bgp { .. })
+            && matches!(&**exists, Expression::Exists(pattern) if **pattern == *first) =>
+        {
+            Some(inner)
+        }
+        _ => None,
+    }
+}
+
+/// Keeps the rows of `solutions` that a row of `found` is compatible with, or the others if not `matching`.
+fn keep_compatible(
+    solutions: &mut Solutions,
+    found: &Solutions,
+    matching: bool,
+) -> NativeResult<()> {
+    let (lk, rk) = shared_columns(solutions, found);
+    let (table, found) = (&mut solutions.table, &found.table);
+    if has_undef(table, &lk) || has_undef(found, &rk) {
+        // An unbound variable isn't put into the pattern: any value matches.
+        let mask = compatible_mask(table, found, &lk, &rk, false)
+            .map_err(crate::QueryEvaluationError::from)?;
+        table.retain_mask(&mask.iter().map(|m| *m == matching).collect::<Vec<_>>());
+        return Ok(());
+    }
+    match matching {
+        true => semi_join_in_place(table, found, &lk, &rk),
+        false => anti_join_in_place(table, found, &lk, &rk),
+    }
+    .map_err(crate::QueryEvaluationError::from)?;
+    Ok(())
+}
+
+/// How deep in one another rows are tested in two parts ([`Context::by_names`]), for each name that only some of them have:
+/// what is inside is evaluated twice then, so each level doubles it. Further in the rows are tested together, and one may
+/// be missing.
+const PARTED: usize = 10;
+
 impl Context<'_> {
+    /// The rows of `solutions` that none of `found` is compatible with.
+    pub(super) fn not_among(
+        &self,
+        mut solutions: Solutions,
+        found: &Solutions,
+    ) -> NativeResult<Solutions> {
+        let start = std::time::Instant::now();
+        let input = solutions.table.len();
+        keep_compatible(&mut solutions, found, false)?;
+        if self.trace.is_some() {
+            let detail = format!("the {} row(s) of the pattern before", found.table.len());
+            let estimate = Some((input as f64 * 0.9).round() as u64);
+            self.note("anti join", detail, estimate, solutions.table.len(), start);
+        }
+        Ok(solutions)
+    }
+
     /// A variable no query can name, for a column the executor adds for itself (`what`, one
     /// word: [`nrese_sparql_syntax::internal::variable`]).
     pub(super) fn synthetic(&self, what: &str) -> Variable {
@@ -434,6 +522,19 @@ impl Context<'_> {
         } else {
             "anti join"
         };
+        let (settled, parted) = self.by_names(&solutions, pattern);
+        let pattern = settled.as_ref().unwrap_or(pattern);
+        if parted.is_some() {
+            let mask = self.exists_mask(&solutions, pattern)?;
+            let kept: Vec<bool> = mask.iter().map(|m| *m == keep_matching).collect();
+            solutions.table.retain_mask(&kept);
+            note(
+                joined,
+                "EXISTS by the names a row has a value for".to_owned(),
+                solutions.table.len(),
+            );
+            return Ok(solutions);
+        }
         let (conjuncts, inner) = top_filters(pattern);
         // A pattern that draws is evaluated for each row it tests, as SPARQL's substitution
         // does: never once for all, nor once per distinct value.
@@ -445,7 +546,7 @@ impl Context<'_> {
         let mask = if correlated {
             self.exists_mask(&solutions, pattern)?
         } else {
-            if per_row || !correlation_safe(inner, &solutions.vars) {
+            if puts_in(inner, per_row, &solutions.vars) {
                 let mask = self.exists_substituted(&solutions, pattern, per_row)?;
                 solutions
                     .table
@@ -457,6 +558,19 @@ impl Context<'_> {
                 note("exists per value", detail.to_owned(), solutions.table.len());
                 return Ok(solutions);
             }
+            // No row is left to test. The pattern is evaluated all the same where an `EXISTS` in it
+            // has a `SERVICE`: that one's rows are the pattern's, so its requests are made, and
+            // what is wrong with a vector search is told.
+            let mut calls =
+                |node: Node<'_>| matches!(node, Node::Pattern(GraphPattern::Service { .. }));
+            if solutions.table.is_empty() && !pattern.find(&mut calls) {
+                note(
+                    joined,
+                    "EXISTS not read: no row is left to test".to_owned(),
+                    0,
+                );
+                return Ok(solutions);
+            }
             // One evaluation, one semi- or anti-join. Only the shared variables' distinct
             // values matter: the pattern as a set over them (`sets`), which can make a
             // pattern a sorted group walk of its shared variable.
@@ -465,45 +579,195 @@ impl Context<'_> {
             shared.retain(|v| solutions.column(v).is_some());
             // In GRAPH ?g the graph is a shared variable too, which the set would drop.
             let in_default = matches!(*self.graph.borrow(), GraphScope::Default);
-            let found = if self.as_written || shared.is_empty() || !in_default {
-                self.eval(pattern)?
-            } else {
-                self.eval_set(pattern, &shared)?
+            // A canonical read passes over no value: of many rows it would ask each.
+            let each = self.snapshot.reads_canonically() && solutions.table.len() > ASKED_ROWS;
+            let looked = match each {
+                true => None,
+                false => self.looked_up(&solutions, pattern)?,
             };
-            let (lk, rk) = shared_columns(&solutions, &found);
-            let names: Vec<String> = lk.iter().map(|&c| solutions.vars[c].to_string()).collect();
+            let from_rows = match looked.is_none() && in_default && !self.as_written {
+                true => self.set_from(&solutions, pattern, &shared)?,
+                false => None,
+            };
+            let how = match (&looked, &from_rows) {
+                (Some(_), _) => "by index looks",
+                (None, Some(_)) => "from the rows",
+                (None, None) => "once",
+            };
+            let found = match looked.or(from_rows) {
+                Some(found) => found,
+                None if self.as_written || shared.is_empty() || !in_default => {
+                    self.eval(pattern)?
+                }
+                None => self.eval_set(pattern, &shared)?,
+            };
+            let shared = shared_columns(&solutions, &found).0;
+            let names = shared.iter().map(|&c| solutions.vars[c].to_string());
+            let names: Vec<String> = names.collect();
             let detail = format!(
-                "EXISTS once, as a set of {} row(s) over {}",
+                "EXISTS {how}, as a set of {} row(s) over {}",
                 found.table.len(),
                 names.join(" ")
             );
-            if !has_undef(&solutions.table, &lk) && !has_undef(&found.table, &rk) {
-                match keep_matching {
-                    true => semi_join_in_place(&mut solutions.table, &found.table, &lk, &rk),
-                    false => anti_join_in_place(&mut solutions.table, &found.table, &lk, &rk),
-                }
-                .map_err(crate::QueryEvaluationError::from)?;
-                self.consumed(found);
-                note(joined, detail, solutions.table.len());
-                return Ok(solutions);
-            }
-            // An unbound variable isn't put into the pattern: any value matches.
-            let mask = compatible_mask(&solutions.table, &found.table, &lk, &rk, false)
-                .map_err(crate::QueryEvaluationError::from)?;
+            keep_compatible(&mut solutions, &found, keep_matching)?;
             self.consumed(found);
-            let kept = mask.iter().filter(|m| **m == keep_matching).count();
-            note(joined, detail, kept);
-            mask
+            note(joined, detail, solutions.table.len());
+            return Ok(solutions);
         };
-        if correlated {
-            let kept = mask.iter().filter(|m| **m == keep_matching).count();
-            let detail = "the pattern once, joined to the rows' distinct values".to_owned();
-            note("correlated exists", detail, kept);
-        }
         solutions
             .table
             .retain_mask(&mask.iter().map(|m| *m == keep_matching).collect::<Vec<_>>());
+        let detail = "the pattern once, joined to the rows' distinct values".to_owned();
+        note("correlated exists", detail, solutions.table.len());
         Ok(solutions)
+    }
+
+    /// The distinct values of the variables `rows` share with `pattern` for which it has a
+    /// solution, each looked up in the index: what a semi- or anti-join of `rows` with
+    /// `pattern` needs of it. `None` where it is to be evaluated instead:
+    ///
+    /// - the rows aren't few against each triple pattern (by their number, before any value
+    ///   is read), are too many to sort, or a shared variable is unbound in one. A look costs
+    ///   what a scan or a group walk does for 30 to 75 statements: a third of the rows
+    ///   [`Self::index_join`] allows;
+    /// - it isn't triple patterns alone, or some names of these (another is its own then), each
+    ///   read from one graph's index. (So it draws nothing and calls nothing.) Several must meet
+    ///   in one shared variable and no other: then they hold together where each holds.
+    ///
+    /// A look ends at the first match, however many a value has. The values ascend, and a
+    /// miss names the next one its triple pattern has ([`nrese_engine::ProbeCursor::seek`]):
+    /// those before it are passed over, so a pattern with few distinct values takes few looks.
+    pub(super) fn looked_up(
+        &self,
+        rows: &Solutions,
+        pattern: &GraphPattern,
+    ) -> NativeResult<Option<Solutions>> {
+        let triples = match pattern {
+            GraphPattern::Project { inner, .. } => &**inner,
+            other => other,
+        };
+        let GraphPattern::Bgp { patterns } = triples else {
+            return Ok(None);
+        };
+        let few = |count: u64| self.index_join(rows.table.len().saturating_mul(3), count);
+        // No triple pattern has more statements than the store.
+        let all = self.snapshot.len_in(self.model);
+        // An empty group binds nothing, so there is nothing to look for.
+        if patterns.is_empty() || self.as_written || !few(all) || !sortable(rows.table.len()) {
+            return Ok(None);
+        }
+        let start = std::time::Instant::now();
+        let mut shared = Vec::new();
+        bound_variables(pattern, &mut shared);
+        shared.retain(|v| rows.column(v).is_some());
+        // Each triple pattern with its count, and the places of the shared variables in it.
+        let mut scans = Vec::with_capacity(patterns.len());
+        let mut own: Vec<Variable> = Vec::new();
+        for triple in patterns {
+            if search::is_search(triple, patterns) || self.is_spatial(triple) {
+                return Ok(None);
+            }
+            let Some(scan) = self.scan_pattern(triple) else {
+                return Ok(None);
+            };
+            let mut places = Vec::new();
+            for (place, slot) in scan.slots.iter().enumerate() {
+                let Slot::Var(v) = slot else { continue };
+                match shared.iter().position(|s| s == v) {
+                    Some(key) => places.push((place, key)),
+                    None if own.contains(v) => return Ok(None),
+                    None => own.push(v.clone()),
+                }
+            }
+            let one_graph = matches!(scan.slots[3], Slot::Const(_));
+            if !one_graph || places.is_empty() || (patterns.len() > 1 && shared.len() > 1) {
+                return Ok(None);
+            }
+            scans.push((0, scan, places));
+        }
+        for (count, scan, _) in &mut scans {
+            *count = (self.snapshot).estimate_in(self.model, &scan.quad_pattern());
+            if !few(*count) {
+                return Ok(None);
+            }
+        }
+        scans.sort_by_key(|&(count, ..)| count);
+        let columns: Vec<usize> = shared.iter().filter_map(|v| rows.column(v)).collect();
+        if columns.is_empty() || has_undef(&rows.table, &columns) {
+            return Ok(None);
+        }
+        // The rows' distinct values, ascending.
+        let bytes = rows.table.len().saturating_mul(8 * columns.len());
+        let mut keys = self.made(bytes, || {
+            let copied = columns.iter().map(|&c| rows.table.column(c).to_vec());
+            Ok(Solutions {
+                vars: shared,
+                table: IdTable::from_columns(copied.collect()),
+                ordered: false,
+            })
+        })?;
+        // The sort's scratch, then the mask in its place: a byte a value, less than the scratch.
+        let refused = crate::QueryEvaluationError::MemoryLimit;
+        let mut held = Reservation::new(&*self.budget);
+        self.charge(&mut held, sort_scratch_bytes(&keys.table))?;
+        keys.table.dedup();
+        let asked = keys.table.len();
+        held.resize(asked).map_err(refused)?;
+        let mut mask = vec![false; asked];
+        let mut cursors: Vec<_> = (scans.iter())
+            .map(|_| self.snapshot.probe_cursor(self.model))
+            .collect();
+        // A canonical read looks a value up by its representative: the next value it names
+        // says nothing of the values after this one.
+        let passes_over = columns.len() == 1 && !self.snapshot.reads_canonically();
+        let (mut row, mut looks) = (0, 0usize);
+        while row < asked {
+            let mut next = 0;
+            mask[row] = true;
+            for ((_, scan, places), cursor) in scans.iter_mut().zip(&mut cursors) {
+                if looks.is_multiple_of(1024) {
+                    self.check()?;
+                }
+                looks += 1;
+                #[cfg(test)]
+                super::graph_tests::checkpoint();
+                for &(place, key) in places.iter() {
+                    scan.slots[place] = Slot::Const(TermId::from_raw(keys.table.get(row, key)));
+                }
+                let quad = scan.quad_pattern();
+                let seek = match places[..] {
+                    [(place, _)] => cursor.seek(&quad, place),
+                    _ if cursor.exists(&quad) => Seek::Found,
+                    _ => Seek::Missing,
+                };
+                match seek {
+                    Seek::Found => continue,
+                    Seek::Next(value) => next = value,
+                    Seek::Exhausted => next = UNDEF,
+                    Seek::Missing => {}
+                }
+                mask[row] = false;
+                break;
+            }
+            row += 1;
+            if passes_over {
+                row += keys.table.column(0)[row..].partition_point(|&value| value < next);
+            }
+        }
+        // What a read was refused shows here: it may have ended early.
+        self.check()?;
+        keys.table.retain_mask(&mask);
+        if self.trace.is_some() {
+            let detail = format!("{pattern} | {asked} values, {looks} looks");
+            self.note(
+                "index look",
+                detail,
+                Some(asked as u64),
+                keys.table.len(),
+                start,
+            );
+        }
+        Ok(Some(keys))
     }
 
     /// Whether a top filter conjunct of `pattern` reads only variables that the filtered
@@ -593,6 +857,45 @@ impl Context<'_> {
         Ok(mask)
     }
 
+    /// Which triples are one search is what an `EXISTS` says with a row's values in it, and the rewriting leaves
+    /// names it holds together apart ([`search::hold`]). So `pattern` with one name for those that every row has a
+    /// value for, if there are any; and a column of such a name that only some have one in: those rows are tested apart.
+    fn by_names(
+        &self,
+        solutions: &Solutions,
+        pattern: &GraphPattern,
+    ) -> (Option<GraphPattern>, Option<usize>) {
+        let (mut every, mut some) = (HashSet::new(), None);
+        let held = match self.as_written {
+            true => super::search::held_names(pattern),
+            false => Default::default(),
+        };
+        for name in held {
+            let Some(column) = solutions.column(&name) else {
+                continue;
+            };
+            let ids = solutions.table.column(column).iter();
+            match ids.filter(|&&id| id != UNDEF).count() {
+                0 => {}
+                bound if bound == solutions.table.len() => {
+                    every.insert(name);
+                }
+                _ => some = some.or(Some(column)),
+            }
+        }
+        let settled = (!every.is_empty()).then(|| {
+            let mut settled = pattern.clone();
+            // One look into the index: without a `sameAs` statement a node has one name.
+            let stated = |same| self.snapshot.estimate_in(self.model, &same) > 0;
+            let equal = super::equality::same_as(&self.snapshot).is_some_and(stated);
+            let made: &dyn Fn() -> Variable = &|| self.synthetic("name");
+            let made = equal.then_some(made);
+            super::search::settle(NodeMut::Pattern(&mut settled), &every, made);
+            settled
+        });
+        (settled, some)
+    }
+
     /// Per row of `solutions`, whether `EXISTS { pattern }` holds.
     pub(super) fn exists_mask(
         &self,
@@ -602,16 +905,48 @@ impl Context<'_> {
         if solutions.table.is_empty() {
             return Ok(Vec::new());
         }
+        let (settled, parted) = self.by_names(solutions, pattern);
+        let pattern = settled.as_ref().unwrap_or(pattern);
+        let deep = self.parted.get();
+        if parted.is_some() && deep >= PARTED {
+            self.too_deep.set(true);
+        } else if let Some(column) = parted {
+            self.parted.set(deep + 1);
+            let ids = solutions.table.column(column);
+            let bound: Vec<bool> = ids.iter().map(|&id| id != UNDEF).collect();
+            let mut mask = vec![false; bound.len()];
+            for side in [true, false] {
+                let own: Vec<bool> = bound.iter().map(|&bound| bound == side).collect();
+                let mut table = solutions.table.clone();
+                table.retain_mask(&own);
+                let vars = solutions.vars.clone();
+                let part = self.produced(Solutions {
+                    vars,
+                    table,
+                    ordered: false,
+                })?;
+                let mut holds = self.exists_mask(&part, pattern)?.into_iter();
+                self.consumed(part);
+                for (row, _) in own.iter().enumerate().filter(|(_, own)| **own) {
+                    mask[row] = holds.next().expect("one for each row");
+                }
+            }
+            self.parted.set(deep);
+            return Ok(mask);
+        }
         let (conjuncts, inner) = top_filters(pattern);
         let per_row = self.draws_in(pattern);
-        if per_row || !correlation_safe(inner, &solutions.vars) {
+        if puts_in(inner, per_row, &solutions.vars) {
             return self.exists_substituted(solutions, pattern, per_row);
         }
         let (local, correlated): (Vec<&Expression>, Vec<&Expression>) = conjuncts
             .into_iter()
             .partition(|c| self.local(c, pattern) || !self.reads_outer(c, solutions));
         if correlated.is_empty() {
-            let found = self.eval(pattern)?;
+            let found = match self.looked_up(solutions, pattern)? {
+                Some(found) => found,
+                None => self.eval(pattern)?,
+            };
             let (lk, rk) = shared_columns(solutions, &found);
             let mask = compatible_mask(&solutions.table, &found.table, &lk, &rk, false)
                 .map_err(crate::QueryEvaluationError::from)?;
@@ -695,17 +1030,9 @@ impl Context<'_> {
         })?;
         let (lk, rk) = shared_columns(&numbered, &right);
         let vars = super::joined_vars(&numbered, &right, &rk);
-        let max_rows = self.row_limit(vars.len());
-        let pairs = outer_join_with_undef(
-            &numbered.table,
-            &right.table,
-            &lk,
-            &rk,
-            None,
-            false,
-            max_rows,
-        )
-        .map_err(|e| self.join_stopped(e, vars.len()))?;
+        let pairs = self.within_rows(vars.len(), |limit| {
+            outer_join_with_undef(&numbered.table, &right.table, &lk, &rk, None, false, limit)
+        })?;
         self.consumed(right);
         let pairs = self.produced(Solutions {
             vars,

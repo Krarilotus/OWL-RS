@@ -39,15 +39,11 @@ impl JobFailure {
     /// How a load's error ends its job. Only a load that stopped for its cancellation ends
     /// cancelled. Every other error is a failure with its message, and an unpublished load
     /// whose quarantine record couldn't be kept says how to `retry_action` it again.
-    pub fn of_load(
-        error: crate::StoreError,
-        retry_action: &str,
-        data_dir: Option<&std::path::Path>,
-    ) -> Self {
+    pub fn of_load(error: crate::StoreError, retry_action: &str) -> Self {
         match error {
             crate::StoreError::LoadCancelled => Self::Cancelled,
             crate::StoreError::LoadQuarantineNotRecorded(error) => {
-                Self::Failed(error.unpublished_message(retry_action, data_dir))
+                Self::Failed(error.unpublished_message(retry_action))
             }
             error => Self::Failed(error.to_string()),
         }
@@ -75,8 +71,8 @@ pub struct JobView {
     /// When it started, in seconds since the Unix epoch, and how long it ran.
     pub started: u64,
     pub elapsed_ms: u64,
-    /// Its report when done. A failed import whose load's effect is known keeps it
-    /// beside its `error`.
+    /// Its report when done. A failed import whose load's effect is known keeps it, with the
+    /// `count` of statements `repaired`, beside its `error`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(value_type = Option<Object>))]
     pub report: Option<serde_json::Value>,
@@ -122,6 +118,7 @@ fn failure_report(progress: &LoadProgress) -> Option<serde_json::Value> {
     Some(serde_json::json!({
         "revision": revision,
         "load_effect": progress.load_effect(),
+        "repaired": { "count": progress.repaired() },
     }))
 }
 
@@ -394,7 +391,7 @@ mod tests {
         let id = job.id();
         let error =
             crate::StoreError::Engine(nrese_engine::EngineError::CommitUnsettled { revision: 7 });
-        job.finish(Err(JobFailure::of_load(error, "send", None)));
+        job.finish(Err(JobFailure::of_load(error, "send")));
 
         let view = jobs.get(id).unwrap();
         assert_eq!(view.state, JobState::Failed, "{view:?}");
@@ -432,7 +429,7 @@ mod tests {
             "expected an unpublished quarantine error, got {error}"
         );
         jobs.cancel(id);
-        job.finish(Err(JobFailure::of_load(error, "send", None)));
+        job.finish(Err(JobFailure::of_load(error, "send")));
 
         let view = serde_json::to_value(jobs.get(id).unwrap()).unwrap();
         assert_eq!(view["state"], "failed", "GET job body: {view}");
@@ -466,7 +463,7 @@ mod tests {
         let id = job.id();
         assert!(jobs.cancel(id));
         let error = store.bulk_load_with(&request, job.progress()).unwrap_err();
-        let failure = JobFailure::of_load(error, "send", None);
+        let failure = JobFailure::of_load(error, "send");
         assert_eq!(failure, JobFailure::Cancelled);
         job.finish(Err(failure));
 

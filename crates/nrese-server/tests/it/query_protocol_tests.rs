@@ -6,14 +6,14 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use nrese_reasoner::ReasonerConfig;
-use nrese_server::build_app;
 use nrese_server::policy::{PolicyConfig, RequestTimeouts};
 use nrese_store::{ProcessMemory, StoreConfig, StoreService};
 use tower::util::ServiceExt;
 
 use crate::support::held_service::{HeldEndpoint, past_deadline};
 use crate::support::{
-    body_text, test_app_with_store, test_app_with_store_config, test_state_with_store_config,
+    body_text, build_app, test_app_with_store, test_app_with_store_config,
+    test_state_with_store_config,
 };
 
 /// An app whose store holds `count` triples (preloaded from an N-Triples file).

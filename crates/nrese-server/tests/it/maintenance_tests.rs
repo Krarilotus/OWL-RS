@@ -5,12 +5,11 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use nrese_engine::fault_points::MaintenancePanic;
 use nrese_reasoner::ReasonerConfig;
-use nrese_server::build_app;
 use nrese_server::policy::PolicyConfig;
 use nrese_store::StoreConfig;
 use tower::util::ServiceExt;
 
-use crate::support::{body_text, test_state_with_store_config};
+use crate::support::{body_text, build_app, test_state_with_store_config};
 
 const DEADLINE: Duration = Duration::from_secs(10);
 

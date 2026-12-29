@@ -19,7 +19,7 @@ fn guarded_data_hub_write_finishes_within_one_second() {
             Quad::new(
                 NamedNode::new_unchecked("http://example.com/a"),
                 NamedNode::new_unchecked(format!("http://example.com/{property}")),
-                Literal::new_typed_literal(index.to_string(), xsd::INTEGER.into_owned()),
+                Literal::new_typed_literal(index.to_string(), xsd::INTEGER),
                 GraphName::DefaultGraph,
             )
         };
@@ -43,7 +43,7 @@ fn guarded_data_hub_write_finishes_within_one_second() {
         let start = std::time::Instant::now();
         assert!(tx.insert(fact(count).as_ref()));
         let next = base
-            .maintain(&tx, tx.asserted_identity_after(), &|| false)
+            .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
             .unwrap();
         tx.commit().unwrap();
         let elapsed = start.elapsed();

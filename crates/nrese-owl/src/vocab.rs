@@ -22,83 +22,22 @@ pub const RDFS: &str = namespace!(RDFS);
 pub const OWL: &str = namespace!(OWL);
 pub const XSD: &str = namespace!(XSD);
 
-macro_rules! datatype_map {
-    ($($ns:ident => $($name:literal),+;)+) => {
-        &[$($(concat!(namespace!($ns), $name)),+),+]
-    };
-}
+/// The IRIs of the datatype map's datatypes and facets, `rdfs:Literal` and `rdf:langString`:
+/// those a source's ids are looked up by when it can't give an IRI's text. Joined at compile
+/// time, so a caller that looks them up pays no allocation for them (I24c-2: "fixed IRIs
+/// cost nothing at run time").
+pub use nrese_xsd::owl::DATA_IRIS;
 
-/// Built-in datatypes admitted by OWL 2 DL (Structural Specification, `w3c2012owl2syntax.txt`).
-pub(crate) const DL_DATATYPES: &[&str] = datatype_map![
-    OWL => "real", "rational"; // §4.1, lines 1023–1025
-    XSD => "decimal", "integer", "nonNegativeInteger", "nonPositiveInteger"; // §4.1, lines 1027–1033
-    XSD => "positiveInteger", "negativeInteger", "long", "int", "short", "byte"; // §4.1, lines 1035–1045
-    XSD => "unsignedLong", "unsignedInt", "unsignedShort", "unsignedByte"; // §4.1, lines 1047–1053
-    XSD => "double", "float"; // §4.2, lines 1107–1109
-    RDF => "PlainLiteral"; // §4.3, line 1169
-    XSD => "string", "normalizedString", "token", "language", "Name", "NCName", "NMTOKEN"; // §4.3, lines 1173–1185
-    XSD => "boolean"; // §4.4, line 1191
-    XSD => "hexBinary", "base64Binary"; // §4.5, lines 1197–1199
-    XSD => "anyURI"; // §4.6, line 1227
-    XSD => "dateTime", "dateTimeStamp"; // §4.7, lines 1237–1239
-    RDF => "XMLLiteral"; // §4.8, line 1302
-    RDFS => "Literal"; // §11.2, line 4884
-];
+/// Datatypes outside the map with at least one value under every reading: XML Schema 1.1 or RDF
+/// fixes their values, and an impossible literal of theirs is noticed (`literals_judged`).
+pub use nrese_xsd::owl::VALUED_DATATYPES;
 
-/// The IRIs of the OWL 2 datatype map's datatypes and facets, `rdfs:Literal` and
-/// `rdf:langString`: those a source's ids are looked up by when it can't give an IRI's
-/// text. Joined at compile time, so a caller that looks them up pays no allocation for
-/// them (I24c-2: "fixed IRIs cost nothing at run time").
-pub const DATA_IRIS: &[&str] = &[
-    concat!(namespace!(XSD), "decimal"),
-    concat!(namespace!(XSD), "integer"),
-    concat!(namespace!(XSD), "nonNegativeInteger"),
-    concat!(namespace!(XSD), "nonPositiveInteger"),
-    concat!(namespace!(XSD), "positiveInteger"),
-    concat!(namespace!(XSD), "negativeInteger"),
-    concat!(namespace!(XSD), "long"),
-    concat!(namespace!(XSD), "int"),
-    concat!(namespace!(XSD), "short"),
-    concat!(namespace!(XSD), "byte"),
-    concat!(namespace!(XSD), "unsignedLong"),
-    concat!(namespace!(XSD), "unsignedInt"),
-    concat!(namespace!(XSD), "unsignedShort"),
-    concat!(namespace!(XSD), "unsignedByte"),
-    concat!(namespace!(XSD), "float"),
-    concat!(namespace!(XSD), "double"),
-    concat!(namespace!(XSD), "string"),
-    concat!(namespace!(XSD), "normalizedString"),
-    concat!(namespace!(XSD), "token"),
-    concat!(namespace!(XSD), "language"),
-    concat!(namespace!(XSD), "Name"),
-    concat!(namespace!(XSD), "NCName"),
-    concat!(namespace!(XSD), "NMTOKEN"),
-    concat!(namespace!(XSD), "boolean"),
-    concat!(namespace!(XSD), "hexBinary"),
-    concat!(namespace!(XSD), "base64Binary"),
-    concat!(namespace!(XSD), "anyURI"),
-    concat!(namespace!(XSD), "dateTime"),
-    concat!(namespace!(XSD), "dateTimeStamp"),
-    concat!(namespace!(XSD), "minInclusive"),
-    concat!(namespace!(XSD), "maxInclusive"),
-    concat!(namespace!(XSD), "minExclusive"),
-    concat!(namespace!(XSD), "maxExclusive"),
-    concat!(namespace!(XSD), "length"),
-    concat!(namespace!(XSD), "minLength"),
-    concat!(namespace!(XSD), "maxLength"),
-    concat!(namespace!(XSD), "pattern"),
-    concat!(namespace!(OWL), "real"),
-    concat!(namespace!(OWL), "rational"),
-    concat!(namespace!(RDF), "PlainLiteral"),
-    concat!(namespace!(RDF), "langString"),
-    concat!(namespace!(RDF), "XMLLiteral"),
-    concat!(namespace!(RDF), "langRange"),
-    concat!(namespace!(RDFS), "Literal"),
-];
-
-/// [`DATA_IRIS`], owned.
-pub fn data_iris() -> Vec<String> {
-    DATA_IRIS.iter().map(|&iri| iri.to_owned()).collect()
+/// Whether an impossible literal of the datatype `iri` outside the map is noticed, or there is
+/// none: any text may be a form of a user's own, not of another name of `xsd:` or `rdf:`.
+pub(crate) fn literals_judged(iri: &str) -> bool {
+    !(iri.starts_with(XSD) || iri.starts_with(RDF))
+        || iri == concat!(namespace!(XSD), "error")
+        || VALUED_DATATYPES.contains(&iri)
 }
 
 /// Whether `a` and `b` are the same text (in a `const`).

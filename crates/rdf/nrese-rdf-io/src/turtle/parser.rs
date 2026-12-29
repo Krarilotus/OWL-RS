@@ -9,8 +9,8 @@
 //!   or decoded into the arena before the buffer moves on.
 //! - **Nesting** (`[ … ]`, `( … )`) is recursive, and limited (`max_depth`): hostile input
 //!   gets an error, not a stack overflow.
-//! - **Generated blank nodes** (`[]`, lists) are named from a key random per document and a
-//!   counter, so they can't meet a label the document writes.
+//! - **Generated blank nodes** (`[]`, lists) are named from a key random per document (or the
+//!   caller's) and a counter, and meet no label the document writes ([`Unnamed`]).
 //! - **RDF 1.2** triple terms (`<<( s p o )>>`), reified triples (`<< s p o ~ r >>`) and
 //!   annotations (`s p o ~ r {| … |}`) are terms of the statement's table of triple terms;
 //!   the statement's triples borrow owned copies of them, built once per statement.
@@ -24,18 +24,19 @@ use std::io::{self, Read};
 
 use nrese_rdf::vocab::{rdf, xsd};
 use nrese_rdf::{
-    BaseDirection, BlankNodeRef, GraphNameRef, Iri, LiteralRef, NamedNodeRef, NamedOrBlankNodeRef,
-    QuadRef, TermRef, TripleRef,
+    BaseDirection, BlankNodeRef, DatatypeRef, GraphNameRef, Iri, LiteralRef, NamedNodeRef,
+    NamedOrBlankNodeRef, QuadRef, TermRef, TripleRef,
 };
 
 use super::lexer::{
     Brackets, Kind, Lexed, Malformed, Token, characters, lex, malformed, pair, space,
 };
 use super::split::Cut;
-use crate::blank::BlankNodes;
+use crate::blank::{BlankNodes, NameKey, Unnamed};
 use crate::error::{
     MAX_STATEMENT_TEXT, RdfParseError, RdfSyntaxError, SkippedStatement, TextPosition,
 };
+use crate::repair::{LanguageStrings, UNTAGGED, read_datatype};
 use crate::text::{NOT_IN_IRI, decode_iri, decode_string};
 
 mod n3;
@@ -46,7 +47,9 @@ pub(crate) struct TurtleSettings {
     pub(crate) trig: bool,
     pub(crate) base: Option<Iri<String>>,
     pub(crate) blank_nodes: BlankNodes,
+    pub(crate) unnamed_key: NameKey,
     pub(crate) unchecked: bool,
+    pub(crate) language_strings: LanguageStrings,
     pub(crate) max_depth: usize,
     /// Notation3 rather than Turtle or TriG.
     pub(crate) n3: bool,
@@ -296,7 +299,7 @@ enum Lit {
     Language(Span),
     DirectionalLanguage(Span, BaseDirection),
     Typed(Span),
-    TypedStatic(NamedNodeRef<'static>),
+    TypedStatic(DatatypeRef<'static>),
 }
 
 #[derive(Clone, Copy)]
@@ -306,6 +309,15 @@ struct Triple {
     object: Term,
     /// The N3 formula the triple is in (its blank node); `None` outside formulas.
     formula: Option<Term>,
+}
+
+/// The first term of a statement that a recovering parser refused, reading on
+/// ([`TurtleParser::refuse`]).
+struct Refused {
+    error: RdfParseError,
+    /// Whether each term refused ends where it ends in the corrected text: no `>` or quote is
+    /// missing that would have it hold a part of the next statement.
+    whole: bool,
 }
 
 /// The graph a TriG block's statements go to.
@@ -322,9 +334,7 @@ pub(crate) struct TurtleParser<'a, R> {
     settings: TurtleSettings,
     prefixes: HashMap<String, String>,
     base: Option<Iri<String>>,
-    /// The key and counter of generated blank nodes.
-    generated_key: u64,
-    generated: u64,
+    unnamed: Unnamed,
     lookahead: Option<Token>,
     after_string: bool,
     /// Debug builds only, for `resync`'s check: the current statement's `[`, `(`, `<<(`, `<<`
@@ -344,6 +354,12 @@ pub(crate) struct TurtleParser<'a, R> {
     /// When a statement fails: what its form says ends it besides a `.` (see [`Ending`]),
     /// noted as it fails (`ends_with`); read and cleared as `unclosed` is.
     ending: Ending,
+    /// Written by a refused term and by a directive that fails, read and cleared by
+    /// `statement_failed`.
+    refused: Option<Box<Refused>>,
+    directive: bool,
+    /// The triples of a refused graph's block, dropped as they were read (`refused_block`).
+    unseen: u64,
     /// The current statement.
     arena: String,
     triples: Vec<Triple>,
@@ -402,6 +418,9 @@ impl<'a, R: Read> TurtleParser<'a, R> {
         self.input.first_line_chars = cut.column;
         // A byte order mark can only be at the document's start.
         self.started = cut.offset > 0;
+        // Each chunk counts from one: a key of its own keeps their names apart, and no chunk
+        // takes a given key, whose names the others wouldn't know to keep labels from.
+        self.unnamed = Unnamed::new('g', NameKey::Random);
         if !directives.is_empty() {
             let mut header = TurtleParser::from_slice(directives.as_bytes(), self.settings.clone());
             while let Some(step) = header.next_ref() {
@@ -435,10 +454,9 @@ impl<'a, R: Read> TurtleParser<'a, R> {
         Self {
             input,
             base: settings.base.clone(),
+            unnamed: Unnamed::new('g', settings.unnamed_key),
             settings,
             prefixes: HashMap::new(),
-            generated_key: rand_key(),
-            generated: 0,
             lookahead: None,
             after_string: false,
             #[cfg(debug_assertions)]
@@ -448,6 +466,9 @@ impl<'a, R: Read> TurtleParser<'a, R> {
             unclosed: Vec::new(),
             failed: None,
             ending: Ending::Dot,
+            refused: None,
+            directive: false,
+            unseen: 0,
             arena: String::new(),
             triples: Vec::new(),
             handed_out: 0,
@@ -461,6 +482,18 @@ impl<'a, R: Read> TurtleParser<'a, R> {
             triple_terms: Vec::new(),
             owned_triple_terms: Vec::new(),
         }
+    }
+
+    pub(crate) fn reader(&self) -> Option<&R> {
+        match &self.input.source {
+            Source::Slice(_) => None,
+            Source::Reader { reader, .. } => Some(reader),
+        }
+    }
+
+    /// The byte reached: past the current statement.
+    pub(crate) fn offset(&self) -> u64 {
+        self.input.here().offset
     }
 
     /// The next quad, borrowed until the next call; `None` at the end.
@@ -492,31 +525,75 @@ impl<'a, R: Read> TurtleParser<'a, R> {
                     return Some(Err(error));
                 }
             };
-            if let Err(error) = self.statement() {
-                self.abort_statement();
-                let start = self.input.resolve(start);
-                let syntax = matches!(error, RdfParseError::Syntax(_));
-                // A statement whose failing token was its own `.` has ended there already:
-                // recovery goes on right after it, skipping nothing more (`resync`).
-                let recovers = syntax && self.settings.recover && !self.settings.n3;
-                self.done = !(recovers && self.resync());
-                // Recovery stopped with no read error: it found no end of the statement before
-                // the input's (it may be cut off), or a string's closing quote isn't within
-                // the window (`skip_malformed`). Either ends the document.
-                let ends = recovers && self.done && self.input.held.is_none();
-                self.unclosed.clear();
-                self.failed = None;
-                self.ending = Ending::Dot;
-                let error = match error {
-                    RdfParseError::Syntax(error) => {
-                        RdfParseError::Syntax(self.skipped(error, start))
-                    }
-                    other => other,
-                };
-                return Some(Err(error.ending(ends, self.input.eof())));
+            let read = self.statement();
+            if read.is_err() || self.refused.is_some() {
+                return Some(Err(self.statement_failed(read, start)));
             }
             self.own_triple_terms();
         }
+    }
+
+    /// The error of the statement from `start`: the first term refused in it, else what `read`
+    /// says; recovering, what is left of the statement is skipped.
+    #[cold]
+    #[inline(never)]
+    fn statement_failed(&mut self, read: Step<()>, start: Start) -> RdfParseError {
+        // Its triples are what it would give, up to where it can't be read.
+        let read_whole = read.is_ok();
+        let given = std::mem::take(&mut self.unseen) + self.triples.len() as u64;
+        let given = match std::mem::take(&mut self.directive) {
+            // It gives none; without its dot it may have taken a statement with it.
+            true => 0,
+            // A refused graph's block may be empty; what can't be read may hold one.
+            false if read_whole => given,
+            false => given.max(1),
+        };
+        self.abort_statement();
+        let start = self.input.resolve(start);
+        let (error, whole) = match (self.refused.take(), read) {
+            (Some(refused), Err(RdfParseError::Io(error))) => {
+                self.input.held = Some(error);
+                (refused.error, false)
+            }
+            (Some(refused), _) => (refused.error, refused.whole && read_whole),
+            (None, Err(error)) => (error, false),
+            (None, Ok(())) => unreachable!("called for a statement that failed"),
+        };
+        let syntax = matches!(error, RdfParseError::Syntax(_));
+        // A statement whose failing token was its own `.` has ended there already:
+        // recovery goes on right after it, skipping nothing more (`resync`).
+        let recovers = syntax && self.settings.recover && !self.settings.n3;
+        self.done = !(read_whole || recovers && self.input.held.is_none() && self.resync());
+        // Recovery stopped with no read error: it found no end of the statement before
+        // the input's (it may be cut off), or a string's closing quote isn't within
+        // the window (`skip_malformed`). Either ends the document.
+        let ends = recovers && self.done && self.input.held.is_none();
+        self.unclosed.clear();
+        self.failed = None;
+        self.ending = Ending::Dot;
+        let error = match error {
+            RdfParseError::Syntax(error) => {
+                RdfParseError::Syntax(self.skipped(error, start, (given, !whole)))
+            }
+            other => other,
+        };
+        error.ending(ends, self.input.eof())
+    }
+
+    /// `error`, a term's, whose end is known (`whole`: for certain): recovering, it is noted, the
+    /// statement's first, and the statement is read on for what it would give; else it is the
+    /// statement's end.
+    #[cold]
+    #[inline(never)]
+    fn refuse(&mut self, error: RdfParseError, whole: bool) -> Step<()> {
+        if !self.settings.recover || self.settings.n3 {
+            return Err(error);
+        }
+        match &mut self.refused {
+            Some(refused) => refused.whole &= whole,
+            None => self.refused = Some(Box::new(Refused { error, whole })),
+        }
+        Ok(())
     }
 
     /// Where the next statement starts: its first token, or the position where lexing it
@@ -553,8 +630,13 @@ impl<'a, R: Read> TurtleParser<'a, R> {
     }
 
     /// `error` with the statement it is in, from `start` to where parsing resumes, and the
-    /// directives and graph block in effect (built on an error only).
-    fn skipped(&self, error: RdfSyntaxError, start: TextPosition) -> RdfSyntaxError {
+    /// directives and graph block in effect (built on an error only); `lost`: what it held.
+    fn skipped(
+        &self,
+        error: RdfSyntaxError,
+        start: TextPosition,
+        lost: (u64, bool),
+    ) -> RdfSyntaxError {
         let mut context = String::new();
         if let Some(base) = &self.base {
             let _ = writeln!(context, "@base <{}> .", base.as_str());
@@ -573,6 +655,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
             span: start..end,
             context,
             graph,
+            lost,
         })
     }
 
@@ -750,8 +833,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
     /// for a string still open there, whatever follows its quote (the document ends inside
     /// it: skipping only the quote would read the string's text as statements); when the
     /// string's end can't be read (the error then held); or when it isn't within
-    /// [`MAX_STATEMENT_TEXT`] bytes: a statement the quarantine couldn't keep, and the search
-    /// would hold the rest of the document.
+    /// [`MAX_STATEMENT_TEXT`] bytes: the search would hold the rest of the document.
     fn skip_malformed(&mut self) -> bool {
         loop {
             let data = &self.input.data()[self.input.position..];
@@ -818,11 +900,10 @@ impl<'a, R: Read> TurtleParser<'a, R> {
                         )
                         .into()
                     }
-                    Lit::Typed(datatype) => LiteralRef::new_typed_literal(
-                        text(value),
-                        NamedNodeRef::new_unchecked(text(datatype)),
-                    )
-                    .into(),
+                    Lit::Typed(datatype) => {
+                        LiteralRef::new_typed_literal(text(value), read_datatype(text(datatype)))
+                            .into()
+                    }
                     Lit::TypedStatic(datatype) => {
                         LiteralRef::new_typed_literal(text(value), datatype).into()
                     }
@@ -964,6 +1045,16 @@ impl<'a, R: Read> TurtleParser<'a, R> {
         }
     }
 
+    /// `inside`, a directive: noted on an error, as `ends_with` does.
+    #[inline(always)]
+    fn directive(&mut self, inside: impl FnOnce(&mut Self) -> Step<()>) -> Step<()> {
+        let read = inside(self);
+        if read.is_err() {
+            self.directive = true;
+        }
+        read
+    }
+
     #[cold]
     fn ending_noted(&mut self, ending: Ending, error: RdfParseError) -> RdfParseError {
         if self.ending == Ending::Dot {
@@ -989,7 +1080,12 @@ impl<'a, R: Read> TurtleParser<'a, R> {
     }
 
     fn error(&self, at: usize, message: impl Into<String>) -> RdfParseError {
-        let position = self.input.position_at(at);
+        // Behind a refused term no other error is told: its place isn't worked out, which reads the
+        // line from its start.
+        let position = match &self.refused {
+            None => self.input.position_at(at),
+            Some(_) => TextPosition::default(),
+        };
         RdfSyntaxError::new(message, position..position).into()
     }
 
@@ -1033,6 +1129,22 @@ impl<'a, R: Read> TurtleParser<'a, R> {
     /// An IRI reference, decoded and resolved against the base, into `self.resolved`.
     fn resolve_iri(&mut self, token: &Token) -> Step<()> {
         let escaped = matches!(token.kind, Kind::IriRef { escaped: true });
+        // Checked once: neither accepts a byte of `NOT_IN_IRI`. What they refuse is read again
+        // below, for its first fault.
+        if !escaped
+            && !self.settings.unchecked
+            && let Ok(text) = std::str::from_utf8(&self.input.data()[token.text.clone()])
+        {
+            match &self.base {
+                Some(base) if base.resolve_into(text, &mut self.resolved).is_ok() => return Ok(()),
+                None if Iri::parse(text).is_ok() => {
+                    self.resolved.clear();
+                    self.resolved.push_str(text);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         self.scratch.clear();
         let checked = match std::str::from_utf8(&self.input.data()[token.text.clone()]) {
             Ok(text) if escaped => decode_iri(text, &mut self.scratch),
@@ -1070,6 +1182,43 @@ impl<'a, R: Read> TurtleParser<'a, R> {
             }
         }
         Ok(())
+    }
+
+    /// [`Self::iri`], of a term of triples or a graph's name: one that is refused leaves the statement to be read on
+    /// ([`Self::refuse`]), with no text.
+    #[inline]
+    fn term_iri(&mut self, token: &Token) -> Step<Span> {
+        match self.iri(token) {
+            Ok(span) => Ok(span),
+            Err(error) => self.refused_iri(token, error),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refused_iri(&mut self, token: &Token, error: RdfParseError) -> Step<Span> {
+        let text = std::str::from_utf8(&self.input.data()[token.text.clone()]);
+        // An escape that is none and a prefix that isn't declared may stand in a comment, behind a
+        // `>` or a quote that is missing: they end the count.
+        let whole = match token.kind {
+            Kind::IriRef { escaped: true }
+                if text.is_ok_and(|text| decode_iri(text, &mut String::new()).is_ok()) =>
+            {
+                true
+            }
+            // So may a character IRIs can't hold: what follows is counted, but not for certain.
+            Kind::IriRef { escaped: false } => {
+                text.is_ok_and(|text| !text.bytes().any(|b| NOT_IN_IRI[b as usize]))
+            }
+            Kind::PrefixedName { colon, .. }
+                if text.is_ok_and(|text| self.prefixes.contains_key(&text[..colon])) =>
+            {
+                true
+            }
+            _ => return Err(error),
+        };
+        self.refuse(error, whole)?;
+        Ok(self.span_from(self.arena.len()))
     }
 
     /// The IRI of `<…>` or `prefix:local`, in the arena.
@@ -1132,7 +1281,9 @@ impl<'a, R: Read> TurtleParser<'a, R> {
         let start = self.arena.len();
         match std::str::from_utf8(&self.input.data()[token.text.clone()]) {
             Ok(label) => {
-                let name = self.settings.blank_nodes.name(label, &mut self.scratch);
+                // Turtle's labels are N-Triples'.
+                let labels = &self.settings.blank_nodes;
+                let name = (self.unnamed).label(label, true, labels, &mut self.scratch);
                 self.arena.push_str(name);
             }
             Err(e) => return Err(self.error(token.text.start + e.valid_up_to(), "invalid UTF-8")),
@@ -1143,12 +1294,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
     /// A blank node no label names (`[]`, list nodes).
     fn fresh(&mut self) -> Term {
         let start = self.arena.len();
-        self.generated += 1;
-        let _ = write!(
-            self.arena,
-            "g{:016x}x{}",
-            self.generated_key, self.generated
-        );
+        self.unnamed.name(&mut self.arena);
         Term::Blank(self.span_from(start))
     }
 
@@ -1167,7 +1313,14 @@ impl<'a, R: Read> TurtleParser<'a, R> {
         if self.settings.n3 {
             return self.n3_statement();
         }
-        let token = self.take()?;
+        let token = match self.take() {
+            Ok(token) => token,
+            Err(error) => {
+                // `@prfix`: a directive misspelt, no token.
+                self.directive = self.input.data().get(self.input.position) == Some(&b'@');
+                return Err(error);
+            }
+        };
         let trig = self.settings.trig;
         match token.kind {
             Kind::Eof => {
@@ -1185,15 +1338,16 @@ impl<'a, R: Read> TurtleParser<'a, R> {
             | Kind::Version
                 if self.in_block =>
             {
+                self.directive = true;
                 Err(self.error(token.start, "a directive inside a graph block"))
             }
-            Kind::AtPrefix => self.prefix(true),
+            Kind::AtPrefix => self.directive(|p| p.prefix(true)),
             // The SPARQL forms end after their IRI or string, not at a `.`.
-            Kind::Prefix => self.ends_with(Ending::Iri, |p| p.prefix(false)),
-            Kind::AtBase => self.base(true),
-            Kind::Base => self.ends_with(Ending::Iri, |p| p.base(false)),
-            Kind::AtVersion => self.version(true),
-            Kind::Version => self.ends_with(Ending::String, |p| p.version(false)),
+            Kind::Prefix => self.directive(|p| p.ends_with(Ending::Iri, |p| p.prefix(false))),
+            Kind::AtBase => self.directive(|p| p.base(true)),
+            Kind::Base => self.directive(|p| p.ends_with(Ending::Iri, |p| p.base(false))),
+            Kind::AtVersion => self.directive(|p| p.version(true)),
+            Kind::Version => self.directive(|p| p.ends_with(Ending::String, |p| p.version(false))),
             Kind::Graph if trig && !self.in_block => {
                 let label = self.take()?;
                 // A graph name that fails still heads its block.
@@ -1204,6 +1358,9 @@ impl<'a, R: Read> TurtleParser<'a, R> {
                     _ => self.graph_label(&label)?,
                 };
                 self.expect(Kind::OpenBrace, "expected '{' after the graph's name")?;
+                if self.refused.is_some() {
+                    return self.refused_block();
+                }
                 self.open_block(Some(label))
             }
             Kind::OpenBrace if trig && !self.in_block => self.open_block(None),
@@ -1222,10 +1379,13 @@ impl<'a, R: Read> TurtleParser<'a, R> {
                     Kind::BlankLabel => {
                         Term::Blank(self.ends_with(Ending::Head, |p| p.blank_label(&token))?)
                     }
-                    _ => Term::Iri(self.ends_with(Ending::Head, |p| p.iri(&token))?),
+                    _ => Term::Iri(self.ends_with(Ending::Head, |p| p.term_iri(&token))?),
                 };
                 if self.peek()? == Kind::OpenBrace {
                     self.take()?;
+                    if self.refused.is_some() {
+                        return self.refused_block();
+                    }
                     let label = match term {
                         Term::Iri(span) => GraphLabel::Iri(
                             self.arena[span.start as usize..span.end as usize].to_owned(),
@@ -1275,6 +1435,34 @@ impl<'a, R: Read> TurtleParser<'a, R> {
             .map(|_| ())
     }
 
+    /// The block of a graph whose name is refused, past its `{`: read to its `}` for what it holds,
+    /// a statement at a time, and none of it given.
+    #[cold]
+    #[inline(never)]
+    fn refused_block(&mut self) -> Step<()> {
+        self.in_block = true;
+        let read = self.ends_with(Ending::Block, |p| {
+            loop {
+                p.unseen += p.triples.len() as u64;
+                p.arena.clear();
+                p.triples.clear();
+                p.triple_terms.clear();
+                #[cfg(debug_assertions)]
+                {
+                    p.ended = false;
+                }
+                let token = p.take()?;
+                if token.kind == Kind::CloseBrace {
+                    return Ok(());
+                }
+                p.triples_from(token)?;
+                p.end_of_triples()?;
+            }
+        });
+        self.in_block = false;
+        read
+    }
+
     fn open_block(&mut self, label: Option<GraphLabel>) -> Step<()> {
         self.in_block = true;
         self.graph = label;
@@ -1284,7 +1472,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
     fn graph_label(&mut self, token: &Token) -> Step<GraphLabel> {
         match token.kind {
             Kind::IriRef { .. } | Kind::PrefixedName { .. } => {
-                let span = self.iri(token)?;
+                let span = self.term_iri(token)?;
                 Ok(GraphLabel::Iri(
                     self.arena[span.start as usize..span.end as usize].to_owned(),
                 ))
@@ -1389,7 +1577,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
                 Ok(())
             }
             Kind::IriRef { .. } | Kind::PrefixedName { .. } => {
-                let subject = Term::Iri(self.iri(&first)?);
+                let subject = Term::Iri(self.term_iri(&first)?);
                 self.predicate_object_list(subject, 0)
             }
             Kind::BlankLabel => {
@@ -1481,7 +1669,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
         let verb = self.take()?;
         match verb.kind {
             Kind::A => Ok(Term::Static(rdf::TYPE)),
-            Kind::IriRef { .. } | Kind::PrefixedName { .. } => Ok(Term::Iri(self.iri(&verb)?)),
+            Kind::IriRef { .. } | Kind::PrefixedName { .. } => Ok(Term::Iri(self.term_iri(&verb)?)),
             _ => Err(self.unexpected(&verb, "expected a predicate")),
         }
     }
@@ -1490,7 +1678,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
     fn object(&mut self, subject: Term, predicate: Term, depth: usize) -> Step<Term> {
         let token = self.take()?;
         let object = match token.kind {
-            Kind::IriRef { .. } | Kind::PrefixedName { .. } => Term::Iri(self.iri(&token)?),
+            Kind::IriRef { .. } | Kind::PrefixedName { .. } => Term::Iri(self.term_iri(&token)?),
             Kind::BlankLabel => Term::Blank(self.blank_label(&token)?),
             Kind::String { .. }
             | Kind::Integer
@@ -1547,7 +1735,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
     /// triple term or a reified triple, or a reifier.
     fn node(&mut self, token: &Token, what: &'static str) -> Step<Term> {
         match token.kind {
-            Kind::IriRef { .. } | Kind::PrefixedName { .. } => Ok(Term::Iri(self.iri(token)?)),
+            Kind::IriRef { .. } | Kind::PrefixedName { .. } => Ok(Term::Iri(self.term_iri(token)?)),
             Kind::BlankLabel => Ok(Term::Blank(self.blank_label(token)?)),
             Kind::OpenBracket => {
                 self.within(Kind::OpenBracket, |p| {
@@ -1716,9 +1904,9 @@ impl<'a, R: Read> TurtleParser<'a, R> {
                             &self.arena[span.start as usize..span.end as usize],
                         )
                     {
-                        return Err(
-                            self.error(tag.start, "a language tag that isn't well-formed BCP 47")
-                        );
+                        let error =
+                            self.error(tag.start, "a language tag that isn't well-formed BCP 47");
+                        self.refuse(error, true)?;
                     }
                     match direction {
                         None => Lit::Language(span),
@@ -1728,13 +1916,11 @@ impl<'a, R: Read> TurtleParser<'a, R> {
                 Kind::Datatype => {
                     self.take()?;
                     let datatype = self.take()?;
-                    let span = self.iri(&datatype)?;
+                    let span = self.term_iri(&datatype)?;
                     let iri = &self.arena[span.start as usize..span.end as usize];
-                    if crate::ntriples::is_language_string(iri) {
-                        return Err(self.error(
-                            datatype.start,
-                            "a language-string datatype without a language tag",
-                        ));
+                    if self.settings.language_strings.check(iri).is_err() {
+                        let error = self.error(datatype.start, UNTAGGED).untagged();
+                        self.refuse(error, true)?;
                     }
                     Lit::Typed(span)
                 }
@@ -1777,10 +1963,4 @@ impl<'a, R: Read> TurtleParser<'a, R> {
             _ => Term::Static(rdf::NIL),
         })
     }
-}
-
-/// A key random per document, for generated blank nodes.
-fn rand_key() -> u64 {
-    use std::hash::BuildHasher;
-    std::collections::hash_map::RandomState::new().hash_one(0_u8)
 }

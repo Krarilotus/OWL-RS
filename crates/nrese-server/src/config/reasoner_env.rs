@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use nrese_reasoner::{ReasonerConfig, ReasoningMode, UserRules};
+use nrese_reasoner::{ReasonerConfig, ReasoningMode, RuleFormat, UserRules};
 
 use super::settings;
 use super::source::ConfigSource;
@@ -25,14 +25,14 @@ pub(super) fn parse_reasoner_config(source: &dyn ConfigSource) -> Result<Reasone
 }
 
 /// The user's rules from `path`, checked now: a mistake stops the startup, with the
-/// rule it is in.
+/// rule it is in. A file an earlier version accepted is taken as it was, with a warning.
 fn load_rules(path: &Path) -> Result<UserRules> {
     let extension = path
         .extension()
         .map(|extension| extension.to_string_lossy().to_ascii_lowercase());
-    let pie = match extension.as_deref() {
-        Some("n3") => false,
-        Some("pie") => true,
+    let format = match extension.as_deref() {
+        Some("n3") => RuleFormat::N3,
+        Some("pie") => RuleFormat::Pie,
         _ => bail!(
             "{}: {} is neither a Notation3 file (.n3) nor a GraphDB ruleset (.pie), the \
              rule formats NRESE reads",
@@ -51,12 +51,12 @@ fn load_rules(path: &Path) -> Result<UserRules> {
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     );
-    let rules = if pie {
-        UserRules::pie(name, text)
-    } else {
-        UserRules::n3(name, text)
-    };
-    rules.with_context(|| format!("{}: in {}", settings::REASONING_RULES.env, path.display()))
+    let (rules, refusal) = UserRules::stored(&name, &text, format)
+        .with_context(|| format!("{}: in {}", settings::REASONING_RULES.env, path.display()))?;
+    if let Some(refusal) = refusal {
+        tracing::warn!(file = %path.display(), "the configured rules keep their meaning, but would be refused as new ones: {refusal}");
+    }
+    Ok(rules)
 }
 
 /// Unknown values are a startup error: silently falling back to `disabled` would turn a

@@ -191,7 +191,7 @@ def triples(path: Path):
     nt = path.with_suffix(".nt")
     if not nt.exists() or nt.stat().st_mtime < path.stat().st_mtime:
         kit.run(["docker", "run", "--rm", "-v", f"{path.parent}:/r", "--entrypoint", "riot",
-                 "nrese-bench/jena:6.2.0", "--output=nt", f"/r/{path.name}"], stdout=open(nt, "w"))
+                 "nrese-bench/jena:6.3.0", "--output=nt", f"/r/{path.name}"], stdout=open(nt, "w"))
     with open(nt, encoding="utf-8") as f:
         for line in f:
             terms = TERM.findall(line)

@@ -228,9 +228,7 @@ impl Engine<'_> {
             }
             let ranges = &self.p.data.as_ref().expect("a program with data").ranges;
             let config = &self.config;
-            let values = theory.assign(&vars, ranges, &mut self.deps, &|| {
-                config.stopped().is_some()
-            });
+            let values = theory.assign(&vars, ranges, &|| config.stopped().is_some());
             self.theory = theory;
             if let Some(values) = values {
                 out.extend(component.into_iter().zip(values));

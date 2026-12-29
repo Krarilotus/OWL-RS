@@ -329,8 +329,8 @@ fn fuzz(target: Target, seed: u64, cases: usize, files: usize) -> (usize, Vec<St
 }
 
 #[test]
-fn parsers_hold_on_their_corpora_and_mutations() {
-    let seed = env("NRESE_FUZZ_SEED", 0);
+fn seeded_checkout_parsers_hold_on_their_corpora_and_mutations() {
+    let seed = nrese_seed::seed().unwrap_or(0);
     let cases = env("NRESE_FUZZ_CASES", 8) as usize;
     let files = env("NRESE_FUZZ_FILES", 300) as usize;
     let only = std::env::var("NRESE_FUZZ_TARGET")

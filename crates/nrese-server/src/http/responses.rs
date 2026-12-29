@@ -21,9 +21,10 @@ pub struct ReadyResponse {
     pub status: &'static str,
     /// `consistent`, `inconsistent`, `undecided` or `unknown` (no current assessment).
     pub consistency: &'static str,
-    /// Violations found by the materialisation rules, when reported.
+    /// Violations found by the materialisation rules, when reported: 0 where only OWL 2 DL finds
+    /// the data inconsistent, `null` there until the rules have checked the version.
     pub violations: Option<usize>,
-    /// When undecided: why, and the ways out.
+    /// When inconsistent: by which reasoning. When undecided: why, and the ways out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consistency_reason: Option<String>,
     /// The causes of an undecided OWL 2 QL assessment.
@@ -84,8 +85,8 @@ pub struct ShaclReady {
     pub revision: u64,
     /// The shapes in the shapes graph, nested ones included; null where they don't compile.
     pub shapes: Option<usize>,
-    /// Whether there is no shape and no `sh:entailment` (an enforcing gate then accepts
-    /// every write); null where they don't compile.
+    /// Whether no active shape has a target and there is no `sh:entailment` (an enforcing
+    /// gate then checks no data write); null where they don't compile.
     pub vacuous: Option<bool>,
     /// Why the shapes weren't counted.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -228,15 +229,23 @@ pub struct ExtendedHealthResponse {
     pub degraded: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[schema(as = RestoreReport)]
 pub struct AdminRestoreResponse {
     pub status: &'static str,
     pub revision: u64,
+    /// The backup's statements, as many as its `x-nrese-quad-count`.
+    pub read: u64,
+    /// Of those read, the same as another one.
+    pub merged: u64,
+    /// All the repository asserts now.
     pub quad_count: u64,
+    pub repaired: nrese_store::Repaired,
     pub format: &'static str,
     pub checksum_sha256: String,
     /// The payload's closing checksum comment (`# nrese-sha256`) was there and matched.
     pub checksum_verified: bool,
+    /// The repository held statements before.
     pub replaced_existing: bool,
 }
 
@@ -248,7 +257,7 @@ pub fn build_readiness_response(state: &AppState) -> StatusResponse {
     }
 }
 
-/// `starting`, `quarantined`, `diverged` (a replica that stopped following its primary) or
+/// `starting`, `quarantined`, `diverged` (a replica out of line with its primary) or
 /// `ready`: ready exactly where [`AppState::is_ready`] is.
 fn readiness_status(
     state: &AppState,
@@ -452,7 +461,10 @@ pub fn build_admin_restore_response(
     AdminRestoreResponse {
         status: "restored",
         revision: report.revision,
+        read: report.read,
+        merged: report.merged,
         quad_count: report.quad_count,
+        repaired: report.repaired.clone(),
         format: "n-quads",
         checksum_sha256: report.checksum_sha256.clone(),
         checksum_verified: report.checksum_verified,

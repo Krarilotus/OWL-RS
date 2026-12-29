@@ -89,7 +89,8 @@ fn compiled_filter_subject_part_over_triple_terms_takes_no_components_lock_per_r
         .collect();
     let var = Variable::new_unchecked("t");
     let expr = mask_subject_eq(&var, iri("a7"));
-    let compiled = fast::compile(&expr, &snapshot).expect("SUBJECT filter compiles");
+    let compiled = fast::compile(&expr, &snapshot, &Evaluator::with_base(None))
+        .expect("SUBJECT filter compiles");
     let solutions = Solutions {
         vars: vec![var.clone()],
         table: IdTable::from_columns(vec![ids.clone()]),
@@ -157,8 +158,8 @@ fn compiled_filter_subject_part_over_triple_terms_takes_no_components_lock_per_r
         expected_private.push(i % 8 == 3);
     }
     let private_snapshot = private_tx.pending_snapshot().unwrap();
-    let private_compiled =
-        fast::compile(&expr, &private_snapshot).expect("SUBJECT filter compiles on private view");
+    let private_compiled = fast::compile(&expr, &private_snapshot, &Evaluator::with_base(None))
+        .expect("SUBJECT filter compiles on private view");
     let private_solutions = Solutions {
         vars: vec![var],
         table: IdTable::from_columns(vec![mixed_ids]),

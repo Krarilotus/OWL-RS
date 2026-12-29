@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::BufReader;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use nrese_engine::Engine;
 use nrese_rdf::GraphName;
@@ -8,8 +8,8 @@ use tracing::info;
 
 use crate::config::StoreConfig;
 use crate::error::{StoreError, StoreResult};
-use crate::query::GraphResultFormat;
-use crate::rdf_io::{BlankNodes, each_graph_quad_once, file_base_iri};
+use crate::rdf_io::{BlankNodes, each_graph_quad_once, file_base_iri, file_format};
+use crate::repairs::Repairs;
 
 /// Loads the configured ontology file into the default graph, if one is configured. A
 /// configured but missing file is an error. Idempotent: the file's own blank-node labels
@@ -38,12 +38,14 @@ pub(crate) fn preload_ontology(
     // the file is read to its end. An error fails the store's opening, which drops this
     // engine with its dictionary: the terms a failed file interned go with it.
     let mut tx = engine.transaction();
+    let repairs = Repairs::default();
     each_graph_quad_once(
-        infer_ontology_format(&ontology_path)?,
+        file_format(&ontology_path)?,
         Some(&file_base_iri(&ontology_path)?),
         BufReader::new(File::open(&ontology_path)?),
         GraphName::DefaultGraph,
         BlankNodes::AsWritten,
+        (&repairs, &ontology_path.display().to_string()),
         |quad| {
             // A term nested past the store's limit fails the opening.
             tx.try_insert(quad)?;
@@ -59,6 +61,7 @@ pub(crate) fn preload_ontology(
         crate::metadata::remove(&config.data_dir.join(crate::service::REASONING_MARKER))?;
     }
     let summary = tx.commit()?;
+    repairs.finish();
     info!(
         ontology_path = %ontology_path.display(),
         added = summary.inserted,
@@ -66,21 +69,4 @@ pub(crate) fn preload_ontology(
     );
 
     Ok(Some(ontology_path))
-}
-
-fn infer_ontology_format(path: &Path) -> StoreResult<GraphResultFormat> {
-    let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
-        return Err(StoreError::Configuration(format!(
-            "cannot infer ontology RDF format for {}",
-            path.display()
-        )));
-    };
-
-    GraphResultFormat::from_extension(extension).ok_or_else(|| {
-        StoreError::Configuration(format!(
-            "unsupported ontology RDF file extension '{}' for {}",
-            extension,
-            path.display()
-        ))
-    })
 }

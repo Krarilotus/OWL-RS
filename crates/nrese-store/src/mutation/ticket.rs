@@ -1,11 +1,11 @@
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use nrese_engine::{CommitSummary, EngineError, Transaction};
 use nrese_sparql::CancellationToken;
 
-use super::{MutationCommitReport, MutationError};
-use crate::{Receipt, WriteEffect};
+use super::{MutationCommitReport, MutationError, MutationKind};
+use crate::{Receipt, StoreError, WriteEffect};
 
 type RightsHeld<'a> = std::sync::RwLockReadGuard<'a, Arc<crate::access::AccessState>>;
 
@@ -32,8 +32,27 @@ struct Record {
     report: OnceLock<MutationCommitReport>,
     revision: AtomicU64,
     publication: OnceLock<(u64, Receipt)>,
+    /// A write has it ([`MutationTicket::claim`]).
+    used: AtomicBool,
+    /// The pipeline told its result ([`MutationTicket::told`]).
+    told: AtomicBool,
 }
 
+/// As a publication record's: a commit whose route never told its result by this record fails
+/// any test that runs it.
+impl Drop for Record {
+    fn drop(&mut self) {
+        debug_assert!(
+            self.state.load(Ordering::Relaxed) != PUBLISHED
+                || self.told.load(Ordering::Relaxed)
+                || std::thread::panicking(),
+            "a write route committed and never read its ticket"
+        );
+    }
+}
+
+/// Serves one write: another call with it, or with a clone, is refused.
+///
 /// Records the race between a cancellation, a known error and the claim to commit,
 /// and records publication before the pipeline starts its post-commit work.
 ///
@@ -65,6 +84,16 @@ impl MutationTicket {
         Self {
             rights,
             ..Self::default()
+        }
+    }
+
+    /// Takes the ticket for one write, before that write reads anything: what the ticket
+    /// records is that write's alone.
+    pub(crate) fn claim(&self, kind: MutationKind) -> Result<(), MutationError> {
+        let source = StoreError::TicketUsed;
+        match self.record.used.swap(true, Ordering::AcqRel) {
+            true => Err(MutationError::Store { kind, source }),
+            false => Ok(()),
         }
     }
 
@@ -165,6 +194,27 @@ impl MutationTicket {
             .map(|report| report.committed(revision))
     }
 
+    /// `result` as the pipeline tells it, called once at its end: an error after the commit was
+    /// installed says so, whatever its kind.
+    pub(super) fn told<T>(
+        &self,
+        kind: MutationKind,
+        result: Result<T, MutationError>,
+    ) -> Result<T, MutationError> {
+        self.record.told.store(true, Ordering::Relaxed);
+        let Some(revision) = self.write_effect().revision() else {
+            return result;
+        };
+        result.map_err(|error| {
+            let cause = match error {
+                MutationError::Store { source, .. } => source,
+                error => StoreError::Io(std::io::Error::other(error)),
+            };
+            let source = StoreError::installed(revision, cause);
+            MutationError::Store { kind, source }
+        })
+    }
+
     pub fn write_effect(&self) -> WriteEffect {
         if self.state() == MutationState::Published
             && let Some(&(before, receipt)) = self.record.publication.get()
@@ -258,5 +308,22 @@ mod tests {
                 MutationState::Pending
             }
         );
+    }
+
+    /// A pipeline route that commits and never tells its result by its ticket would tell a
+    /// later failure as if nothing had changed: any test that runs such a route fails.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_commit_whose_ticket_is_never_read_fails_the_test_that_runs_it() {
+        let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+        let receipt = store.published_receipt();
+        let forgets = crate::write_effect_tests::panic_text(|| {
+            let ticket = &MutationTicket::new();
+            let report = super::MutationCommitReport::Applied { revision: 0 };
+            let tx = store.engine().transaction();
+            super::publishing(ticket, report, tx, receipt, |tx| tx.commit()).unwrap();
+        });
+        let forgets = forgets.unwrap_or_default();
+        assert!(forgets.contains("never read its ticket"), "{forgets:?}");
     }
 }

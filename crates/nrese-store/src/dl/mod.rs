@@ -100,6 +100,17 @@ impl Dl {
             .store(active && user_rules, Ordering::Release);
     }
 
+    /// Whether the mode is on, and whether user rules run with it.
+    pub(crate) fn mode(&self) -> (bool, bool) {
+        (self.active(), self.user_rules())
+    }
+
+    /// The mode `program`'s closure is read under: the one it names, else the store's now.
+    pub(crate) fn mode_of(&self, program: &nrese_reasoner::RuleProgram) -> (bool, bool) {
+        let named = program.dl.map(|dl| (dl, dl && program.user().is_some()));
+        named.unwrap_or_else(|| self.mode())
+    }
+
     pub(crate) fn set_replica(&self) {
         self.replica.store(true, Ordering::Release);
     }
@@ -123,8 +134,15 @@ impl Dl {
             .clone()
     }
 
+    /// Records the current version's `status`. A clash, which takes a primary out of service, is
+    /// told in the log, unless the status recorded last was one.
     pub(crate) fn record(&self, status: DlStatus) {
-        *self.status.lock().unwrap_or_else(|p| p.into_inner()) = Some(status);
+        let clash = |s: &DlStatus| s.consistency.verdict == Verdict::Inconsistent;
+        let (found, revision) = (clash(&status), status.revision);
+        let before = (self.status.lock().unwrap_or_else(|p| p.into_inner())).replace(status);
+        if found && !before.as_ref().is_some_and(clash) {
+            tracing::error!(revision, "{}", query::DL_CLASH);
+        }
     }
 
     /// Why `owl2-dl` wouldn't decide the OWL 2 RL rules' violations in `snapshot`, where it
@@ -136,7 +154,9 @@ impl Dl {
         treatments: &nrese_owl::Treatments,
         stop: &dyn Fn() -> bool,
     ) -> Option<WhyUndecided> {
-        why(source::fold_snapshot(snapshot, treatments, None, stop).map(|read| read.ontology))
+        #[cfg(test)]
+        crate::witness::add(crate::witness::Site::ClashRead, 1);
+        why(source::fold_snapshot(snapshot, treatments, stop).map(|read| read.ontology))
     }
 
     /// [`Self::undecided`] for the data a commit `tx` leaves (`lists_left_out`: whether its
@@ -153,7 +173,7 @@ impl Dl {
         if self.bounds.keeps_route(tx, lists_left_out, stop) {
             return None;
         }
-        why(source::fold_pending(tx, treatments, None, stop).map(|read| read.ontology))
+        why(source::fold_pending(tx, treatments, stop).map(|read| read.ontology))
     }
 }
 

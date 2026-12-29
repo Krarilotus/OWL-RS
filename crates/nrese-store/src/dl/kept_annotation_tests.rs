@@ -54,7 +54,10 @@ fn pipeline(store: &Arc<StoreService>, mode: ReasoningMode) -> crate::MutationPi
 /// A reader of the default graph, told the inferred statements its graphs derive.
 fn reader_by_support() -> Arc<nrese_sparql::GraphAccess> {
     Arc::new(nrese_sparql::GraphAccess {
-        default_graph: true,
+        patterns: nrese_sparql::GraphPatterns {
+            default_graph: true,
+            ..nrese_sparql::GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..nrese_sparql::GraphAccess::default()
@@ -146,7 +149,8 @@ fn after_a_publications_first_read_its_reads_probe_no_asserted_statement() {
 /// either order of the two reads tells each what deciding anew tells.
 #[test]
 fn a_reader_by_support_and_a_reader_of_every_graph_are_each_told_their_own_mark() {
-    let pun = "<urn:test:Dog> is a class or property name and an individual equal to another";
+    let pun =
+        "<urn:test:Dog> is a class, datatype or property name and an individual equal to another";
     let mut wrong = Vec::new();
     for first in ["by support", "every graph"] {
         let (store, full, support) = w1("");
@@ -228,7 +232,7 @@ fn a_pending_state_neither_keeps_nor_takes_its_publications_decision() {
             base: &snapshot,
             snapshot: &pending,
             deletes: false,
-            keeps_record: false,
+            cancel: &CancellationToken::new(),
         };
         let read = |at: Revision<'_>| {
             let told = reads_differently(&store, at);
@@ -474,4 +478,88 @@ fn a_kept_decision_is_told_as_deciding_anew_tells_after_each_event() {
         wrong.is_empty() && unmet.is_empty() && !refused.contains(&"a commit adds the axiom"),
         "wrong: {wrong:#?}\nunmet: {unmet:#?}\nthe reader by support refused after: {refused:?}"
     );
+}
+
+/// Spec: an answer kept with a version is one read to its end. What a snapshot with a read
+/// budget works out, which the budget may have cut off, is told to that snapshot alone,
+/// whichever asks first; it takes no kept answer either.
+#[test]
+fn a_snapshot_with_a_read_budget_neither_leaves_nor_takes_a_kept_answer() {
+    for budgeted_first in [true, false] {
+        let store = Arc::new(StoreService::new(crate::StoreConfig::in_memory()).unwrap());
+        commit(
+            &pipeline(&store, ReasoningMode::Owl2Rl),
+            "INSERT DATA { :rex a :Dog }",
+        );
+        let version = store.engine().snapshot();
+        let budget = Arc::new(nrese_exec::Budget::unlimited());
+        let budgeted = version.reading_within(budget).expect("room for its state");
+        let ask = |snapshot: &Snapshot, answer: &'static str| {
+            of_the_version(
+                snapshot,
+                None,
+                |b| &b.key_without_property,
+                |_| Some(answer.to_owned()),
+            )
+        };
+        if budgeted_first {
+            assert_eq!(ask(&budgeted, "cut off").as_deref(), Some("cut off"));
+        }
+        assert_eq!(ask(&version, "whole").as_deref(), Some("whole"));
+        assert_eq!(ask(&budgeted, "its own").as_deref(), Some("its own"));
+        let kept = ask(&version, "asked again");
+        assert_eq!(
+            kept.as_deref(),
+            Some("whole"),
+            "the version's answer is kept"
+        );
+    }
+}
+
+/// Spec (contract A §6.5: a status pays per read only for what depends on that read): a property
+/// the first of 1,000 ontology headers states is sought in no other, and only a walk to the last
+/// is kept with the version, for the next.
+#[cfg(debug_assertions)]
+#[test]
+fn a_header_property_is_sought_no_further_than_the_header_that_states_it() {
+    use nrese_engine::witness::{Site, get};
+    let store = Arc::new(StoreService::new(crate::StoreConfig::in_memory()).unwrap());
+    let mut data = ":a owl:sameAs :b . :x :plain :y . ".to_owned();
+    for i in 0..1_000 {
+        data += &format!(":o{i} a owl:Ontology ; :by{i} :someone . ");
+    }
+    let insert = format!("INSERT DATA {{ {data} }}");
+    commit(&pipeline(&store, ReasoningMode::Owl2Rl), &insert);
+    let version = store.engine().snapshot();
+    let read = |property: &str| {
+        let before = get(Site::ScanSteps);
+        let read = [Some(format!("urn:test:{property}"))];
+        let told = copied(&version, None, &read).is_some();
+        (told, get(Site::ScanSteps) - before)
+    };
+    // By the order of the walk, which the store's ids decide.
+    let first = header_properties(&version, None).next().unwrap();
+    let first = version.decode(first).unwrap().to_string();
+    let first = first
+        .trim_matches(['<', '>'])
+        .trim_start_matches("urn:test:");
+    let kept = || {
+        PublicationBasis::of(&version)
+            .unwrap()
+            .headers
+            .get()
+            .is_some()
+    };
+    let (told, steps) = read(first);
+    assert!(
+        told && steps <= 20 && !kept(),
+        "the first's: {told}, {steps}"
+    );
+    let (told, steps) = read("plain");
+    assert!(
+        !told && steps >= 1_000 && kept(),
+        "an ordinary one: {told}, {steps}"
+    );
+    let (told, steps) = read("plain");
+    assert!(!told && steps <= 20, "again: {told}, {steps}");
 }

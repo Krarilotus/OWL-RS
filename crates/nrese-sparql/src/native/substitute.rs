@@ -17,10 +17,11 @@ use std::collections::HashMap;
 
 use nrese_rdf::{NamedNode, Term, Variable};
 use nrese_sparql_syntax::algebra::{
-    AggregateExpression, Expression, GraphPattern, OrderExpression,
+    AggregateExpression, Expression, Function, GraphPattern, OrderExpression,
 };
 use nrese_sparql_syntax::internal;
 use nrese_sparql_syntax::term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern};
+use nrese_sparql_syntax::visit::Node;
 
 use super::{Context, NativeResult};
 
@@ -31,6 +32,8 @@ pub(super) struct Values<'a> {
     /// What a variable puts in a triple's predicate where that is not its value
     /// ([`super::canonical::Names::values`]).
     predicates: Option<&'a HashMap<Variable, NamedNode>>,
+    /// Whether the pattern is a SERVICE's, sent as text.
+    sent: bool,
 }
 
 impl<'a> Values<'a> {
@@ -51,6 +54,7 @@ impl<'a> Values<'a> {
             terms,
             triples,
             predicates: None,
+            sent: false,
         })
     }
 
@@ -224,13 +228,24 @@ impl<'a> Values<'a> {
                 name: self.named_node_pattern(name),
                 inner: p(inner),
             },
-            // Binding a variable the outer solution binds: the value must be the same.
+            // Binding a variable the outer solution binds: the value must be the same. A run of
+            // BINDs that labels a blank node compares it itself ([`compares`]): split there, it
+            // would be two solutions to `BNODE(label)`, with a node each.
             GraphPattern::Extend { inner, bindings } => {
+                // Asked only where a value is put in: a LATERAL comes here for each of its rows.
+                let labelled = || !self.sent && bindings.iter().any(|(_, e)| e.find(&mut labels));
                 bindings
                     .iter()
                     .fold(*p(inner), |extended, (variable, expression)| {
                         let expression = self.expression::<PRE_BOUND>(expression);
                         match self.constant(variable) {
+                            Some(constant) if labelled() => extended.extend(
+                                internal::variable("put", variable.as_str()),
+                                Expression::SameTerm(
+                                    Box::new(expression),
+                                    Box::new(constant.expression()),
+                                ),
+                            ),
                             Some(constant) => GraphPattern::Filter {
                                 expr: Expression::SameTerm(
                                     Box::new(expression),
@@ -312,6 +327,7 @@ impl<'a> Values<'a> {
                             terms: &visible,
                             triples: self.triples.clone(),
                             predicates: self.predicates,
+                            sent: self.sent,
                         }
                         .pattern(inner),
                     )
@@ -376,11 +392,30 @@ impl<'a> Values<'a> {
                 silent,
             } => GraphPattern::Service {
                 name: self.named_node_pattern(name),
-                inner: p(inner),
+                inner: Box::new(
+                    Values {
+                        triples: self.triples.clone(),
+                        sent: true,
+                        ..*self
+                    }
+                    .pattern_with::<PRE_BOUND>(inner),
+                ),
                 silent: *silent,
             },
         }
     }
+}
+
+/// Whether `variable` is made to say, for its run's rows, whether a value put in fits: at the run's
+/// end the rows where it doesn't go, and it goes too ([`Context::extend_all`]). No list of a
+/// pattern's names has it (`bound_variables`, `mentioned`): two runs may each make one of its name.
+pub(super) fn compares(variable: &Variable) -> bool {
+    variable.as_str().starts_with("put ")
+}
+
+/// Whether `node` is a call of `BNODE(label)`.
+fn labels(node: Node<'_>) -> bool {
+    matches!(node, Node::Expression(Expression::FunctionCall(Function::BNode, args)) if !args.is_empty())
 }
 
 enum Constant {
@@ -426,6 +461,7 @@ mod tests {
             terms: &terms,
             triples: HashMap::new(),
             predicates: None,
+            sent: false,
         }
         .pattern(&pattern)
         .to_string();

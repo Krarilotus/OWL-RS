@@ -16,7 +16,7 @@ use std::io::Write;
 
 use nrese_engine::{Snapshot, TermId, TermView};
 use nrese_exec::{IdMap, IdTable, UNDEF, computed_index};
-use nrese_rdf::{BlankNodeRef, LiteralRef, NamedNodeRef, Term, TermRef, Variable};
+use nrese_rdf::{BlankNodeRef, DatatypeRef, LiteralRef, NamedNodeRef, Term, TermRef, Variable};
 use nrese_sparql_results::QueryResultsFormat;
 
 /// Serialised terms kept per query.
@@ -31,6 +31,13 @@ const BLOCKS_PER_THREAD: usize = 4;
 const SMALL_BUFFER_ROWS: usize = 64;
 /// Cell count up to which rows are written directly without allocating a per-block `IdMap`.
 const SMALL_UNCACHED_CELLS: usize = 32;
+
+/// Whether `rows` rows of `width` cells are written with an `IdMap` and a list of their keys:
+/// one row alone asks for each key once, and hardly for a value again.
+fn cached(rows: usize, width: usize) -> bool {
+    rows > 1 && rows.saturating_mul(width) > SMALL_UNCACHED_CELLS
+}
+
 /// Maximum number of variables whose JSON object keys fit inline on the stack.
 const INLINE_KEY_VARS: usize = 16;
 /// Stack byte budget for packed JSON object keys (`"var":`).
@@ -190,7 +197,9 @@ fn view_term(view: TermView<'_>) -> Option<TermRef<'_>> {
         )
         .into(),
         TermView::Typed { value, datatype } => {
-            LiteralRef::new_typed_literal(value, NamedNodeRef::new_unchecked(datatype)).into()
+            #[allow(clippy::disallowed_methods)] // a stored literal is written as it was stored
+            let datatype = DatatypeRef::stored(NamedNodeRef::new_unchecked(datatype));
+            LiteralRef::new_typed_literal(value, datatype).into()
         }
         TermView::Triple => return None,
     })
@@ -218,6 +227,10 @@ pub(super) struct DirectResults<'a> {
 impl DirectResults<'_> {
     /// Appends id `id` (a stored, inline or computed term) in the format; `view` looks up
     /// dictionary terms ([`Snapshot::with_views`]).
+    ///
+    /// Always built into the loop over the rows: as a call it takes the two lookups under `view` out
+    /// of the loop with it. A hint (`#[inline]`) isn't enough.
+    #[inline(always)]
     fn id<'v>(&self, id: u64, view: &'v dyn Fn(TermId) -> Option<TermView<'v>>, out: &mut Vec<u8>) {
         let format = self.format.results_format();
         if let Some(index) = computed_index(id) {
@@ -238,13 +251,14 @@ impl DirectResults<'_> {
     }
 
     /// Appends the rows `rows` of `table` (`keys`: each column's JSON object key when
-    /// `self.format == ResultsFormat::Json`).
+    /// `self.format == ResultsFormat::Json`; `found`: the same as a list, where [`cached`]).
     fn rows(
         &self,
         table: &IdTable,
         rows: std::ops::Range<usize>,
         width: usize,
         keys: &JsonKeys,
+        found: &[&[u8]],
         buffer: &mut Vec<u8>,
     ) {
         if rows.is_empty() {
@@ -268,10 +282,10 @@ impl DirectResults<'_> {
             }
             return;
         }
-        if rows.len().saturating_mul(width) > SMALL_UNCACHED_CELLS {
-            self.write_rows::<true>(table, rows, width, keys, buffer);
+        if cached(rows.len(), width) {
+            self.write_rows::<true>(table, rows, width, keys, found, buffer);
         } else {
-            self.write_rows::<false>(table, rows, width, keys, buffer);
+            self.write_rows::<false>(table, rows, width, keys, found, buffer);
         }
     }
 
@@ -282,6 +296,7 @@ impl DirectResults<'_> {
         rows: std::ops::Range<usize>,
         width: usize,
         keys: &JsonKeys,
+        found: &[&[u8]],
         buffer: &mut Vec<u8>,
     ) {
         let json = self.format == ResultsFormat::Json;
@@ -293,6 +308,7 @@ impl DirectResults<'_> {
         // Each distinct id's bytes, written once when `CACHED`: where they lie in `buffer`,
         // which only grows while this cache lives.
         let mut cache: IdMap<(u32, u32)> = IdMap::default();
+        let columns = &table.columns()[..width];
         self.snapshot.with_views(|view| {
             for row in rows {
                 if json {
@@ -302,8 +318,8 @@ impl DirectResults<'_> {
                     buffer.push(b'{');
                 }
                 let mut first = true;
-                for column in 0..width {
-                    let id = table.get(row, column);
+                for (column, ids) in columns.iter().enumerate() {
+                    let id = ids[row];
                     if json {
                         // Unbound variables are left out of the binding object.
                         if id == UNDEF {
@@ -321,7 +337,10 @@ impl DirectResults<'_> {
                         continue;
                     }
                     if json {
-                        buffer.extend_from_slice(keys.key(column));
+                        buffer.extend_from_slice(match CACHED {
+                            true => found[column],
+                            false => keys.key(column),
+                        });
                     }
                     if CACHED {
                         if let Some(&(start, end)) = cache.get(&id) {
@@ -409,8 +428,12 @@ impl DirectResults<'_> {
             } else {
                 JsonKeys::Empty
             };
+            let found: Vec<&[u8]> = match json && cached(rows, vars.len()) {
+                true => (0..vars.len()).map(|column| keys.key(column)).collect(),
+                false => Vec::new(),
+            };
             if blocks <= 1 {
-                self.rows(table, 0..rows, vars.len(), &keys, &mut buffer);
+                self.rows(table, 0..rows, vars.len(), &keys, &found, &mut buffer);
             } else {
                 // A window of blocks serialised in parallel, then written in order. A
                 // cancelled query stops within one chunk of output (and one window of work).
@@ -419,7 +442,7 @@ impl DirectResults<'_> {
                     alive()?;
                     let parts = workers.map_range(start..(start + window).min(blocks), |b| {
                         let mut part = Vec::with_capacity(CHUNK);
-                        self.rows(table, block(b), vars.len(), &keys, &mut part);
+                        self.rows(table, block(b), vars.len(), &keys, &found, &mut part);
                         part
                     });
                     for part in parts {
@@ -602,7 +625,11 @@ mod tests {
                     },
                 )
                 .into(),
-                5 => Literal::new_typed_literal(format!("c{n}"), iri("dt".into())).into(),
+                5 => Literal::new_typed_literal(
+                    format!("c{n}"),
+                    nrese_rdf::Datatype::new(iri("dt".into())).unwrap(),
+                )
+                .into(),
                 6 => Triple::new(
                     iri(format!("s{n}")),
                     iri("p".into()),
@@ -692,6 +719,85 @@ mod tests {
         }
     }
 
+    /// Spec: one row of more cells than are written without a cache has the results serialiser's
+    /// bytes, as an answer alone and as the last block of a longer one.
+    ///
+    /// - Input: 1 row and 4,097 rows (a block and one row) of 33 columns. In each row every fifth
+    ///   cell is unbound, the first among them, and seven cells hold the same long value; every
+    ///   format.
+    /// - Expected: the bytes `nrese_sparql_results` writes for the same terms.
+    #[test]
+    fn a_wide_row_alone_and_last_matches_the_results_serialiser() {
+        use nrese_rdf::vocab::xsd;
+        use nrese_rdf::{GraphName, Literal, NamedNode, Quad};
+        use nrese_sparql_results::QueryResultsSerializer;
+
+        let iri = |s: &str| NamedNode::new_unchecked(format!("http://example.org/{s}"));
+        let terms: [Term; 4] = [
+            Literal::new_simple_literal(format!("long \"{}\"\n", "é".repeat(200))).into(),
+            iri("a").into(),
+            Literal::new_typed_literal("42", xsd::INTEGER).into(),
+            Literal::new_language_tagged_literal_unchecked("hello", "en-gb").into(),
+        ];
+        let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+        let mut tx = engine.transaction();
+        for term in &terms {
+            let quad = Quad::new(iri("s"), iri("p"), term.clone(), GraphName::DefaultGraph);
+            tx.insert(quad.as_ref());
+        }
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let id = |term: usize| snapshot.lookup(terms[term].as_ref()).unwrap().raw();
+        let ids = [id(0), id(1), id(2), id(3)];
+        // The term of a cell, if it is bound.
+        let cell = |row: usize, column: usize| match column % 5 {
+            0 => None,
+            1 => Some(0),
+            _ => Some(1 + (row + column) % 3),
+        };
+        let width = SMALL_UNCACHED_CELLS + 1;
+        let vars: Vec<Variable> = (0..width)
+            .map(|column| Variable::new_unchecked(format!("v{column}")))
+            .collect();
+        let workers = nrese_exec::workers::Workers::current();
+        for rows in [1, BLOCK_ROWS + 1] {
+            let cells: Vec<Vec<u64>> = (0..rows)
+                .map(|row| {
+                    let id = |column| cell(row, column).map_or(UNDEF, |term| ids[term]);
+                    (0..width).map(id).collect()
+                })
+                .collect();
+            let table = IdTable::from_rows(width, cells.iter().map(Vec::as_slice));
+            for format in [ResultsFormat::Json, ResultsFormat::Tsv, ResultsFormat::Csv] {
+                let mut direct = Vec::new();
+                DirectResults {
+                    snapshot: &snapshot,
+                    computed: &[],
+                    format,
+                    version: None,
+                }
+                .write(&vars, &table, &mut direct, &|| Ok(()), &workers)
+                .unwrap();
+                let mut expected = Vec::new();
+                let mut writer = QueryResultsSerializer::from_format(format.results_format())
+                    .serialize_solutions_to_writer(&mut expected, vars.clone())
+                    .unwrap();
+                for row in 0..rows {
+                    let row: Vec<Option<TermRef<'_>>> = (0..width)
+                        .map(|column| cell(row, column).map(|term| terms[term].as_ref()))
+                        .collect();
+                    writer.serialize_row(&row).unwrap();
+                }
+                writer.finish().unwrap();
+                assert!(
+                    direct == expected,
+                    "{format:?}, {rows} rows: first difference at byte {:?}",
+                    direct.iter().zip(&expected).position(|(a, b)| a != b)
+                );
+            }
+        }
+    }
+
     #[test]
     fn escaping_matches_json_event_parser() {
         let mut out = Vec::new();
@@ -729,7 +835,8 @@ mod tests {
                 BaseDirection::Ltr,
             )
             .into(),
-            Literal::new_typed_literal("custom", iri("dt")).into(),
+            Literal::new_typed_literal("custom", nrese_rdf::Datatype::new(iri("dt")).unwrap())
+                .into(),
             Triple::new(
                 iri("s"),
                 iri("p"),

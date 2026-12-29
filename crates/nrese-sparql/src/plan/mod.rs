@@ -214,7 +214,9 @@ impl Plan {
     }
 
     /// [`Self::into_pattern`]; `split`: a join's scans may be split where paths link them
-    /// ([`parts`]), not inside a `GRAPH ?var`, where every scan shares the graph.
+    /// ([`parts`]), not inside a `GRAPH ?var`, where every scan shares the graph, nor in the
+    /// block of a `SERVICE`: the endpoint plans it, and a blank node label the split parted
+    /// would stand in two groups of the text sent, which SPARQL doesn't allow.
     fn lowered(self, split: bool) -> GraphPattern {
         #[cfg(test)]
         LOWERED_NODES.with(|count| count.set(count.get() + 1));
@@ -345,7 +347,7 @@ impl Plan {
                 silent,
             } => GraphPattern::Service {
                 name,
-                inner: lower(input),
+                inner: Box::new(input.lowered(false)),
                 silent,
             },
         }
@@ -377,12 +379,16 @@ fn parts(scans: Vec<Plan>, others: &[Plan], split: bool) -> Vec<Plan> {
     if scans.is_empty() {
         return Vec::new();
     }
-    let key = |term: &TermPattern| {
-        matches!(term, TermPattern::Variable(_) | TermPattern::BlankNode(_))
-            .then(|| term.to_string())
-    };
+    /// A variable or a blank node, by its name.
+    fn key(term: &TermPattern) -> Option<(bool, &str)> {
+        match term {
+            TermPattern::Variable(v) => Some((true, v.as_str())),
+            TermPattern::BlankNode(b) => Some((false, b.as_str())),
+            _ => None,
+        }
+    }
     // Only a path between two variables or blank nodes can link two sets.
-    let paths: Vec<(String, String)> = (others.iter())
+    let paths: Vec<_> = (others.iter())
         .filter_map(|other| match other {
             Plan::Path {
                 subject, object, ..
@@ -390,17 +396,17 @@ fn parts(scans: Vec<Plan>, others: &[Plan], split: bool) -> Vec<Plan> {
             _ => None,
         })
         .collect();
-    if !split || paths.is_empty() {
+    if !split || paths.is_empty() || scans.len() < 2 {
         return vec![Plan::Join(scans)];
     }
     let mut triple_term = false;
-    let keys: Vec<Vec<String>> = (scans.iter())
+    let keys: Vec<Vec<(bool, &str)>> = (scans.iter())
         .map(|scan| match scan {
             Plan::Scan(t) => {
                 let terms = [&t.subject, &t.object];
                 triple_term |= terms.iter().any(|t| matches!(t, TermPattern::Triple(_)));
                 let predicate = match &t.predicate {
-                    NamedNodePattern::Variable(v) => key(&TermPattern::Variable(v.clone())),
+                    NamedNodePattern::Variable(v) => Some((true, v.as_str())),
                     NamedNodePattern::NamedNode(_) => None,
                 };
                 terms.into_iter().filter_map(key).chain(predicate).collect()
@@ -410,7 +416,10 @@ fn parts(scans: Vec<Plan>, others: &[Plan], split: bool) -> Vec<Plan> {
         .collect();
     // Each scan's part: the first scan it reaches through shared keys.
     let part = components(keys.iter().map(Vec::as_slice));
-    let part_of: HashMap<&String, usize> = (keys.iter().zip(&part))
+    if part.iter().all(|&p| p == 0) {
+        return vec![Plan::Join(scans)];
+    }
+    let part_of: HashMap<_, usize> = (keys.iter().zip(&part))
         .flat_map(|(keys, &p)| keys.iter().map(move |k| (k, p)))
         .collect();
     let linked = paths
@@ -429,9 +438,7 @@ fn parts(scans: Vec<Plan>, others: &[Plan], split: bool) -> Vec<Plan> {
 
 /// For each of `items` (its keys), the least index of the items it reaches through shared
 /// keys: one pass over the keys (a union-find whose roots are the least indices).
-pub(crate) fn components<'k, K: Hash + Eq + 'k>(
-    items: impl IntoIterator<Item = &'k [K]>,
-) -> Vec<usize> {
+pub fn components<'k, K: Hash + Eq + 'k>(items: impl IntoIterator<Item = &'k [K]>) -> Vec<usize> {
     fn root(parent: &mut [usize], mut i: usize) -> usize {
         while parent[i] != i {
             parent[i] = parent[parent[i]];

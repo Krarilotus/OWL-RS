@@ -6,13 +6,14 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use nrese_reasoner::ReasonerConfig;
-use nrese_server::build_app;
 use nrese_server::federation::HttpServiceClient;
 use nrese_server::policy::PolicyConfig;
 use nrese_store::{FederationConfig, StoreConfig, StoreService};
 use tower::util::ServiceExt;
 
-use crate::support::{body_text, test_app_with_store, test_state_with_store_config};
+use crate::engine_api_tests::send;
+use crate::support::held_service::HeldEndpoint;
+use crate::support::{body_text, build_app, test_app_with_store, test_state_with_store_config};
 
 const EX: &str = "http://example.com/";
 
@@ -102,7 +103,7 @@ async fn a_server_asks_another() -> Result<(), Box<dyn std::error::Error>> {
 /// An endpoint that answers every request with `response`, on every connection and for
 /// every request a kept-alive connection brings, and keeps each connection open until its
 /// client closes it, whatever the response's own length says.
-fn canned(response: Vec<u8>) -> std::io::Result<String> {
+pub(super) fn canned(response: Vec<u8>) -> std::io::Result<String> {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let url = format!("http://{}/sparql", listener.local_addr()?);
@@ -152,15 +153,11 @@ fn federated_app(
     endpoint: &str,
     memory: usize,
 ) -> Result<axum::Router, Box<dyn std::error::Error>> {
-    let local = StoreService::new(StoreConfig::in_memory())?;
-    local.set_service_client(Arc::new(HttpServiceClient::new(
-        FederationConfig {
-            allow: vec![endpoint.to_owned()],
-            timeout_ms: 3_600_000,
-            ..FederationConfig::default()
-        },
-        tokio::runtime::Handle::current(),
-    )?));
+    let federation = FederationConfig {
+        allow: vec![endpoint.to_owned()],
+        timeout_ms: 3_600_000,
+        ..FederationConfig::default()
+    };
     let policy = PolicyConfig {
         limits: nrese_server::policy::RequestLimits {
             max_query_memory_bytes: memory,
@@ -168,7 +165,206 @@ fn federated_app(
         },
         ..PolicyConfig::default()
     };
+    app_calling(federation, policy)
+}
+
+/// A server of an empty store whose SERVICE calls as `federation` says.
+fn app_calling(
+    federation: FederationConfig,
+    policy: PolicyConfig,
+) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    let local = StoreService::new(StoreConfig::in_memory())?;
+    local.set_service_client(Arc::new(HttpServiceClient::new(
+        federation,
+        tokio::runtime::Handle::current(),
+    )?));
     test_app_with_store(local, policy, ReasonerConfig::default())
+}
+
+const REPOSITORY: &str = "/api/v1/repositories/nrese";
+
+/// Spec: docs/ops/http-api.md, the statuses: a SERVICE call that fails at its endpoint is told
+/// as the endpoint's failure, 504 where it didn't answer within `federation.timeout` and 502
+/// otherwise; one this request can't or may not make is the request's, 400. SPARQL 1.1
+/// Federated Query §4: under SILENT each gives one solution without bindings.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_service_call_is_told_by_whose_fault_it_is()
+-> Result<(), Box<dyn std::error::Error>> {
+    let answering = |status: &str, body: &str| {
+        let head = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/sparql-results+json\r\ncontent-length: {}",
+            body.len()
+        );
+        canned(format!("{head}\r\n\r\n{body}").into_bytes())
+    };
+    let row = r#"{"o":{"type":"literal","value":"1"}}"#;
+    let two = format!(r#"{{"head":{{"vars":["o"]}},"results":{{"bindings":[{row},{row}]}}}}"#);
+    // The second row, past the one allowed, holds no term.
+    let bad = two.replace(&format!(",{row}"), r#",{"o":7}"#);
+    let held = HeldEndpoint::bind().await?;
+    let broken = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nno size\r\n".to_vec();
+    let begun = canned(b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n{".to_vec())?;
+    let closed = "http://127.0.0.1:9/sparql".to_owned();
+    // Any endpoint, one row at most, and an hour, which no test reaches, or little time.
+    let any = |timeout_ms| FederationConfig {
+        allow: vec!["*".to_owned()],
+        timeout_ms,
+        max_rows: 1,
+    };
+    let (hour, short) = (|| any(3_600_000), || any(200));
+    let elsewhere = FederationConfig {
+        allow: vec!["http://elsewhere.example/".to_owned()],
+        ..hour()
+    };
+    let boolean = r#"{"head":{},"boolean":true}"#;
+    let cases = [
+        ("no one listens", closed.clone(), hour(), 502),
+        (
+            "a 500",
+            answering("500 Internal Server Error", "down")?,
+            hour(),
+            502,
+        ),
+        ("a 401", answering("401 Unauthorized", "who?")?, hour(), 502),
+        ("a 404", answering("404 Not Found", "")?, hour(), 502),
+        (
+            "a redirect",
+            answering("302 Found\r\nlocation: /other", "")?,
+            hour(),
+            502,
+        ),
+        ("a body that breaks off", canned(broken)?, hour(), 502),
+        (
+            "no results document",
+            answering("200 OK", "{")?,
+            hour(),
+            502,
+        ),
+        ("a boolean", answering("200 OK", boolean)?, hour(), 502),
+        (
+            "a row that breaks off",
+            answering("200 OK", &bad)?,
+            hour(),
+            502,
+        ),
+        ("no answer", held.url().to_owned(), short(), 504),
+        ("half an answer", begun, short(), 504),
+        (
+            "more rows than allowed",
+            answering("200 OK", &two)?,
+            hour(),
+            400,
+        ),
+        ("not allowed", closed, elsewhere, 400),
+        ("no URL", "urn:example:endpoint".to_owned(), hour(), 400),
+    ];
+    let mut wrong = Vec::new();
+    for (what, endpoint, federation, expected) in cases {
+        let app = app_calling(federation, PolicyConfig::default())?;
+        let (kind, setting) = match expected {
+            502 => ("problems/bad-gateway\"", ""),
+            504 => ("problems/gateway-timeout\"", "(federation.timeout)"),
+            _ => ("problems/bad-request\"", ""),
+        };
+        let ask = async |service: &str| {
+            let text = format!("SELECT * WHERE {{ {service} <{endpoint}> {{ ?s ?p ?o }} }}");
+            let route = format!("{REPOSITORY}/query");
+            send(
+                &app,
+                Method::POST,
+                &route,
+                Some("application/sparql-query"),
+                &text,
+            )
+            .await
+        };
+        let (status, told) = ask("SERVICE").await;
+        let (silent, _) = ask("SERVICE SILENT").await;
+        let call = format!("SERVICE <{endpoint}>");
+        let named = told.contains(&call) && told.contains(kind) && told.contains(setting);
+        if status.as_u16() != expected || !named || silent != StatusCode::OK {
+            wrong.push((what, status, told, silent));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// Spec: docs/ops/http-api.md, the statuses: of a write whose SERVICE fails nothing is
+/// committed, and it is told as a query is, wherever the update enters; so is a read of a
+/// session that holds such an update.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_whose_service_fails_commits_nothing() -> Result<(), Box<dyn std::error::Error>> {
+    let endpoint = "http://127.0.0.1:9/sparql";
+    let federation = FederationConfig {
+        allow: vec![endpoint.to_owned()],
+        timeout_ms: 3_600_000,
+        ..FederationConfig::default()
+    };
+    let app = app_calling(federation, PolicyConfig::default())?;
+    let ask = async |method: Method, route: &str, kind: Option<&str>, text: &str| {
+        send(&app, method, route, kind, text).await
+    };
+    let update = |service: &str| {
+        format!(
+            "INSERT DATA {{ <urn:a> <urn:p> 1 }} ; \
+             INSERT {{ ?s ?p ?o }} WHERE {{ {service} <{endpoint}> {{ ?s ?p ?o }} }}"
+        )
+    };
+    let (query, written) = ("application/sparql-query", "ASK { <urn:a> <urn:p> 1 }");
+    let revision = async || {
+        let (_, info) = ask(Method::GET, &format!("{REPOSITORY}/info"), None, "").await;
+        serde_json::from_str::<serde_json::Value>(&info).unwrap()["revision"].clone()
+    };
+    let before = revision().await;
+    assert!(before.is_u64(), "{before}");
+    let kind = Some("application/sparql-update");
+    let route = format!("{REPOSITORY}/update");
+    let mut told = vec![(
+        "update",
+        ask(Method::POST, &route, kind, &update("SERVICE")).await,
+    )];
+
+    let (_, opened) = ask(Method::POST, &format!("{REPOSITORY}/sessions"), None, "").await;
+    let opened: serde_json::Value = serde_json::from_str(&opened)?;
+    let session = opened["path"].as_str().unwrap();
+    let id = session.rsplit('/').next().unwrap();
+    let route = format!("{session}/update");
+    let (held, text) = ask(Method::POST, &route, kind, &update("SERVICE")).await;
+    assert_eq!(held, StatusCode::NO_CONTENT, "{text}");
+    let route = format!("{session}/query");
+    told.push((
+        "session's query",
+        ask(Method::POST, &route, Some(query), written).await,
+    ));
+    let route = format!("/repositories/nrese/transactions/{id}?action=SIZE");
+    told.push((
+        "transaction's size",
+        ask(Method::PUT, &route, None, "").await,
+    ));
+    let route = format!("{session}/commit");
+    told.push((
+        "session's commit",
+        ask(Method::POST, &route, None, "").await,
+    ));
+
+    told.retain(|(_, (status, text))| {
+        *status != StatusCode::BAD_GATEWAY || !text.contains(endpoint)
+    });
+    assert!(told.is_empty(), "{told:#?}");
+    assert_eq!(revision().await, before);
+    let route = format!("{REPOSITORY}/query");
+    let (_, answer) = ask(Method::POST, &route, Some(query), written).await;
+    assert!(answer.contains("false"), "{answer}");
+
+    // Under SILENT the call gives a solution without bindings, and the write is made.
+    let route = format!("{REPOSITORY}/update");
+    let (status, text) = ask(Method::POST, &route, kind, &update("SERVICE SILENT")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+    let route = format!("{REPOSITORY}/query");
+    let (_, answer) = ask(Method::POST, &route, Some(query), written).await;
+    assert!(answer.contains("true"), "{answer}");
+    Ok(())
 }
 
 /// An endpoint's error is its status: the call fails with it at once, reading no more of

@@ -29,7 +29,10 @@ fn store(n: usize) -> Engine {
     .unwrap();
     let mut tx = engine.transaction();
     for i in 0..n {
-        let vector = Literal::new_typed_literal(lexical(&[i as f32 + 1.0]), node(DATATYPE));
+        let vector = Literal::new_typed_literal(
+            lexical(&[i as f32 + 1.0]),
+            nrese_rdf::Datatype::new(node(DATATYPE)).unwrap(),
+        );
         tx.insert(
             Quad::new(
                 node(&format!("urn:item/{i}")),

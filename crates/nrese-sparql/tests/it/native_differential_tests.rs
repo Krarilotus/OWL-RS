@@ -16,7 +16,7 @@
 //! write their datasets and compared queries with the native rows, for a second oracle to
 //! answer ([`Dump`]; benches/oracle).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use nrese_engine::{EncodedTriple, Engine, EngineConfig, ReadModel};
@@ -85,11 +85,7 @@ impl Rng {
     /// The generator of a test's base seed, varied by `NRESE_FUZZ_SEED` (a number) for bug
     /// hunts over many seeds; without it, the same cases on every run.
     pub(crate) fn seeded(base: u64) -> Self {
-        let fuzz: u64 = std::env::var("NRESE_FUZZ_SEED")
-            .ok()
-            .and_then(|seed| seed.trim().parse().ok())
-            .unwrap_or(0);
-        Self(base ^ fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        Self(nrese_seed::varied(base))
     }
 
     pub(crate) fn next(&mut self) -> u64 {
@@ -733,7 +729,7 @@ fn canonical_number(literal: &Literal) -> Literal {
         _ => None,
     };
     match text {
-        Some(text) => Literal::new_typed_literal(text, literal.datatype().into_owned()),
+        Some(text) => literal.with_value(text),
         None => literal.clone(),
     }
 }
@@ -973,8 +969,14 @@ fn cell_by_value(cell: &str) -> String {
         return cell.to_owned();
     };
     let datatype = datatype.trim_end_matches('>');
-    by_value(&Literal::new_typed_literal(lexical, NamedNode::new_unchecked(datatype)).into())
-        .to_string()
+    by_value(
+        &Literal::new_typed_literal(
+            lexical,
+            nrese_rdf::Datatype::new(NamedNode::new_unchecked(datatype)).unwrap(),
+        )
+        .into(),
+    )
+    .to_string()
 }
 
 /// Whether a query's results hold a `MIN` or `MAX`, whose extreme may be any of equal values.
@@ -1001,7 +1003,7 @@ fn plan_round_trips(query: &nrese_sparql_syntax::Query) {
 }
 
 #[test]
-fn native_results_equal_the_reference_on_random_queries() {
+fn seeded_native_results_equal_the_reference_on_random_queries() {
     let mut rng = Rng::seeded(20_260_927);
     let (mut checked, mut fallbacks) = (0, Vec::new());
     let mut with_solutions = 0;
@@ -1209,7 +1211,7 @@ fn filtered_group(rng: &mut Rng) -> String {
 /// MINUS and BINDs, and into subqueries. Each rule of the pushdown was mutation-checked
 /// against this test.
 #[test]
-fn pushed_filters_equal_the_reference() {
+fn seeded_pushed_filters_equal_the_reference() {
     let mut rng = Rng::seeded(20_260_930);
     let (mut checked, mut with_solutions, mut fallbacks) = (0, 0, 0);
     let oracle = QueryOptions {
@@ -1350,7 +1352,7 @@ fn rows_agree(native: &[String], expected: &[String], context: &str) -> bool {
 /// variable at both ends, under OPTIONAL, with a filter of its own, from values the store
 /// doesn't know, and over the merge of all graphs. Mutation-checked.
 #[test]
-fn paths_from_bound_values_equal_the_reference() {
+fn seeded_paths_from_bound_values_equal_the_reference() {
     const PATHS: [&str; 14] = [
         "<P0>*",
         "<P1>+",
@@ -1553,14 +1555,38 @@ fn patterns_without_variables_keep_their_rows() {
     }
 }
 
+/// Whether `part` holds rows of `whole`, none more often than `whole` does.
+fn is_part(part: &[String], whole: &[String]) -> bool {
+    let mut left: HashMap<&String, usize> = HashMap::new();
+    for row in whole {
+        *left.entry(row).or_default() += 1;
+    }
+    part.iter().all(|row| match left.get_mut(row) {
+        Some(n) if *n > 0 => {
+            *n -= 1;
+            true
+        }
+        _ => false,
+    })
+}
+
 /// LIMIT without ORDER BY may return any rows of the result, and the native evaluator stops
 /// joining once it has enough (morsels of the first pattern; the left side of an OPTIONAL):
 /// it must return exactly min(limit, all) rows, each a row of the full result, with
-/// filters applied inside the joins, after them, and OPTIONALs, at limits around the
-/// morsel size.
+/// filters applied inside the joins, after them, OPTIONALs and expressions, at limits around
+/// the morsel size. Over one run, whose parts are read by column, and over two with deletions among
+/// the first pattern's rows, read row by row.
 #[test]
 fn limits_stop_early_with_rows_of_the_full_result() {
-    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let engine = Engine::new(EngineConfig {
+        background_maintenance: false,
+        compaction: nrese_engine::CompactionPolicy {
+            fanout: 0,
+            ..nrese_engine::CompactionPolicy::default()
+        },
+        ..EngineConfig::default()
+    })
+    .unwrap();
     let mut tx = engine.transaction();
     for i in 0..30_000u32 {
         let s = ex(&format!("s{i}"));
@@ -1587,45 +1613,340 @@ fn limits_stop_early_with_rows_of_the_full_result() {
         for quad in &quads {
             tx.insert(quad.as_ref());
         }
+        // Of the first 9,000 only the last 1,000 have a partner in the larger pattern, and in
+        // another only three: one among the first rows, two at the end.
+        let few = i == 3 || i >= 8_998;
+        for (p, held) in [("early", i < 9_000), ("late", i >= 8_000), ("few", few)] {
+            if held {
+                let quad = Quad::new(s.clone(), ex(p), ex("x"), GraphName::DefaultGraph);
+                tx.insert(quad.as_ref());
+            }
+        }
         if i % 4 == 0 {
             let quad = Quad::new(s, ex("extra"), ex("x"), GraphName::DefaultGraph);
             tx.insert(quad.as_ref());
         }
     }
     tx.commit().unwrap();
-    let snapshot = engine.snapshot();
+    let one_run = engine.snapshot();
+    let mut tx = engine.transaction();
+    for i in (0..30_000u32).step_by(700) {
+        let (s, new) = (ex(&format!("s{i}")), ex(&format!("s{}", 30_000 + i)));
+        for (p, held) in [("value", true), ("early", i < 9_000)] {
+            if held {
+                let value = match p {
+                    "value" => {
+                        Literal::new_typed_literal(format!("{}", i % 1000), xsd::INTEGER).into()
+                    }
+                    _ => Term::from(ex("x")),
+                };
+                let gone = Quad::new(s.clone(), ex(p), value.clone(), GraphName::DefaultGraph);
+                assert!(tx.remove(gone.as_ref()));
+                tx.insert(Quad::new(new.clone(), ex(p), value, GraphName::DefaultGraph).as_ref());
+            }
+        }
+        tx.insert(Quad::new(new, ex("link"), s, GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    let two_runs = engine.snapshot();
     let options = QueryOptions::default();
+    // As over larger patterns, where a LIMIT reads the first rows of the first alone.
+    let probing = QueryOptions {
+        index_joins: Some(true),
+        ..QueryOptions::default()
+    };
     for body in [
         format!("?s <{EX}type> <{EX}C1> ; <{EX}value> ?v ; <{EX}link> ?t"),
         format!("?s <{EX}type> ?c ; <{EX}link> ?t . ?t <{EX}value> ?v FILTER(?v > 500)"),
         format!("?s <{EX}value> ?v ; <{EX}link> ?t FILTER(?v < 3)"),
+        format!("?s <{EX}early> ?a . ?s <{EX}late> ?b"),
+        format!("?s <{EX}early> ?a . ?s <{EX}few> ?b"),
+        format!("?s <{EX}early> ?a . ?s <{EX}late> ?b FILTER(STR(?s) > \"{EX}s85\")"),
         format!("?s <{EX}type> ?c ; <{EX}value> ?v OPTIONAL {{ ?s <{EX}extra> ?t }}"),
         format!(
             "?s <{EX}type> ?c ; <{EX}value> ?v OPTIONAL {{ ?s <{EX}extra> ?t }} FILTER(BOUND(?t))"
         ),
         format!("?s <{EX}type> ?c ; <{EX}value> ?v FILTER NOT EXISTS {{ ?s <{EX}extra> ?t }}"),
+        format!("?s <{EX}value> ?v OPTIONAL {{ ?s <{EX}extra> ?t }}"),
+        format!("?s <{EX}value> ?v BIND(?v + 1 AS ?w) BIND(STR(?w) AS ?t)"),
+        format!("{{ ?s <{EX}value> ?v }} UNION {{ ?s <{EX}link> ?t }}"),
+        format!("{{ ?s <{EX}none> ?v }} UNION {{ ?s <{EX}value> ?v }}"),
+        format!(
+            "{{ ?s <{EX}link> ?s }} UNION {{ ?s <{EX}extra> ?t }} OPTIONAL {{ ?s <{EX}type> ?t }}"
+        ),
+        format!("?s <{EX}type> ?c ; <{EX}link> ?t BIND(?t + 1 AS ?v)"),
     ] {
         let full_text = format!("SELECT * WHERE {{ {body} }}");
         let full_query = SparqlParser::new().parse_query(&full_text).unwrap();
-        let full: HashSet<String> = rows(
-            evaluate_query(&snapshot, &full_query, &options).unwrap(),
-            false,
-        )
-        .into_iter()
-        .collect();
-        for limit in [1, 10, 1023, 1024, 1025, 4097, 9000, 20_000, 100_000] {
-            let text = format!("SELECT * WHERE {{ {body} }} LIMIT {limit}");
-            let query = SparqlParser::new().parse_query(&text).unwrap();
-            let limited = rows(evaluate_query(&snapshot, &query, &options).unwrap(), false);
-            assert_eq!(limited.len(), limit.min(full.len()), "{text}");
-            for row in &limited {
-                assert!(
-                    full.contains(row),
-                    "{text}: {row} isn't a row of the full result"
-                );
+        for snapshot in [&one_run, &two_runs] {
+            let full = rows(
+                evaluate_query(snapshot, &full_query, &options).unwrap(),
+                false,
+            );
+            for limit in [1, 10, 1023, 1024, 1025, 4097, 9000, 20_000, 100_000] {
+                let text = format!("SELECT * WHERE {{ {body} }} LIMIT {limit}");
+                let query = SparqlParser::new().parse_query(&text).unwrap();
+                for options in [&options, &probing] {
+                    let limited = rows(evaluate_query(snapshot, &query, options).unwrap(), false);
+                    assert_eq!(limited.len(), limit.min(full.len()), "{text}");
+                    assert!(
+                        is_part(&limited, &full),
+                        "{text}: not rows of the full result"
+                    );
+                }
             }
         }
     }
+}
+
+/// Spec: the pages of a join, read one by one with OFFSET and LIMIT from one snapshot, hold each row
+/// once, though no ORDER BY says which rows a page has: clients page so. Always where the joins keep
+/// the first pattern's order (two patterns, and a star), and else in the first 1,024 rows: a chain,
+/// and a merge of graphs, whose first pattern isn't read by the variable it is joined on.
+///
+/// - Input: 9,000 statements a predicate; in the chain the third pattern's terms fall as the first
+///   one's rise, so that joining on them turns the rows round.
+/// - Expected: pages of 10 to row 200, and of 100 to row 3,000 or 1,000, are together the rows of one
+///   LIMIT so long, each once.
+#[test]
+fn pages_of_a_join_hold_each_row_once() {
+    const ROWS: usize = 9_000;
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    // Terms rise with their number.
+    for name in ["a", "b", "c", "d"] {
+        for i in 0..ROWS {
+            tx.intern(ex(&format!("{name}{i}")).as_ref().into());
+        }
+    }
+    for i in 0..ROWS {
+        let falling = ROWS - 1 - i;
+        for (s, p, o) in [
+            (format!("a{i}"), "p", format!("b{i}")),
+            (format!("b{i}"), "q", format!("c{falling}")),
+            (format!("c{i}"), "r", format!("d{i}")),
+            (format!("a{i}"), "x", format!("c{falling}")),
+            (format!("a{i}"), "y", format!("d{i}")),
+            (format!("a{}", i / 3), "three", format!("b{falling}")),
+        ] {
+            for graph in [GraphName::DefaultGraph, ex("g").into()] {
+                tx.insert(Quad::new(ex(&s), ex(p), ex(&o), graph).as_ref());
+            }
+        }
+    }
+    tx.commit().unwrap();
+    let snapshot = engine.snapshot();
+    for (body, union_default_graph, end) in [
+        ("?a e:p ?b . ?b e:q ?c", false, 3_000),
+        ("?a e:p ?b . ?a e:x ?c . ?a e:y ?d", false, 3_000),
+        ("?a e:three ?b . ?a e:x ?c . ?a e:y ?d", false, 3_000),
+        ("?a e:p ?b . ?b e:q ?c . ?c e:r ?d", false, 1_000),
+        ("?a e:y ?d . ?a e:x ?c . ?c e:r ?e", false, 1_000),
+        ("?a e:p ?b . ?a e:x ?c", true, 1_000),
+    ] {
+        // Probing, as over larger patterns.
+        let options = QueryOptions {
+            index_joins: Some(true),
+            union_default_graph,
+            ..QueryOptions::default()
+        };
+        for (limit, end) in [(10, 200), (100, end)] {
+            assert_pages(&snapshot, &options, body, limit, end);
+        }
+    }
+}
+
+/// Asserts that the pages of `limit` rows of `body` up to row `end`, put together, are the rows of
+/// one LIMIT `end`, each once.
+fn assert_pages(
+    snapshot: &nrese_engine::Snapshot,
+    options: &QueryOptions,
+    body: &str,
+    limit: usize,
+    end: usize,
+) {
+    let read = |limit: usize, offset: usize| {
+        let text =
+            format!("PREFIX e: <{EX}> SELECT * WHERE {{ {body} }} LIMIT {limit} OFFSET {offset}");
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        rows(evaluate_query(snapshot, &query, options).unwrap(), true)
+    };
+    let whole = read(end, 0);
+    assert_eq!(whole.len(), end, "{body}");
+    let once: std::collections::HashSet<_> = whole.iter().collect();
+    assert_eq!(once.len(), end, "{body}: a row twice");
+    for offset in (0..end).step_by(limit) {
+        let page = read(limit, offset);
+        assert_eq!(
+            page,
+            whole[offset..offset + limit],
+            "{body}: {offset}, by {limit}"
+        );
+    }
+}
+
+/// Spec: as [`pages_of_a_join_hold_each_row_once`], where nothing makes the joins probe: whether they
+/// do must not depend on the page. A star's third pattern meets the rows of the second join, whose
+/// number grows with the page.
+///
+/// - Input: 99,000 statements a predicate, 500 fewer in the first pattern; for each of the first 80
+///   subjects 42 partners in the second pattern and 45 in the third, whose terms fall as the
+///   subjects rise, and there an inferred one too, of a smaller id than the asserted ones.
+/// - Expected: pages of 10 to row 200 are together the rows of `LIMIT 200`, over one graph, where a
+///   scan has a subject's asserted and inferred statements in one order and a probe one kind first;
+///   and over a merge of graphs, where a scan comes by its object.
+#[test]
+fn pages_of_a_star_hold_each_row_once_however_many_rows_its_joins_make() {
+    const ROWS: usize = 99_000;
+    let engine = Engine::new(EngineConfig {
+        background_maintenance: false,
+        ..EngineConfig::default()
+    })
+    .unwrap();
+    let mut tx = engine.transaction();
+    let mut terms = |name: &str| -> Vec<nrese_engine::TermId> {
+        (0..ROWS)
+            .map(|i| tx.intern(ex(&format!("{name}{i}")).as_ref().into()))
+            .collect()
+    };
+    let [a, s, b, c, d] = ["a", "s", "b", "c", "d"].map(&mut terms);
+    let [p, q, r] = ["p", "q", "r"].map(|name| tx.intern(ex(name).as_ref().into()));
+    let triple = nrese_engine::EncodedTriple::new;
+    for i in 0..ROWS {
+        // Behind the 80 subjects, others than those of the first pattern.
+        let subject = |partners: usize| match i < 80 * partners {
+            true => s[i / partners],
+            false => a[i],
+        };
+        if i < ROWS - 500 {
+            assert!(tx.insert_encoded(triple(a[i], p, s[i]).in_default_graph()));
+        }
+        for one in [
+            triple(subject(42), q, b[i]),
+            triple(subject(45), r, d[ROWS - 1 - i]),
+        ] {
+            assert!(tx.insert_encoded(one.in_default_graph()));
+        }
+        if i < 80 {
+            assert!(tx.insert_inferred(triple(s[i], r, c[i])));
+        }
+    }
+    tx.commit().unwrap();
+    engine.compact();
+    for union_default_graph in [false, true] {
+        let options = QueryOptions {
+            union_default_graph,
+            ..QueryOptions::default()
+        };
+        let body = "?a e:p ?s . ?s e:q ?b . ?s e:r ?c";
+        assert_pages(&engine.snapshot(), &options, body, 10, 200);
+    }
+}
+
+/// Spec: a page of a star needs no more memory than where its third pattern was scanned, however many
+/// partners the second one gives a subject: a probe holds no room for rows it doesn't make.
+///
+/// - Input: 2,048 subjects, the first of them with 102,000 partners in the second pattern, 150 or
+///   1,000 each; 40,000 statements in the third, of which the last ten of those subjects have one
+///   each. Over one graph and over a merge of graphs, where the second pattern is joined first.
+/// - Expected: the page is answered under each limit from the least that sufficed for the scan, by
+///   measurement, to half as much again, in steps of a fortieth.
+#[test]
+fn a_page_of_a_star_needs_no_more_memory_than_a_scan() {
+    const ROWS: usize = 40_000;
+    for (partners, one, merged) in [
+        (150, 152usize << 10, 5_473usize << 10),
+        (1_000, 683 << 10, 6_005 << 10),
+    ] {
+        let engine = Engine::new(EngineConfig {
+            background_maintenance: false,
+            ..EngineConfig::default()
+        })
+        .unwrap();
+        let mut tx = engine.transaction();
+        let terms = |name: &str, count: usize| -> Vec<nrese_engine::TermId> {
+            (0..count)
+                .map(|i| tx.intern(ex(&format!("{name}{i}")).as_ref().into()))
+                .collect()
+        };
+        let [a, s, o] = ["a", "s", "o"].map(|name| terms(name, ROWS));
+        let b = terms("b", 102_000);
+        let [p, q, r] = ["p", "q", "r"].map(|name| tx.intern(ex(name).as_ref().into()));
+        let triple = nrese_engine::EncodedTriple::new;
+        let subjects = b.len() / partners;
+        for i in 0..ROWS {
+            let last = i < subjects && i + 10 >= subjects;
+            tx.insert_encoded(triple(if last { s[i] } else { o[i] }, r, a[i]).in_default_graph());
+            if i < 2_048 {
+                tx.insert_encoded(triple(a[i], p, s[i]).in_default_graph());
+            }
+        }
+        for (i, &b) in b.iter().enumerate() {
+            tx.insert_encoded(triple(s[i / partners], q, b).in_default_graph());
+        }
+        tx.commit().unwrap();
+        engine.compact();
+        let snapshot = engine.snapshot();
+        let text = format!(
+            "PREFIX e: <{EX}> SELECT * WHERE {{ ?a e:p ?s . ?s e:q ?b . ?s e:r ?c }} LIMIT 10"
+        );
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        for (union_default_graph, least) in [(false, one), (true, merged)] {
+            let refused: Vec<usize> = (0..=20)
+                .map(|step| least + least * step / 40)
+                .filter(|&limit| {
+                    let options = QueryOptions {
+                        union_default_graph,
+                        resources: nrese_sparql::Resources {
+                            memory: nrese_exec::Envelope::new(Some(limit), None),
+                            ..Default::default()
+                        },
+                        ..QueryOptions::default()
+                    };
+                    match evaluate_query(&snapshot, &query, &options) {
+                        Ok(found) => {
+                            assert_eq!(rows(found, true).len(), 10);
+                            false
+                        }
+                        Err(nrese_sparql::QueryEvaluationError::MemoryLimit(_)) => true,
+                        Err(other) => panic!("{other}"),
+                    }
+                })
+                .collect();
+            assert!(
+                refused.is_empty(),
+                "{partners} partners, merged {union_default_graph}: refused at {refused:?}"
+            );
+        }
+    }
+}
+
+/// Spec: SPARQL 1.1 §18.5: a UNION holds the solutions of both arms, each as often as the arms
+/// do. A LIMIT that the first arm seems to fill, by the statements it may match, and doesn't, is
+/// filled from the next: of four statements one is a loop, once in each arm.
+#[test]
+fn a_limit_goes_on_in_the_next_arm_of_a_union_and_keeps_copies() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    for (s, o) in [("a", "a"), ("a", "b"), ("b", "c"), ("c", "a")] {
+        tx.insert(Quad::new(ex(s), ex("p"), ex(o), GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    let arm = format!("{{ ?x <{EX}p> ?x }}");
+    let snapshot = engine.snapshot();
+    let given = |end: &str| {
+        let text = format!("SELECT * WHERE {{ {arm} UNION {arm} }} {end}");
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        rows(
+            evaluate_query(&snapshot, &query, &QueryOptions::default()).unwrap(),
+            false,
+        )
+    };
+    let twice = vec![format!("<{EX}a>"); 2];
+    assert_eq!(given(""), twice);
+    assert_eq!(given("LIMIT 2"), twice);
+    assert_eq!(given("LIMIT 1"), twice[..1]);
+    assert_eq!(given("LIMIT 1 OFFSET 1"), twice[..1]);
 }
 
 /// String tests on a pattern's object (`CONTAINS`, `STRSTARTS`, `STRENDS`, on `?v` or
@@ -1643,7 +1964,11 @@ fn dictionary_first_string_tests_equal_the_reference() {
         Literal::new_language_tagged_literal_unchecked("Web sémantique", "fr").into(),
         Literal::new_language_tagged_literal_unchecked("Semantic", "semantic").into(),
         Literal::new_typed_literal("Semantic", xsd::STRING).into(),
-        Literal::new_typed_literal("Semantic", ex("Semantic")).into(),
+        Literal::new_typed_literal(
+            "Semantic",
+            nrese_rdf::Datatype::new(ex("Semantic")).unwrap(),
+        )
+        .into(),
         Literal::new_typed_literal("1879", xsd::INTEGER).into(),
         Literal::new_typed_literal("18790", xsd::INTEGER).into(),
         Literal::new_typed_literal("1879-03-14", xsd::DATE).into(),
@@ -1806,10 +2131,16 @@ fn year_bounds_equal_the_reference() {
 
 /// Open closures (`?a p+ ?b`, `?a p* ?b`) and their counts, which the native evaluator
 /// computes from the closure's size per node without building pairs, on random graphs with
-/// cycles and self-loops, in the default graph, a named graph and the merge of graphs.
+/// cycles and self-loops, in the default graph, a named graph and the merge of graphs; the
+/// counts also with one end unnamed, which is no part of a solution. And between two known
+/// ends: as many solutions as the open path's bag holds the pair, and for `p*` the reference's
+/// own answer from a term to itself, which the graph may not have.
 #[test]
-fn open_closures_and_their_counts_equal_the_reference() {
+fn seeded_open_closures_and_their_counts_equal_the_reference() {
     let mut rng = Rng::seeded(20_261_001);
+    // The ends' own draws: the graphs stay as they were.
+    let mut ends = Rng::seeded(20_261_222);
+    let (mut joined, mut apart) = (0, 0);
     for round in 0..12 {
         let engine = Engine::new(EngineConfig::default()).unwrap();
         let mut tx = engine.transaction();
@@ -1843,6 +2174,10 @@ fn open_closures_and_their_counts_equal_the_reference() {
             format!("(<{EX}next>|^<{EX}other>)+"),
             format!("(<{EX}next>/<{EX}next>)*"),
             format!("^<{EX}next>*"),
+            format!("^(<{EX}next>+)"),
+            format!("!<{EX}other>+"),
+            format!("<{EX}other>/<{EX}next>+"),
+            format!("<{EX}next>|<{EX}next>+"),
         ] {
             for (dataset, group, union) in [
                 (String::new(), format!("?a {path} ?b"), false),
@@ -1851,6 +2186,7 @@ fn open_closures_and_their_counts_equal_the_reference() {
                     format!("GRAPH <{EX}g> {{ ?a {path} ?b }}"),
                     false,
                 ),
+                (String::new(), format!("GRAPH ?g {{ ?a {path} ?b }}"), false),
                 (format!("FROM <{EX}g>"), format!("?a {path} ?b"), false),
                 (String::new(), format!("?a {path} ?b"), true),
             ] {
@@ -1858,7 +2194,14 @@ fn open_closures_and_their_counts_equal_the_reference() {
                     union_default_graph: union,
                     ..QueryOptions::default()
                 };
-                for select in ["?a ?b", "(COUNT(*) AS ?n)", "(COUNT(DISTINCT *) AS ?n)"] {
+                let unnamed = group.replace("?b", "[]");
+                for (select, group) in [
+                    ("?a ?b", &group),
+                    ("(COUNT(*) AS ?n)", &group),
+                    ("(COUNT(DISTINCT *) AS ?n)", &group),
+                    ("(COUNT(*) AS ?n)", &unnamed),
+                    ("(COUNT(DISTINCT *) AS ?n)", &unnamed),
+                ] {
                     let text = format!("SELECT {select} {dataset} WHERE {{ {group} }}");
                     let query = SparqlParser::new()
                         .parse_query(&text)
@@ -1869,9 +2212,57 @@ fn open_closures_and_their_counts_equal_the_reference() {
                     let context = format!("round {round}, union {union}: {text}");
                     assert_same_rows(&native, &expected, &context);
                 }
+                let count = |select: &str, group: &str, oracle: bool| {
+                    let text = format!("SELECT {select} {dataset} WHERE {{ {group} }}");
+                    let query = SparqlParser::new().parse_query(&text).unwrap();
+                    let results = match oracle {
+                        true => reference(&snapshot, &query, &options),
+                        false => evaluate_query(&snapshot, &query, &options),
+                    };
+                    rows(results.unwrap(), false)
+                };
+                let pairs = count("?a ?b", &group, true);
+                for _ in 0..16 {
+                    let mut end = || match ends.below(8) {
+                        0 => format!("<{EX}lone{}>", ends.below(5)),
+                        1 => format!("<{EX}nowhere>"),
+                        _ => format!("<{EX}n{}>", ends.below(nodes)),
+                    };
+                    let (mut a, mut b) = (end(), end());
+                    if ends.below(4) == 0 {
+                        b = a.clone();
+                    }
+                    // A third from the pairs the path connects (a literal is no subject): the
+                    // connected ones don't hang on the seed's luck.
+                    if !pairs.is_empty()
+                        && ends.below(3) == 0
+                        && let Some((from, to)) = ends.pick(&pairs).split_once('\t')
+                        && from.starts_with('<')
+                    {
+                        (a, b) = (from.to_owned(), to.to_owned());
+                    }
+                    let pair = format!("{a}\t{b}");
+                    let held = pairs.iter().filter(|&row| *row == pair).count();
+                    let between = group.replace("?a", &a).replace("?b", &b);
+                    let itself = match a == b && path.ends_with('*') {
+                        true => count("*", &between, true).len(),
+                        false => 0,
+                    };
+                    assert_eq!(
+                        count("*", &between, false).len(),
+                        held.max(itself),
+                        "round {round}, union {union}, {dataset}: {between}"
+                    );
+                    joined += usize::from(held > 0 && a != b);
+                    apart += usize::from(held.max(itself) == 0);
+                }
             }
         }
     }
+    assert!(
+        joined > 200 && apart > 200,
+        "{joined} pairs of two ends connected, {apart} not"
+    );
 }
 
 /// A path over the merge of graphs answers as it does over one graph that holds their
@@ -1889,7 +2280,7 @@ fn open_closures_and_their_counts_equal_the_reference() {
 /// sequence, an alternative with an inverse, a negated set, and an open closure with its
 /// zero-length pairs.
 #[test]
-fn paths_over_a_merge_of_graphs_answer_as_over_one_graph() {
+fn seeded_paths_over_a_merge_of_graphs_answer_as_over_one_graph() {
     let answer = |snapshot: &nrese_engine::Snapshot, text: &str, union: bool| {
         let query = SparqlParser::new()
             .parse_query(text)
@@ -2103,7 +2494,7 @@ pub(crate) fn computed_query(rng: &mut Rng) -> (String, bool) {
 
 /// Queries over computed values give the reference evaluator's results: see [`computed_query`].
 #[test]
-fn computed_values_equal_the_reference() {
+fn seeded_computed_values_equal_the_reference() {
     let mut rng = Rng::seeded(20_261_002);
     let (mut checked, mut with_solutions, mut fallbacks) = (0, 0, 0);
     let oracle = QueryOptions {
@@ -2671,15 +3062,16 @@ fn dump_alias_case(
 /// thread as large as the long chains' test gives them: what the server's stack holds is
 /// the depth tests' to show.
 #[test]
-fn grouped_queries_with_aliases_answer_as_the_reference() {
+fn seeded_grouped_queries_with_aliases_answer_as_the_reference() {
     let stack = if cfg!(debug_assertions) {
         16 << 20
     } else {
         2 << 20
     };
+    let rng = Rng::seeded(20_261_206);
     let run = std::thread::Builder::new()
         .stack_size(stack)
-        .spawn(grouped_queries_with_aliases)
+        .spawn(move || grouped_queries_with_aliases(rng))
         .expect("a thread")
         .join();
     if let Err(panic) = run {
@@ -2687,11 +3079,10 @@ fn grouped_queries_with_aliases_answer_as_the_reference() {
     }
 }
 
-/// [`grouped_queries_with_aliases_answer_as_the_reference`], on its thread.
-fn grouped_queries_with_aliases() {
+/// [`seeded_grouped_queries_with_aliases_answer_as_the_reference`], on its thread.
+fn grouped_queries_with_aliases(mut rng: Rng) {
     use nrese_engine::vector::{DATATYPE, lexical};
     let parser = SparqlParser::new();
-    let mut rng = Rng::seeded(20_261_206);
     let dump = std::env::var_os("NRESE_ALIAS_DUMP").map(PathBuf::from);
     let mut written = String::new();
     let (mut answered, mut compared, mut drawing, mut with_solutions, mut fallbacks) =
@@ -2721,7 +3112,7 @@ fn grouped_queries_with_aliases() {
                     ex("embedding"),
                     Literal::new_typed_literal(
                         lexical(&vector),
-                        NamedNode::new_unchecked(DATATYPE),
+                        nrese_rdf::Datatype::new(NamedNode::new_unchecked(DATATYPE)).unwrap(),
                     ),
                     GraphName::DefaultGraph,
                 )
@@ -2954,7 +3345,7 @@ fn cases(default: usize, full: usize) -> usize {
 fn pinned_cases() -> bool {
     !crate::support::nightly()
         && std::env::var_os("NRESE_FUZZ_CASES").is_none()
-        && std::env::var_os("NRESE_FUZZ_SEED").is_none()
+        && !nrese_seed::is_given()
 }
 
 /// Set evaluation (`native/sets.rs`): queries whose consumers ignore duplicates give the
@@ -2964,7 +3355,7 @@ fn pinned_cases() -> bool {
 /// another order than as written, and SPARQL leaves the order of concatenation open; seed
 /// 2051 of the fuzz campaign). Mutation-checked.
 #[test]
-fn duplicate_insensitive_queries_equal_both_evaluations() {
+fn seeded_duplicate_insensitive_queries_equal_both_evaluations() {
     let mut rng = Rng::seeded(20_261_003);
     let (mut checked, mut with_solutions) = (0, 0);
     let as_written = QueryOptions {
@@ -3041,7 +3432,7 @@ fn duplicate_insensitive_queries_equal_both_evaluations() {
     );
 }
 
-/// A query of [`mixed_sequence_paths_equal_three_evaluations`] and how its rows compare.
+/// A query of [`seeded_mixed_sequence_paths_equal_three_evaluations`] and how its rows compare.
 #[derive(Clone)]
 struct Drawn {
     text: String,
@@ -3404,6 +3795,36 @@ fn three_answers(
     }
 }
 
+/// The variables and rows native gives for `text`, a drawn query with a LIMIT, within
+/// [`BUDGET_MIB`], or why it gives none.
+fn limited_part(
+    snapshot: &nrese_engine::Snapshot,
+    text: &str,
+    setting: Setting,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let query = SparqlParser::new()
+        .parse_query(text)
+        .map_err(|e| e.to_string())?;
+    let options = QueryOptions {
+        resources: nrese_sparql::Resources {
+            memory: nrese_exec::Envelope::new(Some(BUDGET_MIB << 20), None),
+            ..Default::default()
+        },
+        ..setting.options()
+    };
+    let mut names = Vec::new();
+    let rows = caught(|| {
+        let results = evaluate_query(snapshot, &query, &options).map_err(|e| e.to_string())?;
+        if let QueryResults::Solutions(solutions) = &results {
+            names = (solutions.variables().iter())
+                .map(|v| v.as_str().to_owned())
+                .collect();
+        }
+        try_rows_with(results, false, false).map_err(|e| e.to_string())
+    })?;
+    Ok((names, rows))
+}
+
 /// The memory each evaluation of [`mixed_differential`] may hold.
 const BUDGET_MIB: usize = 512;
 
@@ -3659,7 +4080,7 @@ impl Setting {
                     out.push(Quad::new(
                         ex(&format!("e{e}")),
                         geo("asWKT"),
-                        Literal::new_typed_literal(wkt, geo("wktLiteral")),
+                        Literal::new_typed_literal(wkt, nrese_rdf::vocab::geosparql::WKT_LITERAL),
                         GraphName::DefaultGraph,
                     ));
                 }
@@ -3725,16 +4146,16 @@ impl Setting {
 /// [`random_query_in`] and [`set_query_in`] with the mixed shapes, from [`mixed_query`], and
 /// from [`optional_query`] (the group under OPTIONAL).
 #[test]
-fn mixed_sequence_paths_equal_three_evaluations() {
+fn seeded_mixed_sequence_paths_equal_three_evaluations() {
     mixed_differential(20_261_208, &[Setting::Plain]);
 }
 
-/// [`mixed_sequence_paths_equal_three_evaluations`] over data and options that change how a
+/// [`seeded_mixed_sequence_paths_equal_three_evaluations`] over data and options that change how a
 /// pattern is answered ([`Setting`]): GeoSPARQL relations computed from geometries (twice as
 /// often as the others) and stated only, the merged default graph, and data closed under
 /// `owl:sameAs`.
 #[test]
-fn mixed_sequence_paths_under_store_settings_equal_as_written() {
+fn seeded_mixed_sequence_paths_under_store_settings_equal_as_written() {
     mixed_differential(
         20_261_209,
         &[
@@ -3761,7 +4182,7 @@ fn mixed_sequence_paths_under_store_settings_equal_as_written() {
 fn mixed_differential(base: u64, settings: &[Setting]) {
     let mut rng = Rng::seeded(base);
     let collect = std::env::var_os("NRESE_DIFF_COLLECT").map(PathBuf::from);
-    let seed = std::env::var("NRESE_FUZZ_SEED").unwrap_or_default();
+    let seed = nrese_seed::seed().map_or_else(String::new, |seed| seed.to_string());
     let recheck: Option<usize> = std::env::var("NRESE_KNOWN_RECHECK_MIB").ok().map(|mib| {
         mib.trim()
             .parse()
@@ -3863,10 +4284,39 @@ fn mixed_differential(base: u64, settings: &[Setting]) {
                         .steps,
                 )
             };
+            let mut failing = drawn.text.clone();
             match verdict(&answers, plan, &drawn.text) {
                 Verdict::Agree => {
                     all_fail += usize::from(answers.all_fail());
-                    continue;
+                    let Ok(whole) = &answers.native else {
+                        continue;
+                    };
+                    if drawn.ordered
+                        || drawn.order_dependent
+                        || drawn.reduced
+                        || has_extremes(&drawn.text)
+                        || variables(&snapshot, &query) == ["ASK"]
+                    {
+                        continue;
+                    }
+                    // Of an unordered answer a LIMIT may give any rows, as many as it says. It
+                    // is written before a VALUES that ends the query.
+                    let (limit, offset) = (1 + query_case % 5, query_case % 3);
+                    let slice = format!(" LIMIT {limit} OFFSET {offset}");
+                    let end = match drawn.source.ends_with("| query-values") {
+                        true => drawn.text.rfind(" VALUES ").unwrap(),
+                        false => drawn.text.len(),
+                    };
+                    failing.insert_str(end, &slice);
+                    let given = limit.min(whole.len().saturating_sub(offset));
+                    let part = limited_part(&snapshot, &failing, setting);
+                    if part.is_ok_and(|(names, rows)| {
+                        names == variables(&snapshot, &query)
+                            && rows.len() == given
+                            && is_part(&rows, whole)
+                    }) {
+                        continue;
+                    }
                 }
                 Verdict::Known(shape) => {
                     let judged = match answers.reference {
@@ -3906,7 +4356,7 @@ fn mixed_differential(base: u64, settings: &[Setting]) {
                 }
                 Verdict::Disagree => {}
             }
-            failures.push(format!("{context}: {}", drawn.text));
+            failures.push(format!("{context}: {failing}"));
             let Some(dir) = &collect else {
                 continue;
             };
@@ -3943,7 +4393,7 @@ fn mixed_differential(base: u64, settings: &[Setting]) {
                 "=== {context}\nsetting: {setting:?}\nsource: {}\nshapes: {}\nquery: {}\nnamed: {named}\nnamed verdict: {verdict}\n",
                 drawn.source,
                 shapes.join(" ; "),
-                drawn.text,
+                failing,
             ));
             records.push_str(&format!("differs: {}\n", answers.odd(&drawn.text)));
             records.push_str(&listed_or_error("native", &answers.native));
@@ -4325,7 +4775,7 @@ fn mixed_sequence_paths_cross_product_witness_710137() {
 /// evaluator while running) and give the reference evaluator's results. Wiring mutation-checked; the
 /// kernels have their own test against the definitions.
 #[test]
-fn joins_on_unbound_variables_equal_the_reference() {
+fn seeded_joins_on_unbound_variables_equal_the_reference() {
     let mut rng = Rng::seeded(20_261_004);
     let (mut checked, mut with_solutions) = (0, 0);
     let oracle = QueryOptions {
@@ -4478,7 +4928,7 @@ fn count_star_of_one_pattern_reads_the_index() {
 /// variable predicate) over dense graphs: the worst-case-optimal join equals the reference evaluator.
 /// By default (tier unset or `landing`, with no seed or count), this test compares pinned queries for each cycle shape with and without a type. With `NRESE_CHECK_TIER=nightly`, `NRESE_FUZZ_SEED` or `NRESE_FUZZ_CASES`, it draws 40 datasets.
 #[test]
-fn cyclic_bgps_equal_the_reference() {
+fn seeded_cyclic_bgps_equal_the_reference() {
     let witnesses = [
         (0, 0),
         (0, 1),
@@ -5096,7 +5546,7 @@ fn graph(results: QueryResults<'_>) -> Vec<String> {
 /// CONSTRUCT over the random generator's patterns (with a template of variables, bound or
 /// not, constants, a blank node and a literal in subject position) equals the reference evaluator.
 #[test]
-fn construct_equals_the_reference() {
+fn seeded_construct_equals_the_reference() {
     use nrese_sparql_syntax::term::{BlankNode, NamedNodePattern, TermPattern, TriplePattern};
     use nrese_sparql_syntax::{Query, algebra::GraphPattern};
 
@@ -5175,7 +5625,7 @@ fn construct_equals_the_reference() {
 /// GRAPH patterns (a graph variable or constant, mixed with default-graph patterns, the
 /// graph variable shared across GRAPH blocks and grouped on) equal the reference evaluator.
 #[test]
-fn graph_patterns_equal_the_reference() {
+fn seeded_graph_patterns_equal_the_reference() {
     let mut rng = Rng::seeded(20_260_930);
     let (mut checked, mut fallbacks) = (0, 0);
     let covered = |checked: usize, fallbacks: usize| checked > 1500 && fallbacks * 4 < checked;
@@ -5250,7 +5700,7 @@ fn graph_patterns_equal_the_reference() {
 /// (dates with timezones, non-canonical integers, language strings) equal the reference evaluator.
 /// GROUP_CONCAT joins in row order, which SPARQL leaves open: its parts are compared sorted.
 #[test]
-fn string_functions_casts_and_group_concat_equal_the_reference() {
+fn seeded_string_functions_casts_and_group_concat_equal_the_reference() {
     let expressions = [
         "SUBSTR(STR(?b), 2)",
         "SUBSTR(STR(?b), 2, 3)",
@@ -5385,7 +5835,7 @@ fn contents(engine: &Engine) -> Vec<String> {
 /// blank nodes, graph variables and named graphs in the templates) changes the store
 /// exactly as with the WHERE on the reference evaluator.
 #[test]
-fn native_updates_equal_the_reference() {
+fn seeded_native_updates_equal_the_reference() {
     use nrese_sparql::UpdateOptions;
     let mut rng = Rng::seeded(20_260_932);
     let templates = [
@@ -5474,7 +5924,7 @@ fn deletions_precede_insertions() {
 /// results serialiser writes from the decoded solutions, over random queries and data with
 /// every term kind, number forms and every character the formats escape.
 #[test]
-fn direct_results_equal_the_results_serialiser() {
+fn seeded_direct_results_equal_the_results_serialiser() {
     use nrese_sparql::{ResultsFormat, write_results};
     use nrese_sparql_results::{QueryResultsFormat, QueryResultsSerializer};
 
@@ -5505,8 +5955,11 @@ fn direct_results_equal_the_results_serialiser() {
         Literal::new_simple_literal("control \u{1} \u{1f} \u{8} \u{c} \r and unicode é ü 漢字 😀")
             .into(),
         Literal::new_language_tagged_literal_unchecked("hello", "en-GB").into(),
-        Literal::new_typed_literal("custom", NamedNode::new_unchecked("http://example.com/dt"))
-            .into(),
+        Literal::new_typed_literal(
+            "custom",
+            nrese_rdf::Datatype::new(NamedNode::new_unchecked("http://example.com/dt")).unwrap(),
+        )
+        .into(),
         Literal::new_typed_literal("typed string", xsd::STRING).into(),
         nrese_rdf::BlankNode::new_unchecked("b1").into(),
         NamedNode::new_unchecked("http://example.com/a\"b").into(),
@@ -5711,7 +6164,7 @@ fn load_spread_over_graphs(engine: &Engine, rng: &mut Rng) {
 /// queries that mix `GRAPH` blocks with merged patterns, under every read model. A
 /// statement held by several graphs counts once in both.
 #[test]
-fn the_merged_default_graph_equals_the_reference() {
+fn seeded_the_merged_default_graph_equals_the_reference() {
     let mut rng = Rng::seeded(20_260_933);
     let (mut checked, mut fallbacks, mut native_runs, mut native_runs_plain) = (0, 0, 0, 0);
     let covered =
@@ -5956,7 +6409,7 @@ fn merged_default_graph_shortcuts_count_statements_once() {
 /// Updates whose `WHERE` reads the merged default graph change the store the same way on
 /// both executors. What an update writes or deletes without `GRAPH` is the default graph.
 #[test]
-fn updates_over_the_merged_default_graph_equal_the_reference() {
+fn seeded_updates_over_the_merged_default_graph_equal_the_reference() {
     use nrese_sparql::UpdateOptions;
     let mut rng = Rng::seeded(20_260_934);
     let templates = [
@@ -6194,7 +6647,7 @@ fn protocol_dataset(rng: &mut Rng) -> Option<nrese_sparql::QueryDatasetSpecifica
 /// pattern run on the native executor and equal the reference evaluator, under every read model and
 /// with the store's default graph plain or merged.
 #[test]
-fn datasets_and_graph_patterns_equal_the_reference() {
+fn seeded_datasets_and_graph_patterns_equal_the_reference() {
     let mut rng = Rng::seeded(20_260_935);
     let (mut checked, mut with_solutions, mut with_dataset, mut fallbacks) = (0, 0, 0, 0);
     let covered = |checked: usize, with_solutions: usize, with_dataset: usize, fallbacks: usize| {
@@ -6526,7 +6979,7 @@ fn a_dataset_is_what_the_query_names() {
 /// Updates with a dataset of their own (`WITH`, `USING`, `USING NAMED`, the protocol's
 /// parameters) change the store the same way on both executors.
 #[test]
-fn updates_with_a_dataset_equal_the_reference() {
+fn seeded_updates_with_a_dataset_equal_the_reference() {
     use nrese_sparql::UpdateOptions;
     let mut rng = Rng::seeded(20_260_936);
     let (mut checked, mut changed) = (0, 0);
@@ -6674,9 +7127,9 @@ fn a_merge_of_listed_graphs_takes_no_shortcut_through_other_graphs() {
 /// statements are in a second graph too: a probe skips the graphs outside the set and
 /// gives a statement once.
 #[test]
-fn joins_over_graph_sets_by_probes_and_by_scans_equal_the_reference() {
+fn seeded_joins_over_graph_sets_by_probes_and_by_scans_equal_the_reference() {
     use nrese_rdf::NamedOrBlankNode;
-    use nrese_sparql::{GraphAccess, QueryDatasetSpecification};
+    use nrese_sparql::{GraphAccess, GraphPatterns, QueryDatasetSpecification};
     let mut rng = Rng::seeded(20_261_019);
     let (mut checked, mut probed, mut with_solutions) = (0, 0, 0);
     let covered = |checked: usize, probed: usize, with_solutions: usize| {
@@ -6760,13 +7213,16 @@ fn joins_over_graph_sets_by_probes_and_by_scans_equal_the_reference() {
                 }
                 _ => {
                     let access = GraphAccess {
-                        graphs: vec![format!("{EX}g0"), format!("{EX}g1")],
-                        default_graph: rng.below(2) == 0,
+                        patterns: GraphPatterns {
+                            graphs: vec![format!("{EX}g0"), format!("{EX}g1")],
+                            default_graph: rng.below(2) == 0,
+                            ..GraphPatterns::default()
+                        },
                         inferred: true,
                         ..GraphAccess::default()
                     };
                     let mut default: Vec<GraphName> = vec![ex("g0").into(), ex("g1").into()];
-                    if access.default_graph {
+                    if access.patterns.default_graph {
                         default.push(GraphName::DefaultGraph);
                     }
                     let oracle = QueryOptions {
@@ -6813,13 +7269,13 @@ fn joins_over_graph_sets_by_probes_and_by_scans_equal_the_reference() {
     );
 }
 
-/// An `EXISTS` for [`exists_equal_the_reference`]: over any pattern, correlated with the outer
+/// An `EXISTS` for [`seeded_exists_equal_the_reference`]: over any pattern, correlated with the outer
 /// solution through the variables it binds, through filters at its top, or deeper (inside
 /// an OPTIONAL, MINUS or BIND, where the native executor hands the query back).
 fn exists_pattern(rng: &mut Rng) -> String {
     let p = |rng: &mut Rng| format!("<{EX}p{}>", rng.below(4));
     let outer = |rng: &mut Rng| rng.pick(&["?a", "?b", "?c"]).to_string();
-    match rng.below(17) {
+    match rng.below(24) {
         0 => format!("?b {} ?x", p(rng)),
         1 => format!("?x {} {}", p(rng), outer(rng)),
         // Correlated filters at the top.
@@ -6861,41 +7317,83 @@ fn exists_pattern(rng: &mut Rng) -> String {
             p(rng),
             outer(rng)
         ),
-        _ => format!("{{ SELECT ?b WHERE {{ ?b {} ?y }} LIMIT 1 }}", p(rng)),
+        16 => format!("{{ SELECT ?b WHERE {{ ?b {} ?y }} LIMIT 1 }}", p(rng)),
+        // Triple patterns alone: over two values of the row, meeting in one value, linked
+        // through a variable of their own, with one twice, and sharing nothing with the row.
+        17 => format!("?a {} {}", p(rng), outer(rng)),
+        18 => format!("?a ?x {}", outer(rng)),
+        19 => format!("?b {} ?x ; {} ?y", p(rng), p(rng)),
+        20 => format!("?x {} ?b . ?b {} ?y", p(rng), p(rng)),
+        21 => format!("?b {} ?x . ?x {} ?y", p(rng), p(rng)),
+        22 => format!("?x {} ?x . ?x {} {}", p(rng), p(rng), outer(rng)),
+        _ => format!("?x {} ?y", p(rng)),
     }
 }
 
 /// `EXISTS` over any pattern and anywhere an expression may stand (FILTER, inside `||`
-/// and `!`, BIND, an OPTIONAL's condition, under GRAPH), correlated with the outer
-/// solution in every way, on outer solutions with unbound variables: equal to the reference evaluator,
-/// and on the native executor wherever the correlation allows.
+/// and `!`, BIND, an OPTIONAL's condition, under GRAPH, a sort key, behind a cast), correlated with
+/// the outer solution in every way, on outer solutions with unbound variables: equal to the reference evaluator,
+/// and on the native executor wherever the correlation allows. MINUS of the same patterns
+/// too. Each query runs by the estimates, and with index joins forced and switched off, so
+/// that the pattern is looked up at the rows' values wherever it can be. A query sorted by an
+/// `EXISTS` selects its key too: its rows come in the key's order (SPARQL 1.1 §15.1), and a `LIMIT`
+/// keeps the keys that come first, whatever the order of rows with one key.
 #[test]
-fn exists_equal_the_reference() {
+fn seeded_exists_equal_the_reference() {
     let mut rng = Rng::seeded(20_260_937);
-    let (mut checked, mut native_runs, mut with_solutions) = (0, 0, 0);
-    let covered = |checked: usize, native_runs: usize, with_solutions: usize| {
-        native_runs * 10 > checked * 7 && with_solutions * 2 > checked
+    let (mut checked, mut native_runs, mut with_solutions, mut looked) = (0, 0, 0, 0);
+    let mut sorted_runs = [0, 0];
+    // Of the sorted runs about one in eight has both keys.
+    let covered = |checked: usize,
+                   native_runs: usize,
+                   with_solutions: usize,
+                   sorted: [usize; 2]| {
+        native_runs * 10 > checked * 7 && with_solutions * 2 > checked && sorted[1] * 16 > sorted[0]
     };
     for drawn in 0.. {
-        if !draws_on(drawn, 80, covered(checked, native_runs, with_solutions)) {
+        if !draws_on(
+            drawn,
+            80,
+            covered(checked, native_runs, with_solutions, sorted_runs),
+        ) {
             break;
         }
         let engine = Engine::new(EngineConfig::default()).unwrap();
         load_spread_over_graphs(&engine, &mut rng);
         let snapshot = engine.snapshot();
-        for query_case in 0..50 {
-            let outer = format!(
-                "?a <{EX}p{}> ?b . {}",
-                rng.below(4),
-                if rng.below(2) == 0 {
-                    format!("OPTIONAL {{ ?b <{EX}p{}> ?c }}", rng.below(4))
-                } else {
-                    format!("?b <{EX}p{}> ?c", rng.below(4))
-                }
-            );
+        for query_case in 0..65 {
+            let outer = match rng.below(8) {
+                // Rows given: a term no statement has, a literal, one unbound, one twice.
+                0 => format!(
+                    "VALUES (?a ?b) {{ (<{EX}e1> 3) (<{EX}e2> UNDEF) (<{EX}none> <{EX}e1>) (<{EX}e1> 3) (\"s1\"@en <{EX}e2>) }}"
+                ),
+                1 => format!("VALUES ?b {{ <{EX}e1> <{EX}e2> 3 <{EX}e1> }}"),
+                // No rows.
+                2 => format!("?a <{EX}none> ?b"),
+                _ => format!(
+                    "?a <{EX}p{}> ?b . {}",
+                    rng.below(4),
+                    if rng.below(2) == 0 {
+                        format!("OPTIONAL {{ ?b <{EX}p{}> ?c }}", rng.below(4))
+                    } else {
+                        format!("?b <{EX}p{}> ?c", rng.below(4))
+                    }
+                ),
+            };
             let exists = exists_pattern(&mut rng);
+            // Outside an EXISTS, which puts the row's value in, a LIMIT may give any row.
+            let whole = exists.replace(" LIMIT 1", "");
             let not = if rng.below(3) == 0 { "NOT " } else { "" };
-            let text = match rng.below(7) {
+            // Without a cast the key is sorted by other code.
+            let cast = rng.pick(&[
+                "",
+                "<http://www.w3.org/2001/XMLSchema#integer>",
+                "<http://www.w3.org/2001/XMLSchema#string>",
+                "<http://www.w3.org/2001/XMLSchema#boolean>",
+            ]);
+            let key = format!("{cast}({not}EXISTS {{ {exists} }})");
+            let mut sorted = None;
+            let text = match rng.below(13) {
                 0 | 1 => format!("SELECT * WHERE {{ {outer} FILTER {not}EXISTS {{ {exists} }} }}"),
                 2 => format!(
                     "SELECT * WHERE {{ {outer} FILTER(BOUND(?c) || {not}EXISTS {{ {exists} }}) }}"
@@ -6909,6 +7407,27 @@ fn exists_equal_the_reference() {
                 5 => format!(
                     "SELECT * WHERE {{ GRAPH ?g {{ {outer} FILTER {not}EXISTS {{ {exists} }} }} }}"
                 ),
+                6 => format!(
+                    "SELECT * WHERE {{ GRAPH <{EX}g0> {{ {outer} FILTER {not}EXISTS {{ {exists} }} }} }}"
+                ),
+                7 => format!("SELECT * WHERE {{ {outer} MINUS {{ {whole} }} }}"),
+                8 => format!(
+                    "SELECT * WHERE {{ GRAPH {} {{ {outer} MINUS {{ {whole} }} }} }}",
+                    rng.pick(&["?g", "<http://example.com/g1>"])
+                ),
+                9 => format!("SELECT * WHERE {{ {outer} BIND({key} AS ?e) }}"),
+                form @ (10 | 11) => {
+                    let descending = rng.below(2) == 0;
+                    sorted = Some(descending);
+                    let direction = if descending { "DESC" } else { "ASC" };
+                    let (others, limit) = match form {
+                        10 => (" ?a ?b", String::new()),
+                        _ => ("", format!(" LIMIT {}", 1 + rng.below(4))),
+                    };
+                    format!(
+                        "SELECT ({key} AS ?e){others} WHERE {{ {outer} }} ORDER BY {direction}({key}){limit}"
+                    )
+                }
                 _ => format!(
                     "SELECT ?a (COUNT(*) AS ?n) WHERE {{ {outer} FILTER {not}EXISTS {{ {exists} }} }} GROUP BY ?a"
                 ),
@@ -6933,17 +7452,50 @@ fn exists_equal_the_reference() {
                 );
                 native_runs += 1;
             }
-            let native = rows(evaluate_query(&snapshot, &query, &options).unwrap(), false);
             let oracle = QueryOptions { ..options.clone() };
             let expected = rows(reference(&snapshot, &query, &oracle).unwrap(), false);
-            assert_same_rows(&native, &expected, &context);
+            for index_joins in [None, Some(true), Some(false)] {
+                let options = QueryOptions {
+                    index_joins,
+                    ..options.clone()
+                };
+                let mut native = rows(evaluate_query(&snapshot, &query, &options).unwrap(), true);
+                if let Some(descending) = sorted {
+                    // The values of one cast sort as their texts do.
+                    let mut keys: Vec<&str> = native
+                        .iter()
+                        .map(|row| row.split('\t').next().unwrap())
+                        .collect();
+                    if descending {
+                        keys.reverse();
+                    }
+                    assert!(
+                        keys.is_sorted(),
+                        "{context}, {index_joins:?}: out of order: {native:?}"
+                    );
+                    sorted_runs[0] += 1;
+                    sorted_runs[1] += usize::from(keys.first() != keys.last());
+                }
+                native.sort();
+                assert_same_rows(&native, &expected, &format!("{context}, {index_joins:?}"));
+            }
+            let forced = QueryOptions {
+                index_joins: Some(true),
+                ..options
+            };
+            let plan = explain_query(&snapshot, &query, &forced).unwrap();
+            looked += usize::from(plan.steps.iter().any(|s| s.operator == "index look"));
             checked += 1;
-            with_solutions += usize::from(!native.is_empty());
+            with_solutions += usize::from(!expected.is_empty());
         }
     }
     assert!(
-        covered(checked, native_runs, with_solutions),
-        "{checked} checked, {native_runs} native (a quarter of the EXISTS patterns are correlated deeper than the native executor takes), {with_solutions} with solutions"
+        looked * 20 > checked,
+        "{checked} checked, {looked} looked up at the rows' values"
+    );
+    assert!(
+        covered(checked, native_runs, with_solutions, sorted_runs),
+        "{checked} checked, {native_runs} native (a quarter of the EXISTS patterns are correlated deeper than the native executor takes), {with_solutions} with solutions, sorted runs and those with both keys {sorted_runs:?}"
     );
 }
 
@@ -6951,7 +7503,7 @@ fn exists_equal_the_reference() {
 /// a dataset's, with blank node objects (described in turn, chains and a cycle among them):
 /// the native executor answers it, as the reference evaluator does.
 #[test]
-fn describe_equals_the_reference() {
+fn seeded_describe_equals_the_reference() {
     use nrese_rdf::BlankNode;
     let mut rng = Rng::seeded(20_260_938);
     let mut checked = 0;
@@ -7081,7 +7633,7 @@ fn numeric_expressions_and_totals_equal_the_reference() {
 fn numeric_values_keep_their_sparql_semantics() {
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let snapshot = engine.snapshot();
-    let check = |body: String, expected: Option<(&str, nrese_rdf::NamedNodeRef<'_>)>| {
+    let check = |body: String, expected: Option<(&str, nrese_rdf::DatatypeRef<'_>)>| {
         let text = format!("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> {body}");
         let query = SparqlParser::new().parse_query(&text).unwrap();
         let QueryResults::Solutions(mut solutions) =
@@ -7320,7 +7872,7 @@ fn aggregates_by_group_drop_erring_arguments_from_the_count() {
 #[test]
 fn counts_beside_a_sum_count_their_own_variable() {
     let xsd = |t: &str| format!("http://www.w3.org/2001/XMLSchema#{t}");
-    let decimal = |v: &str| Literal::new_typed_literal(v, NamedNode::new_unchecked(xsd("decimal")));
+    let decimal = |v: &str| Literal::new_typed_literal(v, nrese_rdf::vocab::xsd::DECIMAL);
     let int = |n: i64| format!("\"{n}\"^^<{}>", xsd("integer"));
     let kinds: [([Term; 3], String); 2] = [
         ([1_i64, 2, 3].map(|v| Literal::from(v).into()), int(3)),
@@ -8063,11 +8615,84 @@ fn an_exists_behind_a_cast_in_an_aggregate_is_answered_as_sparql_or_refused() {
     }
 }
 
+/// `ORDER BY` a key that holds an `EXISTS`, behind a cast or not, sorts by its value for each
+/// solution (SPARQL 1.1 §15.1, §17.4.1.4). Of three subjects the second alone is marked, so
+/// neither the subjects' order nor its reverse is the answer, as it would be if the key were
+/// an error in every row. An unbound variable takes part in the matching (§17.4.1.4): the
+/// second subject has no tag, so any marked thing answers for it; the third's tag is the
+/// mark, the first's is not. A pattern with a triple term that holds variables is answered
+/// so too, or refused as unsupported.
+#[test]
+fn order_by_an_exists_sorts_by_its_value_for_each_solution() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let node = |iri: &str| NamedNode::new_unchecked(iri);
+    let mut tx = engine.transaction();
+    let mut add = |s: &str, p: &str, o: Term| {
+        tx.insert(Quad::new(node(s), node(p), o, GraphName::DefaultGraph).as_ref());
+    };
+    for (s, v) in [("urn:s1", 1_i64), ("urn:s2", 2), ("urn:s3", 3)] {
+        add(s, "urn:value", Literal::from(v).into());
+    }
+    add("urn:s2", "urn:marked", node("urn:yes").into());
+    add("urn:s1", "urn:tag", node("urn:no").into());
+    add("urn:s3", "urn:tag", node("urn:yes").into());
+    let stated = nrese_rdf::Triple::new(node("urn:s2"), node("urn:value"), Literal::from(2_i64));
+    add("urn:note", "urn:about", stated.into());
+    tx.commit().unwrap();
+    let snapshot = engine.snapshot();
+    let int = "<http://www.w3.org/2001/XMLSchema#integer>";
+    let marked = "EXISTS { ?s <urn:marked> ?m }";
+    let noted = "EXISTS { ?note <urn:about> <<( ?s <urn:value> ?v )>> }";
+    let tagged = "EXISTS { ?x <urn:marked> ?tag }";
+    let all = "?s <urn:value> ?v";
+    let tags = "?s <urn:value> ?v OPTIONAL { ?s <urn:tag> ?tag }";
+    let cases: [(&str, String, &[&str]); 11] = [
+        (all, format!("DESC({int}({marked})) ?s"), &["2", "1", "3"]),
+        (all, format!("{int}({marked}) DESC(?s)"), &["3", "1", "2"]),
+        (all, format!("DESC({int}({marked})) LIMIT 1"), &["2"]),
+        (
+            all,
+            format!("DESC({int}({marked})) ?s LIMIT 2"),
+            &["2", "1"],
+        ),
+        (all, format!("{int}(NOT {marked}) ?s"), &["2", "1", "3"]),
+        (all, format!("DESC({marked}) ?s"), &["2", "1", "3"]),
+        (all, format!("DESC({marked}) LIMIT 1"), &["2"]),
+        // The second subject alone has no tag.
+        (all, "EXISTS { ?s <urn:tag> ?t } LIMIT 1".to_owned(), &["2"]),
+        (tags, format!("DESC({tagged}) ?s"), &["2", "3", "1"]),
+        // Two keys, each its own: the second alone parts the first and the third subject.
+        (tags, format!("{marked} DESC({tagged})"), &["3", "1", "2"]),
+        (all, format!("DESC({int}({noted})) ?s"), &["2", "1", "3"]),
+    ];
+    let as_written = QueryOptions {
+        as_written: true,
+        ..QueryOptions::default()
+    };
+    for (pattern, keys, subjects) in &cases {
+        let text = format!("SELECT ?s WHERE {{ {pattern} }} ORDER BY {keys}");
+        let open = keys.contains(noted);
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        let expected: Vec<String> = subjects.iter().map(|n| format!("<urn:s{n}>")).collect();
+        for (route, options) in [
+            ("planned", &QueryOptions::default()),
+            ("as written", &as_written),
+        ] {
+            let found = match evaluate_query(&snapshot, &query, options) {
+                Err(nrese_sparql::QueryEvaluationError::Unsupported(_)) if open => continue,
+                found => found.map(|results| rows(results, true)),
+            };
+            let found = found.map_err(|error| error.to_string());
+            assert_eq!(found, Ok(expected.clone()), "{route}: {text}");
+        }
+    }
+}
+
 /// TIMEZONE and TZ of dates and times of every kind, the hashes, and IRI() resolved against
 /// the query's BASE equal the reference evaluator; RAND, UUID, STRUUID, BNODE() and NOW() have the
 /// properties SPARQL gives them (fresh per call, or one value per query).
 #[test]
-fn the_remaining_functions_run_natively() {
+fn seeded_the_remaining_functions_run_natively() {
     let mut rng = Rng::seeded(20_260_939);
     let engine = Engine::new(EngineConfig::default()).unwrap();
     load_spread_over_graphs(&engine, &mut rng);
@@ -8204,7 +8829,7 @@ fn skewed_dataset(rng: &mut Rng) -> Vec<Quad> {
 /// evaluating one part from another's rows equals the reference evaluator, and the rare side does seed
 /// index probes into the common patterns.
 #[test]
-fn sideways_joins_equal_the_reference() {
+fn seeded_sideways_joins_equal_the_reference() {
     let mut rng = Rng::seeded(20_260_940);
     let (mut checked, mut probed) = (0, 0);
     let covered = |checked: usize, probed: usize| probed * 3 > checked;
@@ -8286,7 +8911,7 @@ fn sideways_joins_equal_the_reference() {
 /// Requests of several operations, where later WHERE clauses read what earlier ones
 /// inserted and deleted (on the pending state's snapshot): the store ends as with the reference evaluator.
 #[test]
-fn multi_operation_updates_equal_the_reference() {
+fn seeded_multi_operation_updates_equal_the_reference() {
     use nrese_sparql::UpdateOptions;
     let mut rng = Rng::seeded(20_260_941);
     let mut changed = 0;
@@ -8356,7 +8981,7 @@ fn multi_operation_updates_equal_the_reference() {
 /// feed `COUNT(DISTINCT …)`, MIN, MAX or SAMPLE join on one representative per class;
 /// the answers equal the reference evaluator's, and the OPTIONAL's join is smaller.
 #[test]
-fn identity_classes_shrink_detached_optionals() {
+fn seeded_identity_classes_shrink_detached_optionals() {
     let same_as = NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs");
     let mut rng = Rng::seeded(20_260_942);
     let (mut checked, mut shrunk) = (0, 0);
@@ -8605,7 +9230,7 @@ fn rdf12_pattern(rng: &mut Rng, depth: u32) -> String {
 /// triple terms in `VALUES`, and the functions on triple terms and base directions in
 /// `FILTER`, `BIND` and `ORDER BY`.
 #[test]
-fn triple_terms_and_base_directions_equal_the_reference() {
+fn seeded_triple_terms_and_base_directions_equal_the_reference() {
     let mut rng = Rng::seeded(20_261_001);
     let reifies = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>";
     let mut checked = 0;
@@ -8724,7 +9349,7 @@ fn triple_terms_and_base_directions_equal_the_reference() {
 /// included), `OPTIONAL` and `EXISTS`, and `SUBJECT`/`OBJECT`/`TRIPLE` on ids in `BIND`
 /// and `FILTER`. Enough queries must join through a triple term to say so.
 #[test]
-fn reified_edges_hop_through_triple_terms_as_the_reference() {
+fn seeded_reified_edges_hop_through_triple_terms_as_the_reference() {
     let mut rng = Rng::seeded(20_261_013);
     let reifies = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>";
     let reifies_node = NamedNode::new_unchecked(&reifies[1..reifies.len() - 1]);
@@ -8867,7 +9492,7 @@ fn reified_edges_hop_through_triple_terms_as_the_reference() {
 /// aggregates of the one-pass totals (`numeric_pass`) and of the general path. Equal to the
 /// reference evaluator.
 #[test]
-fn grouped_cross_products_equal_the_reference() {
+fn seeded_grouped_cross_products_equal_the_reference() {
     let mut rng = Rng::seeded(20_261_002);
     let (mut checked, mut with_solutions) = (0, 0);
     let covered = |checked: usize, with_solutions: usize| with_solutions * 2 > checked;
@@ -8965,7 +9590,7 @@ fn grouped_cross_products_equal_the_reference() {
 /// terms by value against the other side's (equal numbers with different ids: `1`,
 /// `"01"^^xsd:integer`, `"1"^^xsd:int`). Equal to the reference evaluator.
 #[test]
-fn equalities_across_patterns_equal_the_reference() {
+fn seeded_equalities_across_patterns_equal_the_reference() {
     let mut rng = Rng::seeded(20_261_005);
     let (mut checked, mut with_solutions) = (0, 0);
     let covered = |checked: usize, with_solutions: usize| with_solutions * 2 > checked;
@@ -9031,7 +9656,7 @@ fn equalities_across_patterns_equal_the_reference() {
 /// averages merged across morsels, with filters (EXISTS too) and without keys. Equal to the
 /// reference evaluator.
 #[test]
-fn streamed_groups_equal_the_reference() {
+fn seeded_streamed_groups_equal_the_reference() {
     let mut rng = Rng::seeded(20_261_006);
     let (mut checked, mut with_solutions) = (0, 0);
     let covered = |checked: usize, with_solutions: usize| with_solutions * 2 > checked;
@@ -9404,7 +10029,8 @@ fn a_path_bound_at_both_ends_is_followed_from_the_smaller_end() {
 /// is long, and evaluating, printing and dropping it recurse on its depth, so 1,500 `1 +`
 /// overflowed a 2 MiB thread and took the process down. `||` and `&&` chains are balanced
 /// (log n deep) and any length works; arithmetic chains count against the nesting limit.
-/// Each chain prints as text that reads back the same (`!!x`, not `!(!(x))`).
+/// Each chain prints as text that reads back the same. Printed for SPARQL 1.1, each `!` before
+/// another takes brackets, a second level, so a chain of `!` reads back up to half the limit.
 #[test]
 fn long_operator_chains_neither_overflow_nor_print_unreadably() {
     let stack = if cfg!(debug_assertions) {
@@ -9434,9 +10060,9 @@ fn long_operator_chains_neither_overflow_nor_print_unreadably() {
             let arithmetic = format!("SELECT ({} AS ?y) {{}}", vec!["1"; 200].join(" + "));
             let error = parser.parse_query(&arithmetic).unwrap_err();
             assert!(error.message().contains("nested deeper"), "{error}");
-            let negations = format!("SELECT ({}true AS ?y) {{}}", "!".repeat(100));
+            let negations = format!("SELECT ({}true AS ?y) {{}}", "!".repeat(60));
             let printed = parser.parse_query(&negations).unwrap().to_string();
-            assert!(printed.contains(&"!".repeat(100)), "{printed}");
+            assert!(printed.contains(&"!(".repeat(59)), "{printed}");
             assert_eq!(parser.parse_query(&printed).unwrap().to_string(), printed);
         })
         .unwrap()
@@ -9500,7 +10126,7 @@ fn groups_over_joins_stay_where_the_early_group_reduces_nothing() {
     assert_eq!(native.len(), 9);
 }
 
-/// A value of an offer for [`eager_aggregation_equals_the_reference_on_random_groups`]:
+/// A value of an offer for [`seeded_eager_aggregation_equals_the_reference_on_random_groups`]:
 /// numbers of each type (exact in binary, so sums don't depend on their order), a
 /// non-canonical integer and a derived one, durations of both summable types, and terms
 /// that are no numbers. `kinds` narrows the draw, so that many groups are all numbers or
@@ -9546,7 +10172,7 @@ fn eager_value(rng: &mut Rng, kinds: u64) -> Term {
 /// are compared term for term; extremes by value (`MIN` of `"07"` and `"7"` may give
 /// either).
 #[test]
-fn eager_aggregation_equals_the_reference_on_random_groups() {
+fn seeded_eager_aggregation_equals_the_reference_on_random_groups() {
     let mut rng = Rng::seeded(20_261_005);
     let (mut checked, mut rewritten, mut bound) = (0, 0, 0);
     let covered = |checked: usize, rewritten: usize, bound: usize| {
@@ -9687,7 +10313,7 @@ fn eager_aggregation_equals_the_reference_on_random_groups() {
 /// evaluator. Most queries must take the planned route (EXPLAIN's "paths ordered with
 /// patterns"), with the path first in some and later in others.
 #[test]
-fn paths_ordered_with_patterns_equal_the_reference() {
+fn seeded_paths_ordered_with_patterns_equal_the_reference() {
     let mut rng = Rng::seeded(20_261_006);
     let (mut checked, mut planned, mut path_first) = (0, 0, 0);
     let covered = |checked: usize, planned: usize, path_first: usize| {

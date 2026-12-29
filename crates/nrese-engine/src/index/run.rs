@@ -42,8 +42,28 @@ impl PermutationRun {
             .sum()
     }
 
+    /// [`PackedKeys::groups`], each value with its inserts less its tombstones. A run without any has
+    /// a loop of its own, which doesn't ask for them at every group.
+    pub(crate) fn signed_groups(
+        &self,
+        start: usize,
+        end: usize,
+        position: usize,
+        mut f: impl FnMut(u64, i64),
+    ) {
+        let entries = |i: usize, j: usize| (j - i) as i64;
+        if self.tombstones.is_empty() {
+            (self.keys).groups(start, end, position, |value, i, j| f(value, entries(i, j)));
+        } else {
+            (self.keys).groups(start, end, position, |value, i, j| {
+                f(value, entries(i, j) - 2 * self.tombstones_in(i, j) as i64);
+            });
+        }
+    }
+
     /// Tombstones among the positions `start..end`. O(1) without tombstones, else
-    /// O((end - start) / 64).
+    /// O((end - start) / 64). Inlined in every caller: a walk asks it for each group.
+    #[inline(always)]
     pub(crate) fn tombstones_in(&self, start: usize, end: usize) -> u64 {
         if self.tombstones.is_empty() || start >= end {
             return 0;

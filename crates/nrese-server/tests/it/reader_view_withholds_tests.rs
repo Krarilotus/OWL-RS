@@ -485,7 +485,7 @@ async fn a_cached_answer_is_told_with_its_own_readers_status() -> TestResult {
             policy_of(VISIBLE_POLICY)?,
             ReasonerConfig::for_mode(ReasoningMode::Owl2Rl),
         )?;
-        let app = nrese_server::build_app(state.clone());
+        let app = crate::support::build_app(state.clone());
         insert(
             &app,
             &format!("GRAPH :g1 {{ {facts} }} GRAPH :g2 {{ ex:s500 ex:p ex:o500 }}"),
@@ -528,7 +528,7 @@ async fn a_cached_answer_is_told_the_assessment_after_the_rules_are_registered()
         policy_of(VISIBLE_POLICY)?,
         ReasonerConfig::default(),
     )?;
-    let app = nrese_server::build_app(state.clone());
+    let app = crate::support::build_app(state.clone());
     insert(&app, &facts).await?;
     let reads = [(ADMIN, true), (ADMIN, false)];
     let mut told = cached_reads(&app, &state.store(), &reads, select).await?;

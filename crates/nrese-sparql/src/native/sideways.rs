@@ -11,6 +11,7 @@
 //! | `P1 . P2` | `eval_from(eval_from(seed, P1), P2)`, a part that shares a variable with the rows so far first |
 //! | `P1 UNION P2` | the union of both, each from the seed |
 //! | `OPTIONAL`, `BIND`, `FILTER` | inside, when every seed variable the part reads is certainly bound by the part it applies to (else the seed's value would change what it computes) |
+//! | `SELECT DISTINCT` | from the seed's distinct values of what its triples certainly bind, where the seed is small beside it |
 //!
 //! Anything else is evaluated alone and joined. A `FILTER`, `BIND` or OPTIONAL condition
 //! that draws a new value per evaluation (`RAND`, `BNODE`, …, in an `EXISTS` too) would
@@ -51,29 +52,29 @@ fn join_keys(input: &GraphPattern) -> Vec<Variable> {
 }
 
 /// Whether `input` shares a join key ([`join_keys`]) with `rows`; a path's end only where
-/// [`Context::path_from`] follows it, a column without UNDEF (`full`, by column).
-fn connects(rows: &Solutions, full: &[bool], input: &GraphPattern) -> bool {
+/// [`Context::path_from`] follows it, a column without UNDEF (`full`, by column, once asked).
+fn connects(rows: &Solutions, full: &mut [Option<bool>], input: &GraphPattern) -> bool {
     let path = as_path(input).is_some();
-    (join_keys(input).iter()).any(|v| rows.column(v).is_some_and(|c| !path || full[c]))
+    let mut full =
+        |c: usize| *full[c].get_or_insert_with(|| !rows.table.column(c).contains(&UNDEF));
+    (join_keys(input).iter()).any(|v| rows.column(v).is_some_and(|c| !path || full(c)))
 }
 
 /// Which of the `waiting` inputs (indices into `inputs`, in written order) a join takes next
 /// after `rows`: the first that shares a variable with them, the first waiting where the order
-/// is `fixed`; none when none does. Joined first, an unconnected input would multiply every row
-/// so far by its own.
+/// is `fixed` or only one waits; none when none does. Joined first, an unconnected input would
+/// multiply every row so far by its own.
 fn next_input(
     rows: &Solutions,
     inputs: &[GraphPattern],
     waiting: &[usize],
     fixed: bool,
 ) -> Option<usize> {
-    if fixed {
+    if fixed || waiting.len() == 1 {
         return Some(0);
     }
-    let full: Vec<bool> = (rows.table.columns().iter())
-        .map(|column| !column.contains(&UNDEF))
-        .collect();
-    (waiting.iter()).position(|i| connects(rows, &full, &inputs[*i]))
+    let mut full = vec![None; rows.vars.len()];
+    (waiting.iter()).position(|i| connects(rows, &mut full, &inputs[*i]))
 }
 
 impl Context<'_> {
@@ -105,7 +106,7 @@ impl Context<'_> {
             self.check()?;
             // No rows: the join is empty, and the waiting inputs only add their columns, unless
             // a call to a named endpoint in one must be made ([`calls_required_service`]).
-            let calls = |i: &usize| calls_required_service(&inputs[*i], false);
+            let calls = |i: &usize| calls_required_service(&inputs[*i]);
             if !fixed && rows.table.is_empty() && !waiting.iter().any(calls) {
                 let mut vars = rows.vars.clone();
                 waiting
@@ -176,21 +177,57 @@ fn ordered(pattern: &GraphPattern) -> bool {
     }
 }
 
-/// Whether `pattern` calls an endpoint without `SILENT` anywhere (its subqueries, and the
-/// `EXISTS` of its expressions, included), a named one or, with `variable`, one a variable
-/// names too: the call's failure fails the query.
-pub(super) fn calls_required_service(pattern: &GraphPattern, variable: bool) -> bool {
+/// Whether `pattern` calls a named endpoint without `SILENT` anywhere (its subqueries, and the
+/// `EXISTS` of its expressions, included): the call's failure fails the query.
+pub(super) fn calls_required_service(pattern: &GraphPattern) -> bool {
     let found = pattern.find_local(|node| match node {
         Node::Pattern(GraphPattern::Service {
-            name,
+            name: name @ NamedNodePattern::NamedNode(_),
             silent: false,
             ..
-        }) if variable || matches!(name, NamedNodePattern::NamedNode(_)) => {
-            (!super::vectors::is_search(name)).then_some(())
-        }
+        }) => (!super::vectors::is_search(name)).then_some(()),
         _ => None,
     });
     found.is_some()
+}
+
+/// What a query's projection and LIMIT stand around: the plainest is triple patterns alone.
+pub(super) fn root(mut pattern: &GraphPattern) -> &GraphPattern {
+    while let GraphPattern::Project { inner, .. } | GraphPattern::Slice { inner, .. } = pattern {
+        pattern = inner;
+    }
+    pattern
+}
+
+/// Of a query's whole pattern: whether it calls an endpoint without `SILENT` anywhere, one a
+/// variable names too, and whether a LIMIT leaves its BINDs and UNIONs whole: where it calls an
+/// endpoint, or an OPTIONAL holds a vector search that isn't its whole right side. A query without
+/// a call is walked once.
+/// And whether it draws a value anywhere ([`pushdown::draw`]), in what an endpoint is sent too.
+pub(super) fn calls(pattern: &GraphPattern) -> (bool, bool, bool) {
+    if matches!(root(pattern), GraphPattern::Bgp { .. }) {
+        return (false, false, false);
+    }
+    let (mut any, mut called, mut required, mut draws) = (false, false, false, false);
+    pattern.find_local(|node| {
+        draws |= pushdown::draw(node);
+        if let Node::Pattern(service @ GraphPattern::Service { name, silent, .. }) = node {
+            any = true;
+            called |= !super::vectors::is_search(name);
+            required |= !silent && !super::vectors::is_search(name);
+            draws = draws || service.find(&mut pushdown::draw);
+        }
+        (required && draws).then_some(())
+    });
+    let is_call = |node: Node<'_>| matches!(node, Node::Pattern(GraphPattern::Service { .. }));
+    let grouped = any
+        && pattern.find(&mut |node| match node {
+            Node::Pattern(GraphPattern::LeftJoin { right, .. }) => {
+                !is_call(Node::Pattern(right)) && right.find(&mut |node| is_call(node))
+            }
+            _ => false,
+        });
+    (required, called || grouped, draws)
 }
 
 /// Whether the seed may go inside a part that reads `read` and whose own pattern
@@ -198,6 +235,14 @@ pub(super) fn calls_required_service(pattern: &GraphPattern, variable: bool) -> 
 fn reads_only_bound(read: &[Variable], certain: &[Variable], seed: &Solutions) -> bool {
     read.iter()
         .all(|v| seed.column(v).is_none() || certain.contains(v))
+}
+
+/// The triples of a basic graph pattern.
+fn triples(pattern: &GraphPattern) -> Option<&[TriplePattern]> {
+    match pattern {
+        GraphPattern::Bgp { patterns } => Some(patterns),
+        _ => None,
+    }
 }
 
 impl Context<'_> {
@@ -269,7 +314,24 @@ impl Context<'_> {
     /// none; among the connected ones, in written order; a cross product only when nothing
     /// connected is left. Where every next input connects, that is the written order. Under
     /// an `ORDER BY` inside, or as written, the rest go in written order.
-    pub(super) fn join_inputs(&self, inputs: &[GraphPattern]) -> NativeResult<Solutions> {
+    ///
+    /// As written for a search the query may hold, not because the request asks for it, the basic
+    /// graph patterns the join starts with, up to one with a relation computed from geometries,
+    /// are joined in one go: their searches first, each with the options and lists of its own
+    /// pattern, then all their other triples ([`Self::searched`]). Where the request asks for it, the first
+    /// alone, for the names held together in it. `filters` loses what is applied.
+    pub(super) fn join_inputs(
+        &self,
+        inputs: &[GraphPattern],
+        filters: &mut Vec<(&Expression, Vec<Variable>)>,
+    ) -> NativeResult<Solutions> {
+        let most = [inputs.len(), 1][usize::from(self.asked_as_written)];
+        let run: Vec<_> = (inputs.iter().take(most))
+            .map_while(|p| triples(p).filter(|_| self.as_written))
+            .take_while(|triples| !triples.iter().any(|t| self.is_spatial(t)))
+            .collect();
+        let one = run.len() == 1 && !filters.is_empty();
+        let together = (one || run.len() > 1).then(|| super::search::split_each(&run));
         let values = |p: &GraphPattern| matches!(p, GraphPattern::Values { .. });
         let candidates = || {
             inputs
@@ -296,8 +358,18 @@ impl Context<'_> {
         let Some(first) = inputs.get(start) else {
             return self.unit();
         };
-        let rows = self.eval(first)?;
-        let waiting = (0..inputs.len()).filter(|&i| i != start).collect();
+        let (rows, waiting): (_, Vec<usize>) = match together {
+            Some(parts) => {
+                let none = parts.0.is_empty();
+                let seed = none.then(|| self.unit()).transpose()?;
+                let rows = self.searched(parts, seed, filters)?;
+                (rows, (run.len()..inputs.len()).collect())
+            }
+            None => {
+                let waiting = (0..inputs.len()).filter(|&i| i != start).collect();
+                (self.eval(first)?, waiting)
+            }
+        };
         let step = |rows: Solutions, input: &GraphPattern| match (self.as_written, as_path(input)) {
             (_, Some(path)) => {
                 let reached = self.path_from(&rows, &path)?;
@@ -324,7 +396,7 @@ impl Context<'_> {
         if seed.table.is_empty() {
             // Joined to no rows, `pattern` adds none, but a call to a named endpoint in it is
             // made, for its error alone: the columns are the ones below.
-            if calls_required_service(pattern, false) {
+            if calls_required_service(pattern) {
                 let alone = self.eval(pattern)?;
                 self.consumed(alone);
             }
@@ -428,11 +500,8 @@ impl Context<'_> {
                 });
                 // `inner` from `from`, then the bindings.
                 let extend = |from: Solutions| -> NativeResult<Solutions> {
-                    let mut solutions = self.eval_from(from, inner)?;
-                    for (variable, expression) in bindings {
-                        solutions = self.extend(solutions, variable, expression)?;
-                    }
-                    Ok(solutions)
+                    let solutions = self.eval_from(from, inner)?;
+                    self.extend_all(solutions, bindings)
                 };
                 if inside {
                     extend(seed)
@@ -440,6 +509,21 @@ impl Context<'_> {
                     self.drawn_from_keys(seed, pattern, inner, extend)
                 } else {
                     self.join_alone(seed, pattern)
+                }
+            }
+            GraphPattern::Distinct { inner: projected }
+                if let GraphPattern::Project { inner, variables } = &**projected =>
+            {
+                // Where every name it hands out is known, all that is asked is which values hold.
+                let known = variables.iter().all(|v| seed.column(v).is_some());
+                let looked = known.then(|| self.looked_up(&seed, projected));
+                let found = match looked.transpose()?.flatten() {
+                    None => self.set_from(&seed, inner, variables)?,
+                    looked => looked,
+                };
+                match found {
+                    Some(rows) => self.join(seed, rows),
+                    None => self.join_alone(seed, pattern),
                 }
             }
             _ => self.join_alone(seed, pattern),
@@ -549,7 +633,7 @@ impl Context<'_> {
 
     /// The distinct rows of `solutions` over the variables of `variables` it has; `None`
     /// if there are none, or one is unbound somewhere.
-    fn keys(&self, solutions: &Solutions, variables: &[Variable]) -> Option<Solutions> {
+    pub(super) fn keys(&self, solutions: &Solutions, variables: &[Variable]) -> Option<Solutions> {
         let columns: Vec<(Variable, usize)> = variables
             .iter()
             .filter_map(|v| solutions.column(v).map(|c| (v.clone(), c)))

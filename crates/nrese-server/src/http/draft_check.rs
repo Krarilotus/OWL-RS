@@ -104,7 +104,7 @@ pub(crate) struct DraftCheckReply {
     outcome: DraftOutcome,
 }
 
-#[utoipa::path(get, path = "/api/v1/draft-check/capabilities", tag = "draft-check",
+#[utoipa::path(get, path = "/api/v1/draft-check/capabilities", operation_id = "draft_check_capabilities", tag = "draft-check",
     responses((status = 200, description = "What the server's draft checks offer", body = DraftCapabilities)))]
 /// The operations, profiles and semantics of draft checks, and this build.
 pub async fn capabilities(
@@ -142,7 +142,8 @@ pub async fn check(
     let not_a_request = |error: serde_json::Error| {
         ApiError::bad_request(format!("not a draft-check request: {error}"))
     };
-    let request: DraftCheckRequest = serde_json::from_slice(&body).map_err(not_a_request)?;
+    let mut request: DraftCheckRequest = serde_json::from_slice(&body).map_err(not_a_request)?;
+    request.limits.pattern_limits = state.store().config().pattern_limits;
     serde_json::Deserializer::from_slice(&body)
         .deserialize_any(ScopeIn)
         .map_err(not_a_request)?;

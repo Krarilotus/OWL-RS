@@ -4,6 +4,8 @@ use tower::util::ServiceExt;
 
 use crate::support::test_app;
 
+/// Spec: openapi.json, `ai_status`: whether AI query suggestions are on, and their provider.
+/// Nothing configures them here.
 #[tokio::test]
 async fn ai_status_endpoint_reports_disabled_by_default() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -19,9 +21,9 @@ async fn ai_status_endpoint_reports_disabled_by_default() -> Result<(), Box<dyn 
 
     assert_eq!(response.status(), StatusCode::OK);
     let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
-    let text = String::from_utf8(body.to_vec())?;
-    assert!(text.contains("\"enabled\":false"));
-    assert!(text.contains("\"provider\":\"disabled\""));
+    let json: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(json["enabled"], false, "{json}");
+    assert_eq!(json["provider"], "disabled", "{json}");
     Ok(())
 }
 

@@ -44,7 +44,8 @@ pub(crate) fn fmt_iri(iri: &nrese_rdf::NamedNode, f: &mut Formatter<'_>) -> fmt:
 
 pub(crate) fn fmt_variable(v: &Variable, f: &mut Formatter<'_>) -> fmt::Result {
     f.write_str("?")?;
-    f.write_str(v.as_str())
+    // A path's inner node by the name the parser generated for it: a variable read back.
+    f.write_str(crate::internal::path_spelling(v).unwrap_or(v.as_str()))
 }
 
 /// What `write` writes, at most `limit` bytes of it, cut on a character boundary and marked
@@ -228,6 +229,15 @@ fn level(e: &Expression) -> u8 {
     }
 }
 
+/// Whether `e` prints with `+`, `-` or `!` before a primary expression.
+fn is_unary(e: &Expression) -> bool {
+    match e {
+        Expression::UnaryPlus(_) | Expression::UnaryMinus(_) => true,
+        Expression::Not(e) => !matches!(**e, Expression::In(..) | Expression::Exists(_)),
+        _ => false,
+    }
+}
+
 /// A binary expression's operands and operator.
 fn operands(e: &Expression) -> Option<(&Expression, &'static str, &Expression)> {
     Some(match e {
@@ -348,14 +358,8 @@ fn fmt_expression(
                 f.write_str("NOT EXISTS ")?;
                 fmt_braced(p, f)
             }
-            // `!` before a primary expression or another `!` (SPARQL 1.2's `!!x`) needs no
-            // brackets of its own.
-            other
-                if level(other) == 0
-                    && !matches!(other, Expression::UnaryPlus(_) | Expression::UnaryMinus(_)) =>
-            {
-                write!(f, "!{}", sub(other))
-            }
+            // `!` before a primary expression (SPARQL 1.1 §19.8) needs no brackets of its own.
+            other if level(other) == 0 && !is_unary(other) => write!(f, "!{}", sub(other)),
             other => write!(f, "!({})", sub(other)),
         },
         Expression::Exists(p) => {

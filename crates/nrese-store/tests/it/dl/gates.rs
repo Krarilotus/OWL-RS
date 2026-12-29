@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::{
     DlAnswers, DlConfig, MutationPipeline, ReadScope, SparqlQueryRequest, StoreConfig, StoreError,
     StoreService,
@@ -94,8 +94,11 @@ const EX: &str = "http://example.com/";
 /// support (`inferred = "supported"`) or all of them (`"visible"`).
 fn reader(by_support: bool) -> ReadScope {
     ReadScope::Graphs(Arc::new(GraphAccess {
-        graphs: vec![format!("{EX}open")],
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: vec![format!("{EX}open")],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: by_support,
         ..GraphAccess::default()
@@ -157,7 +160,8 @@ fn a_replica_interns_nothing_and_says_not_certified() {
     crate::support::load_past_the_pipeline(&primary, &format!("{PREFIXES}\n{UNION}"));
     let manifest = primary.backup_image(image.path()).expect("image");
     let file = image.path().join(&manifest.file);
-    nrese_store::image_backup::place_image(&file, manifest, replica_dir.path()).expect("placed");
+    nrese_store::image_backup::place_image(&file, manifest, replica_dir.path(), None)
+        .expect("placed");
     drop(primary);
     let dl = pipeline_of(StoreConfig {
         replica: true,

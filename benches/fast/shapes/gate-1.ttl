@@ -1,0 +1,7 @@
+# The churn data's graduate students: one advisor, a membership, at most three nicknames.
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix e: <http://example.org/fast/> .
+@prefix s: <http://example.org/fast/shapes#> .
+
+s:S0 a sh:NodeShape ; sh:targetClass e:GraduateStudent ; sh:property [ sh:path e:advisor ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] , [ sh:path e:memberOf ; sh:minCount 1 ; sh:nodeKind sh:IRI ] , [ sh:path e:nick ; sh:maxCount 3 ; sh:datatype xsd:string ] .

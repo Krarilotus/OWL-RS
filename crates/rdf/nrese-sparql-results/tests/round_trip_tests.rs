@@ -34,7 +34,13 @@ fn terms(format: QueryResultsFormat) -> Vec<Term> {
         "control \u{1} \u{7f}"
     };
     let iri = NamedNode::new_unchecked("http://example.com/a?b=c&d='e'");
+    // Four levels, no two with a part in common: each triple is told from those around it.
+    let levels = (0..4).fold(Term::from(iri.clone()), |object, level| {
+        let part = |name| NamedNode::new_unchecked(format!("http://example.com/{name}{level}"));
+        Triple::new(part("s"), part("p"), object).into()
+    });
     vec![
+        levels,
         iri.clone().into(),
         BlankNode::new_unchecked("b0").into(),
         Literal::new_simple_literal("plain").into(),
@@ -50,7 +56,11 @@ fn terms(format: QueryResultsFormat) -> Vec<Term> {
         Literal::new_typed_literal("4.2E1", xsd::DOUBLE).into(),
         Literal::new_typed_literal("true", xsd::BOOLEAN).into(),
         Literal::new_typed_literal("not a number", xsd::INTEGER).into(),
-        Literal::new_typed_literal("x", NamedNode::new_unchecked("http://example.com/dt")).into(),
+        Literal::new_typed_literal(
+            "x",
+            nrese_rdf::Datatype::new(NamedNode::new_unchecked("http://example.com/dt")).unwrap(),
+        )
+        .into(),
         Triple::new(
             BlankNode::new_unchecked("s"),
             iri.clone(),

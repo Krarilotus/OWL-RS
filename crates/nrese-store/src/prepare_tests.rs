@@ -602,8 +602,11 @@ fn a_waiting_write_joins_the_replacement_and_drops_its_reading() {
         StoreService::new(config).unwrap(),
         "ex:x owl:sameAs ex:y . ex:y ex:p ex:z .",
     );
+    let returned = returned();
     let writer = MutationPipeline::new(store.clone(), rl()).prepare_from_start();
     ready(&writer);
+    // Still on its way out, the first preparer could build the replacement, without the pause.
+    returned.recv_timeout(WAIT).unwrap();
     let tx = store.engine().transaction();
     let original = ground_key(tx.base());
     assert!(original.1.is_some());
@@ -815,4 +818,55 @@ fn a_cutover_has_its_own_prepared_entry() {
     assert_eq!(current.write_program_metrics(), (2, 1, 0));
     assert!(old.is_retired());
     assert!(old.preparation.entry.lock().is_none());
+}
+
+/// Spec (docs/ops/http-api.md, `DELETE /api/v1/repositories/{id}`: the repository is removed
+/// for good at once): no write commits once a removal has answered, with reasoning or without.
+/// One that meets a write inside its commit answers after the write is published.
+#[test]
+fn a_removal_answers_after_the_commit_it_meets() {
+    use crate::catalog::{Catalog, RepositorySettings};
+    for reasoning in ["disabled", "owl2-rl"] {
+        let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+        let catalogue = Catalog::open(store, (*rl()).clone()).unwrap();
+        let settings = RepositorySettings {
+            reasoning: Some(reasoning.to_owned()),
+            ..RepositorySettings::default()
+        };
+        catalogue.create("removed", settings).unwrap();
+        let writer = catalogue.get("removed").unwrap().pipeline.read().clone();
+        let (inside, go_on) = (AtomicBool::new(false), AtomicBool::new(false));
+        thread::scope(|threads| {
+            let write = threads.spawn(|| {
+                let note: nrese_engine::CommitNote<'_> = Box::new(|_| {
+                    inside.store(true, Ordering::Release);
+                    until(|| go_on.load(Ordering::Acquire));
+                    Ok(())
+                });
+                let edit = SparqlUpdateRequest::new(format!("{PREFIX} {EDIT}"));
+                let ticket = MutationTicket::new();
+                let command = MutationCommand::Update(edit);
+                writer
+                    .apply_noted(command, &Requester::all(), &ticket, Some(note))
+                    .map(drop)
+            });
+            until(|| inside.load(Ordering::Acquire));
+            let removal = threads.spawn(|| {
+                catalogue.delete("removed").unwrap();
+                ask(&writer, "ex:y a ex:A")
+            });
+            // One that doesn't wait for the commit answers in this time.
+            let started = Instant::now();
+            while !removal.is_finished() && started.elapsed() < Duration::from_millis(300) {
+                thread::sleep(Duration::from_millis(2));
+            }
+            go_on.store(true, Ordering::Release);
+            let published = removal.join().unwrap();
+            assert!(
+                published,
+                "{reasoning}: a commit after the removal's answer"
+            );
+            write.join().unwrap().unwrap();
+        });
+    }
 }

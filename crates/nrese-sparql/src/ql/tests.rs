@@ -1,5 +1,5 @@
 use super::*;
-use crate::{QueryOptions, QueryResults, evaluate_query, plan_query};
+use crate::{GraphPatterns, QueryOptions, QueryResults, evaluate_query, plan_query};
 use nrese_engine::{EncodedQuad, Engine, EngineConfig, InferredSubset};
 use nrese_rdf::{GraphName, NamedNode, Quad};
 use nrese_rdf_io::{RdfFormat, RdfParser};
@@ -602,7 +602,10 @@ fn graph_restricted_readers_keep_no_probes() {
     let ql = Arc::new(QlRewriting::new(Closure { lists: true }));
     let options = QueryOptions {
         access: Some(Arc::new(GraphAccess {
-            default_graph: true,
+            patterns: GraphPatterns {
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
             inferred: true,
             inferred_by_support: true,
             ..GraphAccess::default()
@@ -1294,10 +1297,13 @@ fn intersection(names: &[String]) -> (Engine, TermId, TermId, Vec<TermId>) {
 /// A reader of `graph` and the default graph who sees the inferences its graphs support.
 fn reader_of(graph: &str) -> GraphAccess {
     GraphAccess {
-        default_graph: true,
+        patterns: GraphPatterns {
+            default_graph: true,
+            graphs: vec![format!("{EX}{graph}")],
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
-        graphs: vec![format!("{EX}{graph}")],
         ..GraphAccess::default()
     }
 }
@@ -1318,7 +1324,8 @@ fn kept_and_fresh(
         .members
         .of[&e.raw()];
     drop(cached);
-    let keep = |graph: u64| access.is_none_or(|a| a.allows_id(snapshot, TermId::from_raw(graph)));
+    let keep =
+        |graph: u64| access.is_none_or(|a| a.patterns.allows_id(snapshot, TermId::from_raw(graph)));
     (kept, member_of(snapshot, e.raw(), &keep))
 }
 
@@ -1554,10 +1561,13 @@ fn a_kept_rewriting_reads_as_a_fresh_one_over_random_histories() {
     .map(|q| SparqlParser::new().parse_query(q).unwrap())
     .collect();
     let supported = |graph: &str| GraphAccess {
-        default_graph: true,
+        patterns: GraphPatterns {
+            default_graph: true,
+            graphs: vec![format!("{EX}{graph}")],
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
-        graphs: vec![format!("{EX}{graph}")],
         ..GraphAccess::default()
     };
     let readers = [None, Some(supported("g0")), Some(supported("g1"))].map(|a| a.map(Arc::new));
@@ -1796,13 +1806,19 @@ fn supported_graph_readers_keep_separate_schema_entries() {
     let engine = engine("");
     let ql = QlRewriting::new(Closure { lists: true });
     let visible = GraphAccess {
-        default_graph: true,
+        patterns: GraphPatterns {
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..GraphAccess::default()
     };
     let hidden = GraphAccess {
-        default_graph: false,
+        patterns: GraphPatterns {
+            default_graph: false,
+            ..visible.patterns.clone()
+        },
         ..visible.clone()
     };
     let snapshot = engine.snapshot();
@@ -1956,4 +1972,61 @@ fn a_probe_answer_counted_over_the_cap_on_its_own_is_not_kept() {
     let mode = ProbeMode::of(&QueryOptions::default());
     probes.insert(mode, &"a".repeat(PROBE_CAP + 1 - 48), true);
     assert!(probes.all().is_empty(), "one byte over the cap: not kept");
+}
+
+/// Spec (docs/design/ql-rewriting.md, a reader's schema is read from its own graphs): whether
+/// a reader's graphs hold an equality takes no more of the index for 1,000 of them in a graph
+/// they can't read: at most 16 statements and four for each of their two graphs, a listing of the
+/// store's two graphs, and a seek in each of theirs. One in their own graph is seen.
+#[cfg(debug_assertions)]
+#[test]
+fn a_readers_equality_is_asked_of_their_graphs() {
+    use nrese_engine::witness::{Site, get};
+    let engine = engine("");
+    let mut tx = engine.transaction();
+    let node = |name: &str| NamedNode::new_unchecked(format!("{EX}{name}"));
+    let same = |tx: &mut nrese_engine::Transaction<'_>, i: usize, graph: &str| {
+        let (a, b) = (node(&format!("a{i}")), node(&format!("b{i}")));
+        let same_as = NamedNode::new_unchecked(format!("{OWL}sameAs"));
+        tx.insert(Quad::new(a, same_as, b, node(graph)).as_ref());
+    };
+    for i in 0..1_000 {
+        same(&mut tx, i, "theirs");
+    }
+    let link = NamedNode::new_unchecked(format!("{EX}knows"));
+    tx.insert(Quad::new(node("x"), link, node("y"), node("mine")).as_ref());
+    tx.commit().unwrap();
+    for access in [
+        GraphAccess {
+            patterns: GraphPatterns {
+                prefixes: vec![format!("{EX}mine")],
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
+            ..GraphAccess::default()
+        },
+        GraphAccess {
+            patterns: GraphPatterns {
+                graphs: vec![format!("{EX}mine")],
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
+            ..GraphAccess::default()
+        },
+    ] {
+        let snapshot = engine.snapshot();
+        let work = || [Site::ScanSteps, Site::RunProbes, Site::SearchWork].map(get);
+        let before = work();
+        assert!(!has_equality(&snapshot, Some(&access)), "{access:?}");
+        let after = work();
+        let [keys, runs, compared] = std::array::from_fn(|i| after[i] - before[i]);
+        assert!(
+            keys <= 26 && runs <= 12 && compared <= 160,
+            "{access:?}: {keys} keys, {runs} runs, {compared} comparisons"
+        );
+        let mut tx = engine.transaction();
+        same(&mut tx, 1_000, "mine");
+        let own = tx.pending_snapshot();
+        assert!(has_equality(&own, Some(&access)), "{access:?}");
+    }
 }

@@ -17,7 +17,10 @@ hashbrown = { workspace = true }
 # OWL 2 QL: the schema read from RDF and the tree-witness rewriting.
 nrese-owl = { path = "../nrese-owl" }
 nrese-xsd = { path = "../rdf/nrese-xsd" }
-regex = { workspace = true }
+parking_lot = { workspace = true }
+regex-automata = { workspace = true }
+memchr = { workspace = true }
+regex-syntax = { workspace = true }
 # RDF terms and their XSD values.
 nrese-rdf = { path = "../rdf/nrese-rdf" }
 # SPARQL functions (RAND, UUID, the hashes, IRI against BASE).
@@ -41,6 +44,7 @@ thiserror.workspace = true
 witness = []
 
 [dev-dependencies]
+nrese-seed = { path = "../nrese-seed" }
 # Work counters inside the engine for test assertions (never in product builds).
 nrese-engine = { path = "../nrese-engine", features = ["witness"] }
 # The unit tests' counting allocator (src/lib.rs): measured operations hold no more than
@@ -52,6 +56,7 @@ nrese-reasoner = { path = "../nrese-reasoner" }
 nrese-sparql-reference = { path = "../nrese-sparql-reference" }
 # W3C suite runner: manifests, data files and expected results.
 nrese-rdf-io = { path = "../rdf/nrese-rdf-io" }
+regex = { workspace = true }
 # Replicas (a primary's image and log) in the GeoSPARQL scope tests.
 tempfile = { workspace = true }
 

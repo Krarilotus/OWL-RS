@@ -9,7 +9,7 @@
 //! small seeds (SPARQL, RDF in each syntax, JSON, forms) and their mutations. No seed
 //! reaches the network: no `SERVICE`, no `LOAD`, no URLs to import.
 //!
-//! `NRESE_FUZZ_CASES` (default 1,500; 0 is refused) and `NRESE_FUZZ_SEED` (`scripts/fuzz-campaign.sh`
+//! `NRESE_FUZZ_CASES` (default 1,500; 0 is refused) and `NRESE_FUZZ_SEED` (`scripts/check.sh seeds`
 //! varies it) replay a run.
 
 use std::collections::BTreeMap;
@@ -387,14 +387,14 @@ fn request(rng: &mut Rng, paths: &[(String, Vec<Method>)]) -> Request<Body> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn random_requests_get_answers_not_server_errors() {
+async fn seeded_random_requests_get_answers_not_server_errors() {
     fuzz(nrese_server::policy::PolicyConfig::default(), &[], 0).await;
 }
 
 /// With bearer tokens: an admin's, a reader's, broken ones and none, so that every route's
 /// authentication and authorisation are fuzzed too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn random_requests_with_tokens_get_answers_not_server_errors() {
+async fn seeded_random_requests_with_tokens_get_answers_not_server_errors() {
     use nrese_server::auth::{AuthConfig, StaticBearerConfig};
     let policy = nrese_server::policy::PolicyConfig {
         auth: AuthConfig::BearerStatic(StaticBearerConfig {
@@ -413,7 +413,7 @@ async fn fuzz(policy: nrese_server::policy::PolicyConfig, tokens: &[&str], strea
     let cases = env("NRESE_FUZZ_CASES").unwrap_or(1500);
     // A campaign of no requests would pass on its two liveness checks alone.
     assert!(cases > 0, "NRESE_FUZZ_CASES=0: no request to send");
-    let seed = env("NRESE_FUZZ_SEED").unwrap_or(0x2026_1005_1700);
+    let seed = nrese_seed::seed().unwrap_or(0x2026_1005_1700);
     let mut rng = Rng(seed ^ stream.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let paths = paths();
     assert!(paths.len() > 60, "{paths:?}");

@@ -21,6 +21,7 @@ use crate::model::{
 use crate::poll::Poll;
 use crate::vocab::Vocabulary;
 use nrese_exec::Stop;
+use nrese_xsd::owl::Facet;
 
 /// What a term of the source is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +148,7 @@ impl AssertionEvidence for Box<FoldedAssertions> {
     }
 }
 
+/// This file's hash tables, keyed by term ids (one by a fixed text too): hashed with foldhash.
 type FastSet<T> = HashSet<T, foldhash::fast::RandomState>;
 type FastMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
 
@@ -178,8 +180,6 @@ impl FoldedAssertions {
 /// Evidence from the asserted union, for consumers which take plain facts from RDF.
 pub struct FoldedRead {
     pub ontology: Folded,
-    /// The requested unfiltered asserted witness, encoded for `TermId::from_raw`.
-    pub ill_typed: Option<Term>,
 }
 
 /// An ontology read from RDF.
@@ -221,20 +221,20 @@ pub struct OntologyData<A: ?Sized> {
     pub anonymous: BTreeSet<Term>,
     /// DL-safe rules (`crate::rules`; not OWL 2), each with a [`Diagnostic::Rule`].
     pub rules: Vec<crate::rules::Rule>,
-    /// The least ([`keep_least`]; from triples, else the first) of the restrictions
+    /// The least (`keep_least`; from triples, else the first) of the restrictions
     /// whose max cardinality (qualified or not; the only ones the RL
     /// rules read) isn't written as the RDF mapping writes it,
     /// `"n"^^xsd:nonNegativeInteger` with `n` canonical (`1`, not `01`; Turtle's `1` is an
     /// xsd:integer): read here by its value, but OWL 2 RL's rules (cls-maxc1/2,
     /// cls-maxqc1-4) name the mapping's literal, so they don't read it.
     pub noncanonical_cardinality: Option<Term>,
-    /// The least ([`keep_least`]) of the empty `owl:intersectionOf` or
+    /// The least (`keep_least`) of the empty `owl:intersectionOf` or
     /// `owl:unionOf` lists, `owl:Thing` or
     /// `owl:Nothing` (OWL 2 Mapping to RDF, Tables 15 and 18), which OWL 2 RL's rules don't
     /// read: they build no rule from it, so no clash from an instance of the empty union, and
     /// where a rule names `owl:Thing` they see a blank node.
     pub empty_list: Option<Term>,
-    /// The least ([`keep_least`]; from triples, else the first) of the data
+    /// The least (`keep_least`; from triples, else the first) of the data
     /// properties with a maximum written with a data range (`owl:onDataRange`,
     /// `rdfs:Literal` too), which OWL 2 RL's rules don't read: its range can't tell it from
     /// an unqualified maximum.
@@ -247,6 +247,9 @@ pub struct OntologyData<A: ?Sized> {
     /// The first list cell a statement outside its list names; the OWL 2 RL rules may equate
     /// it and read sequences the graph doesn't write.
     pub list_cell_outside: Option<Term>,
+    /// The anonymous individuals whose blank node also describes a class, a data range or an
+    /// inverse property an axiom names: as punned as a name that is both. Sorted.
+    pub described_individuals: Vec<Term>,
     /// The text a reader is told of each term a QL hazard may name, by id ([`QlTerms::text`],
     /// [`UNREADABLE`]); none for a blank node. By it the QL hazards choose which term a reason
     /// names, and order a diagnostic's text, the same in every load order. Read only for the QL TBox ([`read_with_disjoint_reading`]), and only
@@ -257,9 +260,10 @@ pub struct OntologyData<A: ?Sized> {
     pub assertions: A,
 }
 
-/// The properties OWL 2 gives a fixed meaning, by their ids in the source (`None` where
-/// the source doesn't have the IRI): the normalisation gives them their semantics or
-/// reports what uses them as unsupported, never reads them as ordinary properties.
+/// The properties and classes OWL 2 gives a fixed meaning, by their ids in the source
+/// (`None` where the source doesn't have the IRI): the normalisation gives the properties
+/// their semantics or reports what uses them as unsupported, never reads them as ordinary
+/// ones.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BuiltinProperties {
     /// `owl:topObjectProperty`: every pair of individuals.
@@ -270,6 +274,10 @@ pub struct BuiltinProperties {
     pub top_data: Option<Term>,
     /// `owl:bottomDataProperty`: no pair.
     pub bottom_data: Option<Term>,
+    /// `owl:Thing`: every individual.
+    pub thing: Option<Term>,
+    /// `owl:Nothing`: no individual.
+    pub nothing: Option<Term>,
 }
 
 impl BuiltinProperties {
@@ -280,9 +288,12 @@ impl BuiltinProperties {
             bottom_object: v.owl_bottom_object_property,
             top_data: v.owl_top_data_property,
             bottom_data: v.owl_bottom_data_property,
+            thing: v.owl_thing,
+            nothing: v.owl_nothing,
         }
     }
 
+    /// The properties' ids.
     pub(crate) fn terms(self) -> impl Iterator<Item = Term> {
         [
             self.top_object,
@@ -383,6 +394,7 @@ impl<A: AssertionEvidence + ?Sized> OntologyData<A> {
             qualified_data_max,
             rules_unread,
             list_cell_outside,
+            described_individuals,
             values,
         } = self;
         Ok(Self {
@@ -406,6 +418,7 @@ impl<A: AssertionEvidence + ?Sized> OntologyData<A> {
             qualified_data_max: *qualified_data_max,
             rules_unread: *rules_unread,
             list_cell_outside: *list_cell_outside,
+            described_individuals: poll.cloned(described_individuals)?,
             values: values
                 .as_ref()
                 .map(|values| poll.collect(values.iter().map(|(&t, v)| (t, v.clone()))))
@@ -429,7 +442,7 @@ impl<A: AssertionEvidence + ?Sized> OntologyData<A> {
         keep: &dyn Fn(Term) -> bool,
         poll: &mut Poll<'_>,
     ) -> Result<Vec<Term>, Stop> {
-        let mut reserved: HashSet<Term> = HashSet::new();
+        let mut reserved: FastSet<Term> = FastSet::default();
         for d in &self.diagnostics {
             poll.tick(1)?;
             if let Diagnostic::Reserved { term } = *d {
@@ -666,6 +679,7 @@ fn read_stored(
         poll.tick(1)?;
         reader.index(statement);
     }
+    reader.indexed(&mut poll)?;
     let mut mains = reader.reified_mains(statements, &mut poll)?;
     if !mains.is_empty() {
         for statement in statements {
@@ -695,25 +709,23 @@ fn read_stored(
 pub fn read_folded<I>(
     scan: impl Fn() -> I,
     present: impl Fn([Term; 3]) -> Result<bool, Stop>,
-    ill_typed: Option<impl FnMut(Term) -> bool>,
     terms: &dyn Terms,
     stop: &dyn Fn() -> bool,
 ) -> Result<FoldedRead, Stop>
 where
     I: Iterator<Item = Result<Statement, Stop>>,
 {
-    read_folded_inner(scan, present, ill_typed, terms, stop).map(|(read, _)| read)
+    read_folded_inner(scan, present, terms, stop).map(|(read, _)| read)
 }
 
 /// The folded ontology and the mapper's final reading for an assertion classifier.
 pub fn read_folded_with_context<I: Iterator<Item = Result<Statement, Stop>>>(
     scan: impl Fn() -> I,
     present: impl Fn([Term; 3]) -> Result<bool, Stop>,
-    ill_typed: Option<impl FnMut(Term) -> bool>,
     terms: &dyn Terms,
     stop: &dyn Fn() -> bool,
 ) -> Result<(FoldedRead, ReadingContext), Stop> {
-    let (read, mut context) = read_folded_inner(scan, present, ill_typed, terms, stop)?;
+    let (read, mut context) = read_folded_inner(scan, present, terms, stop)?;
     context.shacl.clone_from(&read.ontology.shacl);
     Ok((read, context))
 }
@@ -721,7 +733,6 @@ pub fn read_folded_with_context<I: Iterator<Item = Result<Statement, Stop>>>(
 fn read_folded_inner<I: Iterator<Item = Result<Statement, Stop>>>(
     scan: impl Fn() -> I,
     present: impl Fn([Term; 3]) -> Result<bool, Stop>,
-    mut ill_typed: Option<impl FnMut(Term) -> bool>,
     terms: &dyn Terms,
     stop: &dyn Fn() -> bool,
 ) -> Result<(FoldedRead, ReadingContext), Stop> {
@@ -737,7 +748,6 @@ fn read_folded_inner<I: Iterator<Item = Result<Statement, Stop>>>(
         .chain(reader.object_characteristics().into_iter().flatten())
         .collect();
     let mut structural = Vec::new();
-    let mut witness = None;
     for statement in scan() {
         poll.tick(1)?;
         let statement = statement?;
@@ -750,10 +760,8 @@ fn read_folded_inner<I: Iterator<Item = Result<Statement, Stop>>>(
         {
             structural.push(statement);
         }
-        if kind == TermKind::Literal && ill_typed.as_mut().is_some_and(|judge| judge(o)) {
-            witness = Some(witness.map_or(o, |before: Term| before.min(o)));
-        }
     }
+    reader.indexed(&mut poll)?;
     let mut mains = reader.reified_mains(&structural, &mut poll)?;
     for (&spo, found) in &mut mains {
         poll.tick(1)?;
@@ -765,13 +773,7 @@ fn read_folded_inner<I: Iterator<Item = Result<Statement, Stop>>>(
         summary.expect("the folded reader gathers assertion evidence")
     })?;
     poll.check()?;
-    Ok((
-        FoldedRead {
-            ontology,
-            ill_typed: witness,
-        },
-        context,
-    ))
+    Ok((FoldedRead { ontology }, context))
 }
 
 /// What makes a blank node a class expression to [`read`], by the source's ids: its types,
@@ -980,12 +982,10 @@ fn data_terms(o: &ReadView, terms: &dyn Terms, poll: &mut Poll<'_>) -> Result<Da
         }
     }
     // IRIs: as the source writes them, else those of the datatype map it has ids for.
-    let mut known: HashMap<Term, String> = HashMap::new();
-    for iri in crate::vocab::data_iris() {
-        if let Some(t) = terms.iri(&iri) {
-            known.insert(t, iri);
-        }
-    }
+    let data_iris = crate::vocab::DATA_IRIS.iter();
+    let known: FastMap<Term, &str> = data_iris
+        .filter_map(|&iri| Some((terms.iri(iri)?, iri)))
+        .collect();
     let mut out = DataTerms::default();
     for t in literals {
         poll.tick(1)?;
@@ -1005,26 +1005,15 @@ fn data_terms(o: &ReadView, terms: &dyn Terms, poll: &mut Poll<'_>) -> Result<Da
     }
     for t in iris {
         poll.tick(1)?;
-        if let Some(iri) = terms.iri_text(t).or_else(|| known.get(&t).cloned()) {
+        if let Some(iri) = terms
+            .iri_text(t)
+            .or_else(|| known.get(&t).map(|&iri| iri.to_owned()))
+        {
             out.iris.insert(t, iri);
         }
     }
     Ok(out)
 }
-
-/// The facets of the OWL 2 datatype map (*Structural Specification* §4): what a facet
-/// restriction's one statement may say.
-pub const FACETS: [&str; 9] = [
-    "http://www.w3.org/2001/XMLSchema#minInclusive",
-    "http://www.w3.org/2001/XMLSchema#maxInclusive",
-    "http://www.w3.org/2001/XMLSchema#minExclusive",
-    "http://www.w3.org/2001/XMLSchema#maxExclusive",
-    "http://www.w3.org/2001/XMLSchema#length",
-    "http://www.w3.org/2001/XMLSchema#minLength",
-    "http://www.w3.org/2001/XMLSchema#maxLength",
-    "http://www.w3.org/2001/XMLSchema#pattern",
-    "http://www.w3.org/1999/02/22-rdf-syntax-ns#langRange",
-];
 
 /// A class expression whose RDF form has been read, with class operands still to resolve.
 enum ClassRead {
@@ -1078,22 +1067,39 @@ enum RangeFrame {
     },
 }
 
-type Outgoing = (Term, Term, Term);
+/// A blank node's statement: predicate and object.
+type Outgoing = (Term, Term);
+
+/// Whether one node's rows of one predicate, sorted, give it two objects: a statement in two
+/// graphs is two rows and one object.
+fn several(rows: &[Outgoing]) -> bool {
+    matches!(rows, [first, .., last] if first.1 != last.1)
+}
 
 #[derive(Default)]
 struct Subjects<'a> {
-    groups: HashMap<Term, Vec<Outgoing>>,
+    /// Each blank node's rows, sorted once all are read ([`Reader::indexed`]).
+    groups: FastMap<Term, Vec<Outgoing>>,
     counter: Counter<'a>,
 }
 
 impl Subjects<'_> {
     fn rows(&self, node: Term) -> impl ExactSizeIterator<Item = &Outgoing> {
         count(self.counter, |work| work.group_visits += 1);
-        self.groups
-            .get(&node)
-            .map_or(&[][..], Vec::as_slice)
+        self.of(node)
             .iter()
             .inspect(|_| count(self.counter, |work| work.group_visits += 1))
+    }
+
+    fn of(&self, node: Term) -> &[Outgoing] {
+        self.groups.get(&node).map_or(&[], Vec::as_slice)
+    }
+
+    /// `node`'s rows of `predicate`, by object.
+    fn with(&self, node: Term, predicate: Term) -> &[Outgoing] {
+        let rows = self.of(node);
+        let rows = &rows[rows.partition_point(|row| row.0 < predicate)..];
+        &rows[..rows.partition_point(|row| row.0 == predicate)]
     }
 }
 
@@ -1101,26 +1107,37 @@ impl Subjects<'_> {
 pub struct ReadingContext {
     annotation_properties: AnnotationProperties,
     /// Subjects with an explicit rdf:type owl:Ontology in any graph.
-    ontology_headers: HashSet<Term>,
+    ontology_headers: FastSet<Term>,
     /// Subjects with an explicit rdf:type rdfs:Datatype in any graph.
-    rdfs_datatypes: HashSet<Term>,
+    rdfs_datatypes: FastSet<Term>,
     declared: BTreeMap<Term, Vec<EntityKind>>,
     /// Properties used with literal objects.
-    used_with_literals: HashSet<Term>,
-    used_with_nodes: HashSet<Term>,
-    class_memo: HashMap<Term, Option<ExprId>>,
-    range_memo: HashMap<Term, Option<RangeId>>,
+    used_with_literals: FastSet<Term>,
+    used_with_nodes: FastSet<Term>,
+    class_memo: FastMap<Term, Option<ExprId>>,
+    range_memo: FastMap<Term, Option<RangeId>>,
+    /// The blank nodes read as inverse properties.
+    inverses: FastSet<Term>,
     /// Blank nodes read as operands, and how often.
-    uses: HashMap<Term, u32>,
+    uses: FastMap<Term, u32>,
     /// Triples that belong to a structure (an expression, a list, an n-ary axiom).
-    structural: HashSet<[Term; 3]>,
+    structural: FastSet<[Term; 3]>,
     reserved: FastMap<Term, [bool; 2]>,
     /// The properties declared object or data properties (`owl:ObjectProperty`,
     /// `owl:DatatypeProperty`) or by OWL 2 itself (the four built-in ones), not typed so by a
     /// characteristic: what makes a statement about the ontology no annotation (Table 10).
-    logical: HashSet<Term>,
+    logical: FastSet<Term>,
     shacl: BTreeSet<Term>,
     reified_mains: FastMap<[Term; 3], bool>,
+}
+
+impl ReadingContext {
+    /// Whether `term` was read as a class, a data range or an inverse property.
+    fn describes(&self, term: Term) -> bool {
+        self.class_memo.contains_key(&term)
+            || self.range_memo.contains_key(&term)
+            || self.inverses.contains(&term)
+    }
 }
 
 mod context_bytes;
@@ -1145,7 +1162,7 @@ impl TermReading<'_> {
         let declared_data = self.declared_as(EntityKind::DataProperty);
         let declared_object = self.declared_as(EntityKind::ObjectProperty);
         let uses = reads_uses(predicate, declared_data, declared_object);
-        let used = |set: &HashSet<Term>| uses && set.contains(&self.term);
+        let used = |set: &FastSet<Term>| uses && set.contains(&self.term);
         let data = use_kind(UseKindFacts {
             predicate,
             declared_data,
@@ -1181,17 +1198,18 @@ impl ReadingContext {
     fn new(terms: &dyn Terms) -> Self {
         Self {
             annotation_properties: AnnotationProperties::new(&mut |iri| terms.iri(iri)),
-            ontology_headers: HashSet::new(),
-            rdfs_datatypes: HashSet::new(),
+            ontology_headers: FastSet::default(),
+            rdfs_datatypes: FastSet::default(),
             declared: BTreeMap::new(),
-            used_with_literals: HashSet::new(),
-            used_with_nodes: HashSet::new(),
-            class_memo: HashMap::new(),
-            range_memo: HashMap::new(),
-            uses: HashMap::new(),
-            structural: HashSet::new(),
+            used_with_literals: FastSet::default(),
+            used_with_nodes: FastSet::default(),
+            class_memo: FastMap::default(),
+            range_memo: FastMap::default(),
+            inverses: FastSet::default(),
+            uses: FastMap::default(),
+            structural: FastSet::default(),
             reserved: FastMap::default(),
-            logical: HashSet::new(),
+            logical: FastSet::default(),
             shacl: BTreeSet::new(),
             reified_mains: FastMap::default(),
         }
@@ -1230,8 +1248,9 @@ struct Reader<'a> {
     disjoint_reading: DisjointReading,
     /// [`DECLARATION_KINDS`] by the source's ids.
     declaration_kinds: [(Option<Term>, EntityKind); 9],
-    /// [`FACETS`] by the source's ids.
-    facets: [Option<Term>; 9],
+    /// The datatype map's facets (*Structural Specification* §4), what a facet
+    /// restriction's one statement may say, by the source's ids.
+    facets: [Option<Term>; Facet::ALL.len()],
     /// [`BUILTIN_ANNOTATIONS`] and `owl:versionIRI` by the source's ids, looked up once per
     /// read: [`Self::is_builtin_annotation`] meets them on every assertion.
     builtin_annotations: ([Option<Term>; 9], Option<Term>),
@@ -1240,12 +1259,7 @@ struct Reader<'a> {
     /// reader is told ([`keep_least`]). `None` on every other read.
     text: Option<&'a dyn QlTerms>,
     context: ReadingContext,
-    /// Per subject: (predicate, object, graph).
     subjects: Subjects<'a>,
-    /// Distinct outgoing objects per blank subject and predicate, in source order.
-    by_predicate: FastMap<[Term; 2], Vec<Term>>,
-    blank_triples: FastSet<[Term; 3]>,
-    single_pair: FastMap<Term, Option<[Term; 2]>>,
     repeated_structure: FastSet<Term>,
     reported_repeated: FastSet<Term>,
     qualified_data_max: Option<Term>,
@@ -1258,7 +1272,7 @@ struct Reader<'a> {
     axioms: BTreeMap<Axiom, Vec<Source>>,
     assertions: Option<Box<FoldedAssertions>>,
     diagnostics: Vec<Diagnostic>,
-    reported: HashSet<([Term; 3], &'static str)>,
+    reported: FastSet<([Term; 3], &'static str)>,
     /// The reserved-name walk over a repeated disjointness's axioms, kept across them.
     walk: crate::diagnostics::Walk,
     annotations: usize,
@@ -1269,7 +1283,7 @@ struct Reader<'a> {
     annotation_uses: BTreeSet<Term>,
     annotation_axioms: BTreeSet<Term>,
     /// The cells of the lists read to `rdf:nil` ([`Self::cells_outside_their_lists`]).
-    cells: HashSet<Term>,
+    cells: FastSet<Term>,
     list_cell_outside: Option<Term>,
 }
 
@@ -1384,7 +1398,7 @@ const SHACL_PROPERTIES: [&str; 78] = [
     "parameter", "optional", "labelTemplate", "validator", "nodeValidator", "propertyValidator",
 ];
 
-/// [`SHACL_PROPERTIES`]' IRIs.
+/// `SHACL_PROPERTIES`' IRIs.
 pub fn shacl_properties() -> impl Iterator<Item = String> {
     SHACL_PROPERTIES.iter().map(|name| format!("{SHACL}{name}"))
 }
@@ -1405,7 +1419,7 @@ pub fn may_name_annotation(iri: &str) -> bool {
 /// built-in ones, and each IRI declared one by [`DECLARATION_KINDS`] (no blank node). Holds
 /// the declarations' `rdf:type` and class, and the properties.
 #[derive(Debug, Clone)]
-pub struct AnnotationProperties(Vec<[Option<Term>; 2]>, HashSet<Term>);
+pub struct AnnotationProperties(Vec<[Option<Term>; 2]>, FastSet<Term>);
 
 impl AnnotationProperties {
     /// The built-in ones, by the source's ids (`iri`).
@@ -1446,7 +1460,7 @@ impl<'a> Reader<'a> {
             v,
             disjoint_reading: DisjointReading::Canonical,
             declaration_kinds: DECLARATION_KINDS.map(|(iri, kind)| (terms.iri(iri), kind)),
-            facets: FACETS.map(|iri| terms.iri(iri)),
+            facets: std::array::from_fn(|k| terms.iri(Facet::IRIS[k])),
             builtin_annotations: (
                 BUILTIN_ANNOTATIONS.map(|iri| terms.iri(iri)),
                 terms.iri("http://www.w3.org/2002/07/owl#versionIRI"),
@@ -1455,9 +1469,6 @@ impl<'a> Reader<'a> {
             text: None,
             context: ReadingContext::new(terms),
             subjects: Subjects::default(),
-            by_predicate: FastMap::default(),
-            blank_triples: FastSet::default(),
-            single_pair: FastMap::default(),
             repeated_structure: FastSet::default(),
             reported_repeated: FastSet::default(),
             qualified_data_max: None,
@@ -1469,7 +1480,7 @@ impl<'a> Reader<'a> {
             axioms: BTreeMap::new(),
             assertions: None,
             diagnostics: Vec::new(),
-            reported: HashSet::new(),
+            reported: FastSet::default(),
             walk: crate::diagnostics::Walk::new(0),
             annotations: 0,
             noncanonical_cardinality: None,
@@ -1478,7 +1489,7 @@ impl<'a> Reader<'a> {
             annotation_schema: Vec::new(),
             annotation_uses: BTreeSet::new(),
             annotation_axioms: BTreeSet::new(),
-            cells: HashSet::new(),
+            cells: FastSet::default(),
             list_cell_outside: None,
         }
     }
@@ -1497,22 +1508,7 @@ impl<'a> Reader<'a> {
         // The readers of outgoing groups are readers of blank-node structures, including
         // facet restrictions and all their outgoing pairs, whatever the predicate.
         if self.kind(s) == TermKind::Blank {
-            self.subjects
-                .groups
-                .entry(s)
-                .or_default()
-                .push((p, o, statement.graph));
-            if self.blank_triples.insert([s, p, o]) {
-                self.single_pair
-                    .entry(s)
-                    .and_modify(|pair| *pair = None)
-                    .or_insert(Some([p, o]));
-                let values = self.by_predicate.entry([s, p]).or_default();
-                values.push(o);
-                if values.len() == 2 && self.structure_property(p) {
-                    self.repeated_structure.insert(s);
-                }
-            }
+            self.subjects.groups.entry(s).or_default().push((p, o));
         }
         let kind = self.kind(o);
         match kind {
@@ -1520,6 +1516,22 @@ impl<'a> Reader<'a> {
             _ => self.context.used_with_nodes.insert(p),
         };
         kind
+    }
+
+    /// Sorts each blank node's rows, before anything asks for them.
+    fn indexed(&mut self, poll: &mut Poll<'_>) -> Result<(), Stop> {
+        let mut groups = std::mem::take(&mut self.subjects.groups);
+        for (&node, rows) in &mut groups {
+            poll.tick(rows.len())?;
+            rows.sort_unstable();
+            if (rows.chunk_by(|a, b| a.0 == b.0))
+                .any(|rows| several(rows) && self.structure_property(rows[0].0))
+            {
+                self.repeated_structure.insert(node);
+            }
+        }
+        self.subjects.groups = groups;
+        Ok(())
     }
 
     fn report(&mut self, diagnostic: Diagnostic) {
@@ -1533,13 +1545,10 @@ impl<'a> Reader<'a> {
         self.terms.kind(term)
     }
 
-    /// The objects of `subject`'s `predicate` statements, each once: the ontology is the
-    /// union of the graphs, where a statement in two graphs is one.
-    fn objects(&self, subject: Term, predicate: Option<Term>) -> &[Term] {
+    /// `subject`'s `predicate` statements, by object ([`several`]).
+    fn objects(&self, subject: Term, predicate: Option<Term>) -> &[Outgoing] {
         count(self.subjects.counter, |work| work.group_visits += 1);
-        predicate
-            .and_then(|p| self.by_predicate.get(&[subject, p]))
-            .map_or(&[], Vec::as_slice)
+        predicate.map_or(&[], |p| self.subjects.with(subject, p))
     }
 
     fn ontology_header(&self, subject: Term) -> bool {
@@ -1550,21 +1559,20 @@ impl<'a> Reader<'a> {
     /// The object of `subject`'s `predicate` where it has exactly one, not collected: evidence
     /// for how to read, never a reading.
     fn single(&self, subject: Term, predicate: Option<Term>) -> Option<Term> {
-        match self.objects(subject, predicate) {
-            [object] => Some(*object),
-            _ => None,
-        }
+        let rows = self.objects(subject, predicate);
+        let one = rows.first().filter(|_| !several(rows));
+        one.map(|row| row.1)
     }
 
     /// The single object of `subject`'s `predicate`, collected as structural; none where it
     /// has two ([`Self::twice`]).
     fn one(&mut self, subject: Term, predicate: Option<Term>) -> Option<Term> {
-        let objects = self.objects(subject, predicate);
-        if objects.len() > 1 {
+        let rows = self.objects(subject, predicate);
+        if several(rows) {
             self.twice(subject);
             return None;
         }
-        let &object = objects.first()?;
+        let &(_, object) = rows.first()?;
         self.collect([subject, predicate?, object]);
         Some(object)
     }
@@ -1591,10 +1599,8 @@ impl<'a> Reader<'a> {
     fn given_twice(&self, node: Term) -> Vec<[Term; 3]> {
         self.subjects
             .rows(node)
-            .filter(|&&(p, _, _)| {
-                self.structure_property(p) && self.objects(node, Some(p)).len() > 1
-            })
-            .map(|&(p, o, _)| [node, p, o])
+            .filter(|&&(p, _)| self.structure_property(p) && several(self.objects(node, Some(p))))
+            .map(|&(p, o)| [node, p, o])
             .collect()
     }
 
@@ -1684,7 +1690,7 @@ impl<'a> Reader<'a> {
             return false;
         }
         for p in given {
-            for o in self.objects(node, Some(p)).to_vec() {
+            for (_, o) in self.objects(node, Some(p)).to_vec() {
                 self.collect([node, p, o]);
             }
         }
@@ -1712,7 +1718,7 @@ impl<'a> Reader<'a> {
         self.v
             .rdf_type
             .zip(class)
-            .is_some_and(|(p, class)| self.blank_triples.contains(&[subject, p, class]))
+            .is_some_and(|(p, class)| self.subjects.of(subject).binary_search(&(p, class)).is_ok())
     }
 
     fn collect(&mut self, triple: [Term; 3]) {
@@ -1723,8 +1729,6 @@ impl<'a> Reader<'a> {
     fn declared_as(&self, term: Term, kind: EntityKind) -> bool {
         self.context.reading(term).declared_as(kind)
     }
-
-    // Declarations ---------------------------------------------------------------------
 
     /// The object-only characteristics' ids (`OBJECT_PROPERTY_CHARACTERISTIC_CLASSES`, the
     /// list the store's carry-over probes too).
@@ -1753,33 +1757,31 @@ impl<'a> Reader<'a> {
                 .read(statement.triple, true);
             for &(class, kind) in &kinds {
                 if is(o, class) {
-                    let entry = self.context.declared.entry(s).or_default();
-                    if !entry.contains(&kind) {
-                        entry.push(kind);
-                    }
+                    self.declare(s, kind);
                     if matches!(kind, EntityKind::ObjectProperty | EntityKind::DataProperty) {
                         self.context.logical.insert(s);
                     }
                 }
             }
             if object_only.iter().any(|&c| is(o, c)) {
-                let entry = self.context.declared.entry(s).or_default();
-                if !entry.contains(&EntityKind::ObjectProperty) {
-                    entry.push(EntityKind::ObjectProperty);
-                }
+                self.declare(s, EntityKind::ObjectProperty);
             }
         }
         // The built-in properties are declared by OWL 2 itself.
         for (iri, kind) in BUILTIN_LOGICAL_PROPERTIES {
             if let Some(property) = self.terms.iri(iri) {
-                let entry = self.context.declared.entry(property).or_default();
-                if !entry.contains(&kind) {
-                    entry.push(kind);
-                }
+                self.declare(property, kind);
                 self.context.logical.insert(property);
             }
         }
         Ok(())
+    }
+
+    fn declare(&mut self, name: Term, kind: EntityKind) {
+        let entry = self.context.declared.entry(name).or_default();
+        if !entry.contains(&kind) {
+            entry.push(kind);
+        }
     }
 
     /// The terms of the SHACL content ([`Ontology::shacl`]): none where a statement that is
@@ -1794,7 +1796,7 @@ impl<'a> Reader<'a> {
         poll: &mut Poll<'_>,
     ) -> Result<(), Stop> {
         let terms = self.terms;
-        let vocabulary: HashSet<Term> = shacl_properties().filter_map(|i| terms.iri(&i)).collect();
+        let vocabulary: FastSet<Term> = shacl_properties().filter_map(|i| terms.iri(&i)).collect();
         if vocabulary.is_empty() {
             return Ok(());
         }
@@ -1845,13 +1847,11 @@ impl<'a> Reader<'a> {
         reads_data
     }
 
-    // Lists ----------------------------------------------------------------------------
-
     /// The members of the list starting at `head`. Its cells are checked once every statement
     /// is read ([`Self::cells_outside_their_lists`]).
     fn list(&mut self, head: Term) -> Option<Vec<Term>> {
         let mut members = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = FastSet::default();
         let mut cell = head;
         loop {
             if is(cell, self.v.nil) {
@@ -1875,8 +1875,6 @@ impl<'a> Reader<'a> {
             cell = rest;
         }
     }
-
-    // Expressions ----------------------------------------------------------------------
 
     fn used(&mut self, blank: Term) {
         let uses = self.context.uses.entry(blank).or_default();
@@ -1916,6 +1914,7 @@ impl<'a> Reader<'a> {
                     });
                     return None;
                 }
+                self.context.inverses.insert(term);
                 Some(ObjProp::Inverse(inverse))
             }
             TermKind::Literal => {
@@ -2069,6 +2068,13 @@ impl<'a> Reader<'a> {
         if self.twice(node) || self.forms(node, &self.expression_forms()) {
             return None;
         }
+        if self.context.rdfs_datatypes.contains(&node) || self.has_type(node, v.owl_data_range) {
+            self.report(Diagnostic::Malformed {
+                node,
+                what: "a data range where a class expression belongs",
+            });
+            return None;
+        }
         for operator in set_operators {
             if let Some(operand) = self.one(node, operator) {
                 return self.set_operator(operator?, operand);
@@ -2150,7 +2156,7 @@ impl<'a> Reader<'a> {
     /// The operands are decided from the left with a stack of its own (the nesting depth is
     /// no call depth), the first that isn't a data range deciding.
     fn is_data_range(&mut self, term: Term) -> bool {
-        let mut seen = HashMap::new();
+        let mut seen = FastMap::default();
         // The open intersections and unions, each with its operands still to decide.
         let mut open: Vec<(Term, std::vec::IntoIter<Term>)> = Vec::new();
         let mut next = term;
@@ -2181,7 +2187,7 @@ impl<'a> Reader<'a> {
     fn data_range_operands(
         &mut self,
         term: Term,
-        seen: &mut HashMap<Term, bool>,
+        seen: &mut FastMap<Term, bool>,
     ) -> Result<bool, Vec<Term>> {
         let v = self.v;
         match self.kind(term) {
@@ -2242,14 +2248,15 @@ impl<'a> Reader<'a> {
                 });
             }
             // The source may not give the datatype: then the lexical form alone decides.
-            let datatype = reader.terms.datatype(literal);
-            let mapped = parsed.is_some_and(|n| text == Some(n.to_string()))
-                && datatype
-                    .is_none_or(|d| d == "http://www.w3.org/2001/XMLSchema#nonNegativeInteger");
+            let mapped = |reader: &Self| {
+                parsed.is_some_and(|n| text == Some(n.to_string()))
+                    && (reader.terms.datatype(literal))
+                        .is_none_or(|d| d == "http://www.w3.org/2001/XMLSchema#nonNegativeInteger")
+            };
             // The rules read only a max cardinality: an exact or min one's spelling matters
             // to none.
             let max = [reader.v.owl_max_cardinality, reader.v.owl_max_qualified];
-            if max.contains(&predicate) && !mapped {
+            if max.contains(&predicate) && !mapped(reader) {
                 keep_least(
                     reader.terms,
                     reader.text,
@@ -2516,7 +2523,9 @@ impl<'a> Reader<'a> {
                     });
                     return None;
                 }
-                let Some(Some([facet, value])) = self.single_pair.get(&restriction).copied() else {
+                let rows = self.subjects.of(restriction);
+                let one = rows.first().filter(|&first| rows.last() == Some(first));
+                let Some(&(facet, value)) = one else {
                     self.report(Diagnostic::Malformed {
                         node: restriction,
                         what: "a facet restriction with other than one facet",
@@ -2544,8 +2553,6 @@ impl<'a> Reader<'a> {
         });
         None
     }
-
-    // Axioms ---------------------------------------------------------------------------
 
     /// A disjointness's axioms (`Disjoint::axioms`): a repeated operand reported, and then,
     /// where they name a reserved name in its place, all of them left out with it
@@ -2743,7 +2750,7 @@ impl<'a> Reader<'a> {
         }
         // Structure statements on blank nodes that no axiom took: each node once, in the order
         // its first such statement comes.
-        let (mut unused, mut seen) = (Vec::new(), HashSet::new());
+        let (mut unused, mut seen) = (Vec::new(), FastSet::default());
         for statement in statements {
             poll.tick(1)?;
             let [s, p, _] = statement.triple;
@@ -2905,10 +2912,11 @@ impl<'a> Reader<'a> {
             self.annotations += count;
             return Ok(());
         }
-        if !self.reified_main(node).is_some_and(|main| {
+        let annotates = self.reified_main(node).is_some_and(|main| {
             count(self.subjects.counter, |work| work.main_probes += 1);
             mains[&main]
-        }) {
+        });
+        if !annotates {
             self.report(Diagnostic::Malformed {
                 node,
                 what: "a reified axiom or annotation whose main triple is absent",
@@ -2918,16 +2926,54 @@ impl<'a> Reader<'a> {
         let group = self.subjects.rows(node);
         let rows = group.len();
         if rows != 0 {
-            for &(p, o, _) in group {
+            // Whether it states an axiom or an assertion too, which isn't read.
+            let mut loses = false;
+            let axioms = [
+                v.rdfs_sub_class_of,
+                v.owl_equivalent_class,
+                v.owl_disjoint_with,
+                v.owl_disjoint_union_of,
+                v.owl_has_key,
+                v.rdfs_sub_property_of,
+                v.owl_property_chain_axiom,
+                v.owl_equivalent_property,
+                v.owl_property_disjoint_with,
+                v.rdfs_domain,
+                v.rdfs_range,
+                v.owl_same_as,
+                v.owl_different_from,
+            ];
+            let roles = [
+                v.owl_annotated_source,
+                v.owl_annotated_property,
+                v.owl_annotated_target,
+                v.owl_imports,
+            ];
+            for &(p, o) in group {
                 poll.tick(1)?;
-                self.context.structural.insert([node, p, o]);
+                // A description on the node is no part of the annotation: judged as any other,
+                // by whether an axiom uses it (`Diagnostic::Unused`).
+                let describes = self.is_vocabulary(p) && !roles.contains(&Some(p));
+                if !describes && !is(p, v.owl_inverse_of) {
+                    self.context.structural.insert([node, p, o]);
+                }
                 self.annotations += 1;
+                loses |= match is(p, v.rdf_type) {
+                    true => !self.types_no_individual(o),
+                    false => axioms.contains(&Some(p)),
+                };
                 // Its annotations' properties; its typing and roles are vocabulary.
                 if !is(p, v.rdf_type) && !self.is_vocabulary(p) {
                     self.annotation_uses.insert(p);
                 }
             }
             reifications.insert(node, rows);
+            if annotates && loses {
+                self.report(Diagnostic::Malformed {
+                    node,
+                    what: "an axiom on an annotation's node, not read",
+                });
+            }
         }
         Ok(())
     }
@@ -3206,7 +3252,20 @@ impl<'a> Reader<'a> {
             }
             return;
         }
-        let header = [
+        if self.types_no_individual(o) {
+            self.annotations += 1;
+            return;
+        }
+        if let Some(class) = self.class(o) {
+            self.add(Axiom::ClassAssertion(class, s), triple);
+        }
+    }
+
+    /// Whether `rdf:type class` says nothing of its subject as an individual or a property: a
+    /// declaration, or the type of a header, an expression, a list or an axiom's node.
+    fn types_no_individual(&self, class: Term) -> bool {
+        let v = self.v;
+        [
             v.owl_ontology,
             v.owl_restriction,
             v.owl_all_disjoint_classes,
@@ -3221,14 +3280,9 @@ impl<'a> Reader<'a> {
             // semantics (a property is typed by its declaration or its use).
             v.rdf_property,
             v.rdf_list,
-        ];
-        if header.iter().any(|&c| is(o, c)) {
-            self.annotations += 1;
-            return;
-        }
-        if let Some(class) = self.class(o) {
-            self.add(Axiom::ClassAssertion(class, s), triple);
-        }
+        ]
+        .contains(&Some(class))
+            || (self.declaration_kinds.iter()).any(|&(kind, _)| is(class, kind))
     }
 
     fn is_vocabulary(&self, predicate: Term) -> bool {
@@ -3308,7 +3362,7 @@ impl<'a> Reader<'a> {
         }
         let v = self.v;
         let mut outside = BTreeSet::new();
-        let mut owners: HashMap<Term, [Term; 3]> = HashMap::new();
+        let mut owners: FastMap<Term, [Term; 3]> = FastMap::default();
         let mut targets = Vec::new();
         for statement in statements {
             poll.tick(1)?;
@@ -3327,7 +3381,7 @@ impl<'a> Reader<'a> {
             }
         }
         // Each reification read once, however many targets it gives.
-        let mut mains: HashMap<Term, Option<[Term; 2]>> = HashMap::new();
+        let mut mains: FastMap<Term, Option<[Term; 2]>> = FastMap::default();
         for (reification, cell) in targets {
             poll.tick(1)?;
             let main =
@@ -3371,6 +3425,9 @@ impl<'a> Reader<'a> {
         assertions: impl FnOnce(Option<Box<FoldedAssertions>>) -> A,
     ) -> Result<(OntologyData<A>, ReadingContext), Stop> {
         self.cells_outside_their_lists(statements, poll)?;
+        // Their last question is asked, and the reading holds the most here: the nodes'
+        // statements go before the results are built.
+        self.subjects.groups = FastMap::default();
         let mut axioms = Vec::with_capacity(self.axioms.len());
         let mut sources = Vec::with_capacity(self.axioms.len());
         for (axiom, from) in std::mem::take(&mut self.axioms) {
@@ -3401,9 +3458,16 @@ impl<'a> Reader<'a> {
             qualified_data_max: self.qualified_data_max,
             rules_unread: self.rules_unread,
             list_cell_outside: self.list_cell_outside,
+            described_individuals: Vec::new(),
             values: None,
         };
         complete(&mut ontology, self.terms, membership, poll)?;
+        for &node in &ontology.anonymous {
+            poll.tick(1)?;
+            if self.context.describes(node) {
+                ontology.described_individuals.push(node);
+            }
+        }
         Ok((ontology, self.context))
     }
 }

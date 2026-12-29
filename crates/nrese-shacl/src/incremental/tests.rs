@@ -165,6 +165,35 @@ fn shared_sparql_finding_with_bound_and_fallback_message_is_reported_once() {
     assert!(report.failures.is_empty());
 }
 
+/// A root that comes to target a node another root targets already, both with one property
+/// shape, introduces no finding: the other route had it. That is asked of the pair alone, whose
+/// query is a task of its thread as any other (`validate::tests::Query`).
+#[test]
+fn a_finding_another_root_had_before_is_not_reported() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    insert(
+        &mut tx,
+        ":A sh:targetSubjectsOf :enterA ; sh:property :Q .
+         :B sh:targetSubjectsOf :enterB ; sh:property :Q .
+         :Q sh:path :p ; sh:message \"same\" ; sh:sparql :check .
+         :check sh:select 'SELECT $this WHERE {}' .
+         :t :enterB :o .",
+    );
+    tx.commit().unwrap();
+    let mut tx = engine.transaction();
+    insert(&mut tx, ":t :enterA :o .");
+    let (before, after) = (tx.base(), tx.pending_snapshot());
+    let shapes = compile(before, DEFAULT).unwrap();
+    let resources = Resources::default();
+    let changed: Vec<_> = tx.inserted().collect();
+    let had = crate::validate(before, &shapes, DEFAULT, &resources).unwrap();
+    assert_eq!(had.results.len(), 1, "{had:?}");
+    let report =
+        crate::validate_changes(before, &after, &shapes, DEFAULT, &changed, &resources).unwrap();
+    assert!(report.results.is_empty(), "{report:?}");
+}
+
 fn equality_write(reading: bool, inferred: bool) -> (Snapshot, Snapshot) {
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let mut tx = engine.transaction();
@@ -278,15 +307,17 @@ fn seeds_count_distinct_class_members_against_the_affected_limit() {
     // Past the cutoff the next root is validated whole too: the before view
     // can serve its forward path, and the backward walk never reads :p2.
     insert(&mut tx, ":small :p2 :other .");
-    let before = ReverseProbe {
+    let before = WalkProbe {
         view: tx.base(),
         predicate: tx.lookup(iri("p2").as_ref().into()).unwrap(),
+        forward: false,
         walked: AtomicBool::new(false),
     };
     let pending = tx.pending_snapshot();
-    let after = ReverseProbe {
+    let after = WalkProbe {
         view: &pending,
         predicate: before.predicate,
+        forward: false,
         walked: AtomicBool::new(false),
     };
     let changed: Vec<_> = tx.inserted().collect();
@@ -522,21 +553,24 @@ fn assert_seed_fallback_within_the_full_validation_envelope(class_size: usize) {
     assert!(report.failures.is_empty());
 }
 
-struct ReverseProbe<'a> {
+/// A view that notes whether `predicate` was followed: from a subject (`forward`), or from an
+/// object back.
+struct WalkProbe<'a> {
     view: &'a Snapshot,
     predicate: TermId,
+    forward: bool,
     walked: AtomicBool,
 }
 
-impl<'v> ReadView for ReverseProbe<'v> {
+impl<'v> ReadView for WalkProbe<'v> {
     fn quads_for_pattern_in<'a>(
         &'a self,
         model: ReadModel,
         pattern: &QuadPattern,
     ) -> impl Iterator<Item = EncodedQuad> + use<'a, 'v> {
         if pattern.predicate == Some(self.predicate)
-            && pattern.subject.is_none()
-            && pattern.object.is_some()
+            && pattern.subject.is_some() == self.forward
+            && pattern.object.is_none() == self.forward
         {
             self.walked.store(true, Ordering::Relaxed);
         }
@@ -572,10 +606,59 @@ impl<'v> ReadView for ReverseProbe<'v> {
     }
 }
 
+/// Spec (docs/design/shacl.md, commit gate): where a focus node fails after a change, the state
+/// before is validated for the failures that were there, and only a SPARQL constraint fails. So a
+/// closed shape without one is not validated again.
+#[test]
+fn a_closed_shape_without_sparql_is_not_validated_for_the_failures_before() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    insert(
+        &mut tx,
+        ":A sh:targetSubjectsOf :mark ; sh:closed true ; sh:ignoredProperties ( :mark :q ) ;
+             sh:property [ sh:path :p ; sh:lessThan :q ] .
+         :B sh:targetNode :x ; sh:sparql :check .
+         :check sh:select '''SELECT $this ?failure WHERE { BIND(true AS ?failure) }''' .
+         :s :mark :yes ; :p 2 ; :q 1 .",
+    );
+    tx.commit().unwrap();
+    let mut tx = engine.transaction();
+    for quad in quads(":s :mark :yes .") {
+        assert!(tx.remove(quad.as_ref()));
+    }
+    let changed: Vec<_> = tx.deleted().collect();
+    let shapes = compile(tx.base(), DEFAULT).unwrap();
+    let q = NamedNode::new_unchecked("urn:q");
+    let pending = tx.pending_snapshot();
+    let [before, after] = [tx.base(), &pending].map(|view| WalkProbe {
+        view,
+        predicate: tx.lookup(q.as_ref().into()).unwrap(),
+        forward: true,
+        walked: AtomicBool::new(false),
+    });
+    let report = super::validate_changes_with_probe(
+        [&before, &after],
+        &shapes,
+        DEFAULT,
+        &changed,
+        &Resources::default(),
+        super::MAX_AFFECTED,
+    )
+    .unwrap();
+    assert!(
+        report.results.is_empty() && report.failures.is_empty(),
+        "{report:?}"
+    );
+    assert!(
+        !before.walked.load(Ordering::Relaxed),
+        "the closed shape was validated before"
+    );
+}
+
 /// SHACL design §7: full validation for a cycle only when an active target can
 /// reach it through active shapes.
 #[test]
-fn only_cycles_reachable_from_an_active_target_need_full_validation() {
+fn checkout_only_cycles_reachable_from_an_active_target_need_full_validation() {
     const LUBM: &str = include_str!("../../../../benches/fast/shapes/lubm.ttl");
     let detached_cycle = "
         <urn:loop> a sh:NodeShape ; sh:node <urn:loop> .

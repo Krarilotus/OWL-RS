@@ -166,9 +166,8 @@ fn a_sign_before_digits_makes_a_literal() {
 #[test]
 fn the_same_text_gives_the_same_algebra() {
     let text = "SELECT ?s (COUNT(*) AS ?n) { ?s <http://e/p> [ <http://e/q> (1 2) ] } GROUP BY ?s";
+    // Its generated names are numbered from the start of each parse.
     assert_eq!(parse(text), parse(text));
-    // The generated names are numbered, not random.
-    assert!(format!("{:?}", parse(text)).contains("__agg"));
 }
 
 #[test]
@@ -493,6 +492,57 @@ fn round_trip(query: &Query) -> Query {
         .unwrap_or_else(|e| panic!("{text}: {e}"))
 }
 
+/// Spec: SPARQL 1.1 §19.8: `UnaryExpression ::= '!' PrimaryExpression | '+' PrimaryExpression |
+/// '-' PrimaryExpression | PrimaryExpression`, so a sign after a sign needs brackets. A query of
+/// SPARQL 1.1 is written as one, with the same algebra.
+#[test]
+fn a_sign_after_a_sign_is_written_as_sparql_1_1_has_it() {
+    let sparql_11 = SparqlParser::new().with_sparql_12(false);
+    for condition in [
+        "!(!true)",
+        "!(!BOUND(?o))",
+        "!(!(!?o))",
+        "!(!(?o = 1))",
+        "!(!(?o != 1))",
+        "!(!(?o IN (1, 2)))",
+        "!(?o NOT IN (1, 2))",
+        "!(!EXISTS { ?o ?q ?r })",
+        "!NOT EXISTS { ?o ?q ?r }",
+        "!(-(-?o))",
+        "!(+(!?o))",
+        "-(!(!?o)) < -1",
+        "(!(!?o)) = (!?s)",
+    ] {
+        for text in [
+            format!("SELECT * {{ ?s ?p ?o FILTER({condition}) }}"),
+            format!("SELECT (({condition}) AS ?x) {{ ?s ?p ?o }}"),
+        ] {
+            let query = sparql_11.parse_query(&text).unwrap();
+            let written = query.to_string();
+            let again = sparql_11.parse_query(&written);
+            assert_eq!(again.as_ref(), Ok(&query), "{text}\nwritten: {written}");
+        }
+    }
+}
+
+/// Spec: written and parsed again, a query keeps its basic graph patterns apart, whatever
+/// element ends the text before one (a path, a filter, an optional part, a group).
+#[test]
+fn the_writer_keeps_basic_graph_patterns_apart() {
+    for text in [
+        "SELECT * WHERE { { ?x <urn:p> ?w . ?u <urn:q>+ ?v } { ?a <urn:p> ?w } }",
+        "SELECT * WHERE { { ?u <urn:q>+ ?v } { ?a <urn:p> ?w } }",
+        "SELECT * WHERE { { ?x <urn:p> ?w } { ?a <urn:p> ?w } }",
+        "SELECT * WHERE { ?x <urn:p> ?w . ?u <urn:q>* ?v FILTER(true) ?a <urn:p> ?w }",
+        "SELECT * WHERE { { ?x <urn:p> ?w FILTER(true) } { ?a <urn:p> ?w } }",
+        "SELECT * WHERE { ?u <urn:q>+ ?v OPTIONAL { ?a <urn:p> ?w } ?b <urn:p> ?c }",
+        "SELECT * WHERE { { ?u <urn:q>+ ?v } UNION { ?a <urn:p> ?w } ?b <urn:p> ?c }",
+    ] {
+        let query = SparqlParser::new().parse_query(text).unwrap();
+        assert_eq!(round_trip(&query), query, "{text}\nwritten: {query}");
+    }
+}
+
 fn bgp(s: &str) -> GraphPattern {
     GraphPattern::Bgp {
         patterns: vec![TriplePattern::new(
@@ -701,6 +751,55 @@ fn a_blank_node_spans_a_filter_before_a_path() {
     assert_eq!(again, printed);
 }
 
+/// Spec: SPARQL 1.1 §18.2.2.5: adjacent triples are one basic graph pattern, and a path ends it. The
+/// standard doesn't say where the triples of a `[ … ]` stand among the others (§4.1.4). Here what the
+/// brackets hold up to their last path stands before their statement's own triples, in the order it
+/// is written; the rest directly before its triple, the subject's before the object's.
+#[test]
+fn a_path_in_brackets_parts_no_property_list() {
+    /// Its basic graph patterns, each by its predicates, and its paths.
+    fn parts(pattern: &GraphPattern) -> String {
+        match pattern {
+            GraphPattern::Project { inner, .. } => parts(inner),
+            GraphPattern::Join { inputs } => {
+                inputs.iter().map(parts).collect::<Vec<_>>().join(", ")
+            }
+            GraphPattern::Bgp { patterns } => {
+                let names = patterns.iter().map(|t| t.predicate.to_string());
+                names.collect::<Vec<_>>().join(" ")
+            }
+            GraphPattern::Path { path, .. } => path.to_string(),
+            other => panic!("{other:?}"),
+        }
+    }
+    let wrong: Vec<String> = [
+        ("?s :a 1 ; :b [ :p+ :x ] ; :c 2", "(:p)+, :a :b :c"),
+        (
+            "?s :a [ :p+ [ :q+ :x ] ] ; :b [ :r+ :y ] , [ :t+ :z ]",
+            "(:q)+, (:p)+, (:r)+, (:t)+, :a :b :b",
+        ),
+        ("?s :a [ :p+ :x ; :d 1 ] ; :c 2", "(:p)+, :d :a :c"),
+        (
+            "[ :p+ :x ; :d 1 ] :a/:b ?y ; :c [ :q+ :z ]",
+            "(:p)+, (:q)+, :d :a :b :c",
+        ),
+        ("[ :p+ :x ; :d 1 ] ^(:a/:b) ?y", "(:p)+, :a :d :b"),
+        ("?s :a 1 ; :p+ :x ; :b [ :q+ :y ]", "(:q)+, :a, (:p)+, :b"),
+        ("?s :a 1 . ?s :c 2 ; :b [ :p+ :x ]", ":a, (:p)+, :c :b"),
+        ("[ :d 1 ] ^:a [ :e 2 ]", ":d :e :a"),
+    ]
+    .into_iter()
+    .filter_map(|(text, want)| {
+        let query = parse(&format!("PREFIX : <urn:> SELECT * {{ {text} }}"));
+        let got = parts(query.pattern())
+            .replace("<urn:", ":")
+            .replace('>', "");
+        (got != want).then(|| format!("{text}: {got}"))
+    })
+    .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A path variable (SHACL's `$PATH`) reads as its path in the predicate position, as the
 /// path written there would (a sequence through fresh blank nodes), and nowhere else: a
 /// literal, a comment and a longer name keep their text.
@@ -721,4 +820,78 @@ fn a_path_variable_reads_as_its_path_only_as_a_predicate() {
         .unwrap();
     let written = parse("SELECT * { ?s <http://e/p>/^<http://e/q> ?o . ?o ?PATHX \"$PATH\" }");
     assert_eq!(substituted, written);
+}
+
+/// Spec: SPARQL 1.1 §5.1 and §5.1.1: a FILTER doesn't end a basic graph pattern, so a blank
+/// node label may stand on both sides of one that holds a group too (`EXISTS`). The group
+/// inside is another pattern: the label may not stand there as well.
+#[test]
+fn a_blank_node_label_spans_a_filter_with_a_group_inside() {
+    let spanning = |filter: &str| format!("SELECT * {{ _:b <urn:p> ?x {filter} _:b <urn:q> ?y }}");
+    let refused: Vec<String> = [
+        "FILTER(?x > 1)",
+        "FILTER EXISTS { ?x <urn:r> ?z }",
+        "FILTER NOT EXISTS { ?x <urn:r> ?z }",
+        "FILTER(?x > 1 && EXISTS { ?x <urn:r> ?z })",
+    ]
+    .into_iter()
+    .filter_map(|filter| {
+        let error = SparqlParser::new().parse_query(&spanning(filter)).err()?;
+        Some(format!("{filter}: {error}"))
+    })
+    .collect();
+    assert!(refused.is_empty(), "{refused:#?}");
+    let inside = "SELECT * { _:b <urn:p> ?x FILTER EXISTS { _:b <urn:q> ?y } }";
+    assert!(SparqlParser::new().parse_query(inside).is_err(), "{inside}");
+}
+
+/// Spec: ADR-0012: the limit counts what nests, and groups side by side are one join, no
+/// level of their own: two of them parse where one group of their triples does. At the default
+/// limit, 126 `OPTIONAL`s after them (a level each) fit with the projection and the triples;
+/// one more doesn't.
+#[test]
+fn groups_side_by_side_add_no_nesting_level() {
+    let parses = |limit: usize, text: String| {
+        std::thread::Builder::new()
+            .stack_size(4 << 20)
+            .spawn(move || {
+                SparqlParser::new()
+                    .with_max_nesting(limit)
+                    .parse_query(&text)
+                    .map(|_| ())
+                    .map_err(|e| e.message().to_owned())
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    let limit = nrese_sparql_syntax::DEFAULT_MAX_NESTING;
+    let groups = "{ ?s ?p ?o } { ?s ?q ?x }";
+    let optionals = |first: &str, n: usize| {
+        let optional = "OPTIONAL { ?s <urn:p> ?y } ".repeat(n);
+        format!("SELECT * {{ {first} {optional} }}")
+    };
+    let refused: Vec<String> = [
+        (
+            "one group of two triples",
+            limit,
+            optionals("{ ?s ?p ?o . ?s ?q ?x }", limit - 2),
+        ),
+        (
+            "two groups at the least limit",
+            2,
+            format!("SELECT * {{ {groups} }}"),
+        ),
+        (
+            "two groups at the default limit",
+            limit,
+            optionals(groups, limit - 2),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, limit, text)| Some(format!("{name}: {}", parses(limit, text).err()?)))
+    .collect();
+    assert!(refused.is_empty(), "{refused:#?}");
+    let past = parses(limit, optionals(groups, limit - 1)).unwrap_err();
+    assert!(past.contains("nested deeper"), "{past}");
 }

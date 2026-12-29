@@ -119,7 +119,9 @@ pub(crate) fn save(
     fingerprint: u64,
     body: impl FnOnce(&mut Writer<BufWriter<File>>) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
+    if !dir.is_dir() {
+        crate::durability::place::create_last_levels(dir, 1)?;
+    }
     let temporary = dir.join(format!("{name}.index.tmp"));
     let file = File::create(&temporary)?;
     let mut writer = Writer {

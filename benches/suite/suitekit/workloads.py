@@ -12,7 +12,6 @@ Workloads without a definition here are planned: the driver skips them and says 
 """
 from __future__ import annotations
 
-import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -168,12 +167,12 @@ def geographica2(root: Path, tier: str, settings: dict) -> Plan:
     """Geographica 2: GeoSPARQL on the real-world sets in their named graphs (the micro and
     most macro queries), New York's streets (geocoding), the generated set and a 10 M
     slice of the scalability set (benches/breadth/geographica2)."""
-    files = {"real": "real.nq", "census": "census.nt", "synthetic": "synthetic.nt",
+    files = {"real": "real-nocrs.nq", "census": "census.nt", "synthetic": "synthetic.nt",
              "scalability": "scalability-10m.nt"}
     plan = Plan("geographica2", tier, inputs=[f"/data/geographica2/{files.get(tier, tier)}"],
                 queries=root / "benches/breadth/geographica2/queries" / tier, services=["geosparql"],
                 prepare=["bash", "benches/breadth/geographica2/prepare.sh"],
-                note="answer counts cross-checked between systems; queries as published (Strabon's dialect included)")
+                note="answer counts cross-checked between systems; data and queries in GeoSPARQL's own form (benches/breadth/README.md)")
     if tier not in files:
         plan.unavailable = f"no tier {tier}: {', '.join(files)}"
     return plan
@@ -187,31 +186,11 @@ W3C_DATA = ["bash", "scripts/fetch-w3c-tests.sh"]
 SHOW = ["--", "--nocapture"]
 
 
-def w3c_sparql(root: Path, tier: str, settings: dict) -> Plan:
-    return Plan("w3c-sparql11", tier, kind="kit", systems={"nrese"}, prepare=W3C_DATA,
-                command=["bash", "scripts/cargo-guarded.sh", "test", "--locked", "-p", "nrese-sparql",
-                         "--test", "w3c_sparql11", *SHOW],
-                note="the other systems' results are cited from their reports")
-
-
-def w3c_shacl(root: Path, tier: str, settings: dict) -> Plan:
-    return Plan("w3c-shacl", tier, kind="kit", systems={"nrese"}, prepare=W3C_DATA,
-                command=["bash", "scripts/cargo-guarded.sh", "test", "--locked", "-p", "nrese-shacl",
-                         "--test", "w3c_shacl", *SHOW])
-
-
-def w3c_owl2_rl(root: Path, tier: str, settings: dict) -> Plan:
-    return Plan("w3c-owl2-rl", tier, kind="kit", systems={"nrese"}, prepare=W3C_DATA,
-                command=["bash", "scripts/cargo-guarded.sh", "test", "--locked", "-p", "nrese-store",
-                         "--test", "w3c_owl2_rl", *SHOW],
-                note="the test cases come from scripts/fetch-w3c-tests.sh")
-
-
-def geosparql(root: Path, tier: str, settings: dict) -> Plan:
-    return Plan("geosparql", tier, kind="kit", systems={"nrese"}, prepare=W3C_DATA,
-                command=["bash", "scripts/cargo-guarded.sh", "test", "--locked", "-p", "nrese-sparql",
-                         "--test", "geosparql_compliance", *SHOW],
-                note="the compliance benchmark; the data comes from scripts/fetch-w3c-tests.sh")
+def conformance(workload: str, crate: str, test: str, note: str = ""):
+    def plan(root: Path, tier: str, settings: dict) -> Plan:
+        return Plan(workload, tier, kind="kit", systems={"nrese"}, prepare=W3C_DATA, note=note,
+                    command=["bash", "scripts/cargo-guarded.sh", "test", "--locked", "-p", crate, "--test", test, *SHOW])
+    return plan
 
 
 def write_scaling(root: Path, tier: str, settings: dict) -> Plan:
@@ -220,7 +199,7 @@ def write_scaling(root: Path, tier: str, settings: dict) -> Plan:
 
 
 def clients(root: Path, tier: str, settings: dict) -> Plan:
-    return Plan("clients", tier, kind="kit", systems={"nrese"},
+    return Plan("clients", tier, kind="kit", systems=set(),
                 unavailable="needs the ResearchSpace stack (ops/researchspace) and a data-modelling application: "
                             "run scripts/smoke-researchspace.sh and scripts/smoke-module-export.sh by hand")
 
@@ -231,13 +210,14 @@ def fast_data_name(spec: str) -> str:
     if spec.startswith("volume:"):
         return spec[len("volume:"):]
     kind, *params = spec.split()
-    # The multi-graph kinds write N-Quads (perf_lab generate geo4, social4, support-stress),
-    # `turtle` writes Turtle.
-    suffix = ".nq" if kind in QUAD_KINDS else ".ttl" if kind == "turtle" else ".nt"
+    # The multi-graph kinds write N-Quads (perf_lab generate geo4, listed, social4, support-stress),
+    # `turtle` and `entities-turtle` Turtle.
+    suffix = ".nq" if kind in QUAD_KINDS else ".ttl" if kind in TURTLE_KINDS else ".nt"
     return "-".join([kind, *[p.replace("=", "") for p in params]]) + suffix
 
 
-QUAD_KINDS = ("geo4", "social4", "support-stress")
+QUAD_KINDS = ("geo4", "listed", "social4", "support-stress")
+TURTLE_KINDS = ("turtle", "entities-turtle")
 
 
 # A fast case's semantics as the suite's regime; the others have no runner in the suite.
@@ -276,7 +256,7 @@ def fast(root: Path, tier: str, settings: dict) -> Plan:
     if queries == "@cache-log":
         plan.replay = True
     if settings.get("FAST_QUERIES"):
-        # Several cases on the same data in one run: their queries merged (compete.py).
+        # A generated or printed query set (compete.py).
         plan.queries = Path(settings["FAST_QUERIES"])
     plan.answers = fast_answers(case, semantics, settings)
     args = case.get("args", [])
@@ -286,13 +266,18 @@ def fast(root: Path, tier: str, settings: dict) -> Plan:
     return plan
 
 
+# Names under which systems read different axioms: what NRESE's rules reach there is a check of NRESE, and a system whose
+# own rules find more is right. RDFS and OWL 2 RL are fixed by W3C's tables.
+OWN_RULES = {"owl-horst", "owl2-ql"}
+
+
 def fast_answers(case: dict, semantics: str, settings: dict) -> dict[str, dict]:
     """A fast case's checks of single query answers (`q.NAME.value`, `q.NAME.rows`) as known
     answers, where they hold for the comparator: under the case's own semantics, or on NRESE's
-    closure of it. `expect.KEY` is the generator's answer, read from the file FAST_EXPECT names
+    closure of it, but not for a system's own rules of a name in OWN_RULES. `expect.KEY` is the generator's answer, read from the file FAST_EXPECT names
     (compete.py writes it); without that file those checks are left out."""
     import json
-    if semantics != "closure" and FAST_REGIMES.get(semantics) != FAST_REGIMES.get(case["semantics"], case["semantics"]):
+    if semantics in OWN_RULES or semantics != "closure" and FAST_REGIMES.get(semantics) != FAST_REGIMES.get(case["semantics"], case["semantics"]):
         return {}
     expect = {}
     if settings.get("FAST_EXPECT"):
@@ -352,10 +337,13 @@ DEFINITIONS = {
     "basics-mix": (basics, ["olympics"]),
     "starbench": (starbench, ["bkr"]),
     "geographica2": (geographica2, ["real"]),
-    "w3c-sparql11": (w3c_sparql, ["-"]),
-    "w3c-shacl": (w3c_shacl, ["-"]),
-    "w3c-owl2-rl": (w3c_owl2_rl, ["-"]),
-    "geosparql": (geosparql, ["compliance"]),
+    "w3c-sparql11": (conformance("w3c-sparql11", "nrese-sparql", "w3c_sparql11",
+                                 "the other systems' results are cited from their reports"), ["-"]),
+    "w3c-shacl": (conformance("w3c-shacl", "nrese-shacl", "w3c_shacl"), ["-"]),
+    "w3c-owl2-rl": (conformance("w3c-owl2-rl", "nrese-store", "w3c_owl2_rl",
+                                "the test cases come from scripts/fetch-w3c-tests.sh"), ["-"]),
+    "geosparql": (conformance("geosparql", "nrese-sparql", "geosparql_compliance",
+                              "the compliance benchmark; the data comes from scripts/fetch-w3c-tests.sh"), ["compliance"]),
     "write-scaling": (write_scaling, ["1m"]),
     "clients": (clients, ["-"]),
     "fast": (fast, []),

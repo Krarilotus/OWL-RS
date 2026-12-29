@@ -1,9 +1,11 @@
 //! The support graph sets and the closure that decides what their cap left open, when the
 //! rules change (`Supports::use_rules`) between a read's steps.
 
-use nrese_sparql::ReadView;
+use nrese_engine::Transaction;
+use nrese_sparql::{GraphPatterns, ReadView};
 
 use super::*;
+use crate::order_of_names_tests::{in_reverse, name};
 
 const EX: &str = "http://example.com/";
 
@@ -67,8 +69,11 @@ fn a_rule_change_during_a_read_leaves_it_its_rules_and_keeps_nothing_of_it() {
         cancellation: None,
     };
     let access = Arc::new(GraphAccess {
-        graphs: vec![format!("{EX}g16")],
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: vec![format!("{EX}g16")],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..GraphAccess::default()
@@ -104,7 +109,7 @@ fn a_rule_change_during_a_read_leaves_it_its_rules_and_keeps_nothing_of_it() {
     );
 }
 
-/// Spec: an update's `WHERE` reads what its requester's queries read ([`Reading`], PR #50),
+/// Spec: an update's `WHERE` reads what its requester's queries read ([`crate::scopes::resolve`], PR #50),
 /// under the update's cancellation. Its read
 /// source, cancelled while it makes the requester's view, fails as cancelled and keeps
 /// nothing; a requester of every graph reads the data as stored, and has none.
@@ -116,8 +121,11 @@ fn an_updates_read_source_stops_with_its_cancellation() {
     let context = store.update_context(store.envelope(None), &cancelled);
     let reader = crate::Requester::new(
         crate::ReadScope::Graphs(Arc::new(GraphAccess {
-            graphs: vec![format!("{EX}g16")],
-            default_graph: true,
+            patterns: GraphPatterns {
+                graphs: vec![format!("{EX}g16")],
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
             inferred: true,
             inferred_by_support: true,
             ..GraphAccess::default()
@@ -166,7 +174,7 @@ impl Seeded {
 fn asserted(view: &impl ReadView, access: &GraphAccess, fact: Triple) -> Asserted {
     let mut found = Asserted::Nowhere;
     for quad in view.quads_for_pattern_in(ReadModel::Asserted, &pattern(fact, GraphSelector::Any)) {
-        if access.allows_id(view, quad.graph) {
+        if access.patterns.allows_id(view, quad.graph) {
             return Asserted::InReach;
         }
         found = Asserted::OutOfReach;
@@ -174,11 +182,15 @@ fn asserted(view: &impl ReadView, access: &GraphAccess, fact: Triple) -> Asserte
     found
 }
 
-/// The spec of a pending read (D5; what `Reading::pending` gathered before it was delta-sized):
+/// The spec of a pending read (D5; what `Layer::pending` gathered before it was delta-sized):
 /// the pending snapshot, its inferred statements those of the reader's view of the base the
 /// changes leave: a base-inferred one while the transaction still holds it as inferred, one the
 /// view adds while no change asserts it where the reader reads it. Every statement scanned.
-fn gathered(reading: &Reading, tx: &Transaction<'_>) -> Snapshot {
+fn gathered(
+    reading: &crate::scopes::Layer,
+    access: &GraphAccess,
+    tx: &Transaction<'_>,
+) -> Snapshot {
     if tx.pending() == (0, 0) && tx.inferred_pending() == (0, 0) {
         return reading.committed(tx.base()).unwrap();
     }
@@ -191,7 +203,7 @@ fn gathered(reading: &Reading, tx: &Transaction<'_>) -> Snapshot {
         .filter(
             |quad| match tx.base().contains_in(ReadModel::Inferred, quad) {
                 true => tx.contains_in(ReadModel::Inferred, quad),
-                false => asserted(tx, &reading.access, triple(*quad)) != Asserted::InReach,
+                false => asserted(tx, access, triple(*quad)) != Asserted::InReach,
             },
         )
         .collect();
@@ -218,6 +230,15 @@ fn statements(snapshot: &Snapshot) -> [Vec<EncodedQuad>; 2] {
     })
 }
 
+/// A snapshot's asserted and inferred statements ([`statements`]) by value.
+fn by_value(snapshot: &Snapshot) -> [std::collections::BTreeSet<String>; 2] {
+    statements(snapshot).map(|quads| {
+        (quads.into_iter())
+            .map(|quad| snapshot.decode_quad(quad).unwrap().to_string())
+            .collect()
+    })
+}
+
 /// Spec (PR #50): a pending read costs its delta, and reads exactly what the
 /// gathering read (`gathered`), by support and seeing every inference. Seeded stores of 10 to 90
 /// subjects typed in a class chain (`C0 ⊑ … ⊑ C4`, in the default graph) across five graphs,
@@ -225,7 +246,8 @@ fn statements(snapshot: &Snapshot) -> [Vec<EncodedQuad>; 2] {
 /// the view adds them). Each store gets three rounds of changes, checked after each (a request's
 /// later operations): inserts and deletes of memberships in every graph and the default graph,
 /// among them base-inferred statements asserted now, view-added ones asserted where the reader
-/// reads, and deletions; each kind must occur.
+/// reads, and deletions; each kind must occur. A second store, given a second order of the
+/// fresh names, reads its own gathered one too, and both stores read the same.
 #[test]
 fn a_pending_read_is_the_gathered_one() {
     use nrese_rdf::{GraphName, NamedNode, Quad};
@@ -263,16 +285,17 @@ fn a_pending_read_is_the_gathered_one() {
                 data.push(member(s, 3 + rng.below(2), 3 + rng.below(3)));
             }
         }
-        let schema: String = (0..4)
+        let schema: Vec<Quad> = (0..4)
             .map(|c| {
-                format!(
-                    "<urn:t:C{c}> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:t:C{}> . ",
-                    c + 1
+                Quad::new(
+                    iri(format!("C{c}")),
+                    NamedNode::new_unchecked("http://www.w3.org/2000/01/rdf-schema#subClassOf"),
+                    iri(format!("C{}", c + 1)),
+                    GraphName::DefaultGraph,
                 )
             })
             .collect();
-        let quads: String = data
-            .iter()
+        let quads: String = (schema.iter().chain(&data))
             .map(|q| {
                 let triple = format!("{} {} {}", q.subject, q.predicate, q.object);
                 match &q.graph_name {
@@ -281,35 +304,46 @@ fn a_pending_read_is_the_gathered_one() {
                 }
             })
             .collect();
-        let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
-        let reasoner =
-            nrese_reasoner::ReasonerService::new(nrese_reasoner::ReasonerConfig::default());
-        crate::MutationPipeline::new(Arc::new(store.clone()), Arc::new(reasoner))
-            .execute_update(&crate::SparqlUpdateRequest::new(format!(
-                "INSERT DATA {{ {schema} {quads} }}"
-            )))
-            .unwrap();
-        store
-            .rematerialise(nrese_reasoner::rulesets::Ruleset::Owl2Rl)
-            .unwrap();
-        store.use_reasoning_rules(Some(nrese_reasoner::rulesets::Ruleset::Owl2Rl.into()));
+        let reversed = in_reverse(schema.iter().chain(&data));
+        let [store, other] = [&[][..], &reversed].map(|first| {
+            let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+            name(&store, first);
+            let reasoner =
+                nrese_reasoner::ReasonerService::new(nrese_reasoner::ReasonerConfig::default());
+            crate::MutationPipeline::new(Arc::new(store.clone()), Arc::new(reasoner))
+                .execute_update(&crate::SparqlUpdateRequest::new(format!(
+                    "INSERT DATA {{ {quads} }}"
+                )))
+                .unwrap();
+            store
+                .rematerialise(nrese_reasoner::rulesets::Ruleset::Owl2Rl)
+                .unwrap();
+            store.use_reasoning_rules(Some(nrese_reasoner::rulesets::Ruleset::Owl2Rl.into()));
+            store
+        });
         let access = Arc::new(GraphAccess {
-            graphs: (1..=reach).map(|g| format!("urn:t:g{g}")).collect(),
-            default_graph: true,
+            patterns: GraphPatterns {
+                graphs: (1..=reach).map(|g| format!("urn:t:g{g}")).collect(),
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
             inferred: true,
             inferred_by_support: seed % 2 == 0,
             ..GraphAccess::default()
         });
-        let reading = Reading::of(
-            store.supports(),
-            store.support_compilation(),
-            &crate::ReadScope::Graphs(Arc::clone(&access)),
-            &store.envelope(None),
-            None,
-        )
-        .1
-        .unwrap();
+        let rights = crate::ReadScope::Graphs(Arc::clone(&access));
+        let [reading, other_reading] = [&store, &other].map(|store| {
+            let memory = store.envelope(None);
+            let means = || crate::scopes::Means {
+                supports: store.supports(),
+                compilation: store.support_compilation(),
+                memory: &memory,
+                cancellation: None,
+            };
+            crate::scopes::resolve(means, &rights, None).layer.unwrap()
+        });
         let mut tx = store.engine().transaction();
+        let mut other_tx = other.engine().transaction();
         let view = reading.committed(tx.base()).unwrap();
         // Dictionary 3.0: a view showing facts its published base doesn't
         // infer (asserted out of the reader's reach) is an addition and unpublished; one
@@ -329,6 +363,7 @@ fn a_pending_read_is_the_gathered_one() {
                 if rng.below(4) == 0 && !data.is_empty() {
                     let gone = data.swap_remove(rng.below(data.len() as u64) as usize);
                     deleted += usize::from(tx.remove(gone.as_ref()));
+                    other_tx.remove(gone.as_ref());
                     continue;
                 }
                 let quad = member(rng.below(subjects), rng.below(5), rng.below(6));
@@ -343,22 +378,28 @@ fn a_pending_read_is_the_gathered_one() {
                 })() {
                     let in_view = view.contains_in(ReadModel::Inferred, &fact);
                     let of_base = tx.base().contains_in(ReadModel::Inferred, &fact);
-                    let readable = access.allows_graph(&quad.graph_name);
+                    let readable = access.patterns.allows_graph(&quad.graph_name);
                     base_inferred +=
                         usize::from(in_view && of_base && quad.graph_name.is_default_graph());
                     view_added += usize::from(in_view && !of_base && readable);
                 }
                 tx.insert(quad.as_ref());
+                other_tx.insert(quad.as_ref());
                 data.push(quad);
             }
+            let read = |reading: &crate::scopes::Layer, tx: &Transaction<'_>, order: &str| {
+                let pending = reading.pending(tx, &Arc::new(Budget::unlimited())).unwrap();
+                assert_eq!(
+                    statements(&pending),
+                    statements(&gathered(reading, &access, tx)),
+                    "seed {seed}, round {round}, {order} order of names"
+                );
+                by_value(&pending)
+            };
             assert_eq!(
-                statements(
-                    &reading
-                        .pending(&tx, &Arc::new(Budget::unlimited()))
-                        .unwrap()
-                ),
-                statements(&gathered(&reading, &tx)),
-                "seed {seed}, round {round}"
+                read(&reading, &tx, "first"),
+                read(&other_reading, &other_tx, "second"),
+                "seed {seed}, round {round}, across the orders of names"
             );
         }
     }
@@ -521,8 +562,11 @@ fn a_restricted_view_s_changes_are_counted_as_they_are_read() {
         "{changed} facts changed: the sets weren't updated"
     );
     let access = GraphAccess {
-        graphs: vec![format!("{EX}g16")],
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: vec![format!("{EX}g16")],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..GraphAccess::default()
@@ -651,8 +695,11 @@ fn hold(
 /// A reader of `graph` who sees what its graphs support (`by_support`), or every inference.
 fn reader_of(graph: &str, by_support: bool) -> Arc<GraphAccess> {
     Arc::new(GraphAccess {
-        graphs: vec![format!("{EX}{graph}")],
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: vec![format!("{EX}{graph}")],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: by_support,
         ..GraphAccess::default()

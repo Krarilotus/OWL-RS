@@ -22,8 +22,8 @@ Systems without SPARQL (Nemo, the owlrl oracle) have their closure answered by O
 
 The start commands are those of the kits (benches/competitors/scorecard.sh,
 benches/reasoning/reasoning-scorecard.sh, benches/integration/run.sh). What no kit has run
-yet is marked UNVERIFIED: the first run with a licence confirms it (RDFox; GraphDB with a
-ruleset; AnzoGraph through the suite).
+yet is marked UNVERIFIED: the first run with a licence confirms it (GraphDB with a ruleset;
+AnzoGraph through the suite).
 """
 from __future__ import annotations
 
@@ -31,18 +31,17 @@ import hashlib
 import json
 import os
 import re
-import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import hosts, ns
 from .manifest import docker_memory_bytes
-from .runtime import DockerRuntime, Measured, Mount, Runtime, Server, Spec, memory_now, slice_limit_mib
+from .runtime import ROOT, DockerRuntime, Measured, Mount, Runtime, Server, Spec, memory_now, slice_limit_mib
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
@@ -71,18 +70,6 @@ def images_for(adapter, root: Path) -> list[str]:
     return [*adapter.images(ctx), *(image for image, _ in adapter.builds())]
 
 
-def target_mount(kind: str) -> str:
-    """A build's /target: a directory of prebuilt binaries the job names (NRESE_TARGET_VOLUME,
-    an absolute path), else this checkout's own volume. A volume name from outside is refused:
-    another job's name would be its build to time and its volume to remove."""
-    given = os.environ.get("NRESE_TARGET_VOLUME", "")
-    if given and kind == "target":
-        if not os.path.isabs(given):
-            raise SystemExit(f"NRESE_TARGET_VOLUME={given}: a directory of binaries (absolute), not a volume name")
-        return given
-    return ns.name(kind, Path(__file__).resolve().parents[3])
-
-
 @dataclass
 class Context:
     runtime: Runtime
@@ -100,6 +87,9 @@ class Context:
     # The services the workload needs beyond SPARQL (`geosparql`, `fulltext`): an adapter
     # configures its own index for each, as its documentation recommends for the workload.
     services: tuple[str, ...] = ()
+    # The most clients the workload's queries come from at once (Plan.clients): a server is given the threads
+    # its documentation recommends for them.
+    clients: int = 0
 
     @property
     def dry(self) -> bool:
@@ -163,6 +153,11 @@ class Context:
         if ceiling is not None:
             cap = min(cap or ceiling, ceiling)
         return f"{cap}m" if cap else None
+
+    def within(self, share: float, most: int) -> str:
+        """A system's own memory setting inside its container: `share` of the container's memory in whole GB, at most
+        `most`; `most` itself in an uncapped one."""
+        return f"{most if not self.memory else max(1, min(most, int(docker_mib(self.memory) / 1024 * share)))}G"
 
 
 def docker_mib(setting: str) -> int:
@@ -301,11 +296,13 @@ def wait_ready(ctx: Context, endpoint: Endpoint, timeout_s: float) -> bool:
 
 
 def count_all(ctx: Context, endpoint: Endpoint) -> tuple[int | None, float, str]:
-    """Every statement the endpoint answers with (asserted and inferred): count, ms, error."""
+    """Every statement the endpoint answers with (asserted and inferred): count, ms, error. Of a store whose data went
+    into a graph of its own (Virtuoso, whose other graphs are its system's), those of that graph."""
     if ctx.dry:
         return None, 0.0, ""
     started = time.monotonic()
-    status, body = post(endpoint.query, {"query": "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }"},
+    graph = f"FROM <{endpoint.write_graph}> " if endpoint.write_graph else ""
+    status, body = post(endpoint.query, {"query": f"SELECT (COUNT(*) AS ?n) {graph}WHERE {{ ?s ?p ?o }}"},
                         timeout=ctx.timeout_s)
     ms = (time.monotonic() - started) * 1000
     if status == 0:
@@ -389,6 +386,12 @@ class Adapter:
     def serve(self, ctx: Context, store: str, regime: str) -> Endpoint:
         raise NotImplementedError
 
+    def after_load(self, ctx: Context, what: str, spec: Spec) -> str:
+        """A step the system's documentation runs once the data is loaded, timed apart from the load: what the
+        load's note says of it."""
+        done = ctx.runtime.run(spec, ctx.logs / f"{what.split()[-1]}.log", ctx.timeout_s)
+        return f"{what} after it, {done.ms:.0f} ms{'' if done.ok else ', FAILED'}, not in this time"
+
     def start(self, ctx: Context, spec: Spec, endpoint: Endpoint, timeout_s: float | None = None) -> Endpoint:
         """Starts a server and waits until its endpoint answers; sets restart_ms."""
         started = time.monotonic()
@@ -428,7 +431,7 @@ class Nrese(Adapter):
     runtimes = {"docker", "apptainer", "rootfs", "process"}
     # The Docker build's output, mounted at /target: this checkout's own volume (ns.py), or a
     # directory of prebuilt binaries a job names (NRESE_TARGET_VOLUME, an absolute path).
-    target_volume = target_mount("target")
+    target_volume = ns.target_mount(ns.name("target", ROOT))
     bin_setting = "NRESE_BIN"
 
     def source(self, ctx: Context) -> Path:
@@ -481,7 +484,8 @@ class Nrese(Adapter):
         return Step(measured,
                     asserted=last_int(r"bulk load complete.*?inserted=(\d+)", text),
                     inferred=last_int(r"inferred stack rematerialised.*?inferred=(\d+)", text),
-                    note="reasoning included in the load" if regime != "none" else "")
+                    note="load time: container start, parsing, the indexes, a synced checkpoint, the planner's statistics" +
+                    (", the reasoning" if regime != "none" else ""))
 
     def serve(self, ctx, store, regime):
         port = ctx.listen(8080)
@@ -551,7 +555,7 @@ class NreseOxigraph(Nrese):
     baseline/pre-oxigraph-migration`) or wherever NRESE_OXIGRAPH_SRC points."""
 
     key = "nrese-oxigraph"
-    target_volume = target_mount("oxigraph-target")
+    target_volume = ns.name("oxigraph-target", ROOT)
     bin_setting = "NRESE_OXIGRAPH_BIN"
 
     def source(self, ctx):
@@ -579,7 +583,7 @@ class Qlever(Adapter):
     result_cache = True
 
     def images(self, ctx):
-        return [ctx.setting("QLEVER_IMAGE", "adfreiburg/qlever:commit-0998359ab0")]
+        return [ctx.setting("QLEVER_IMAGE", "adfreiburg/qlever:0.7.0")]
 
     def load(self, ctx, store, inputs, regime):
         fmt = "nt" if all_ntriples(inputs) else "nq" if all(i.endswith(".nq") for i in inputs) else "ttl"
@@ -598,29 +602,31 @@ class Qlever(Adapter):
         # concatenated are one Turtle document.
         prefix = 'ulimit -Sn 500000 2>/dev/null || ulimit -Sn "$(ulimit -Hn)"; ' + prefix
         script = (prefix + 'cat "$@" | /qlever/qlever-index -i /index/idx -f /dev/stdin -F ' + fmt +
-                  ' -p true --stxxl-memory ' + ctx.setting("QLEVER_SORT_MEMORY", "8G") + extra)
+                  ' -p true --stxxl-memory ' + ctx.setting("QLEVER_SORT_MEMORY", ctx.within(1 / 2, 8)) + extra)
         spec = Spec(ctx.name("load"), self.images(ctx)[0], ["sh", "-c", script, "sh", *inputs], env,
                     mounts=ctx.mounts(Mount(store, "/index", readonly=False)), workdir="/index",
                     user="root", memory=ctx.memory)
-        return Step(ctx.runtime.run(spec, ctx.logs / "load.log", ctx.timeout_s))
+        return Step(ctx.runtime.run(spec, ctx.logs / "load.log", ctx.timeout_s),
+                    note="load time: container start, parsing, all six permutations, the pattern index")
 
     def serve(self, ctx, store, regime):
         port = ctx.listen(7001)
         # Cache off: `-k 0`, no entries (size caps alone would still keep every small
-        # result, such as a count, so a repeated run would be a cache hit). On: QLever's
-        # default cache.
+        # result, such as a count, so a repeated run would be a cache hit). On: bounded below.
         cache = ["-k", "0"] if ctx.cache == "off" else []
         # Queries answered at once (`-j`, --num-simultaneous-queries; QLever's own default
         # is 1): QLEVER_SIMULTANEOUS_QUERIES, 8 unless set (the concurrency case's defaults
         # track sets 1, its best-configuration track the core count).
         simultaneous = ctx.setting("QLEVER_SIMULTANEOUS_QUERIES", "8")
-        # The cache's size with the cache on (`-c`, CACHE_MAX_SIZE of a Qleverfile):
-        # QLEVER_CACHE_MAX_SIZE, else QLever's default.
-        if ctx.cache != "off" and ctx.setting("QLEVER_CACHE_MAX_SIZE"):
-            cache = ["-c", ctx.setting("QLEVER_CACHE_MAX_SIZE")]
+        # The memory of queries and cache together (`-m`, MEMORY_FOR_QUERIES of a Qleverfile) and, with the cache on,
+        # the cache's part of it (`-c`, CACHE_MAX_SIZE; both as `qlever-server --help` has them): QLEVER_MEMORY and
+        # QLEVER_CACHE_MAX_SIZE, else three quarters (at most 16 GB) and one quarter (at most all of `-m`) of the container's.
+        memory = ctx.setting("QLEVER_MEMORY", ctx.within(3 / 4, 16))
+        if ctx.cache != "off":
+            cache = ["-c", ctx.setting("QLEVER_CACHE_MAX_SIZE") or min(ctx.within(2 / 8, 30), memory, key=ns._bytes)]
         spec = Spec(ctx.name("serve"), self.images(ctx)[0],
                     ["/qlever/qlever-server", "-i", "/index/idx", "-p", str(port), "-n", "-j", simultaneous,
-                     "-m", ctx.setting("QLEVER_MEMORY", "16G"), *cache, "-s", f"{query_limit(ctx)}s"],
+                     "-m", memory, *cache, "-s", f"{query_limit(ctx)}s"],
                     mounts=ctx.mounts(Mount(store, "/index", readonly=False)), port=port,
                     workdir="/index", user="root", memory=ctx.memory)
         base = ctx.runtime.url(spec) + "/"
@@ -639,14 +645,20 @@ class Oxigraph(Adapter):
     key = "oxigraph"
 
     def images(self, ctx):
-        return [ctx.setting("OXIGRAPH_IMAGE", "ghcr.io/oxigraph/oxigraph:0.5.13")]
+        return [ctx.setting("OXIGRAPH_IMAGE", "ghcr.io/oxigraph/oxigraph:0.5.14")]
 
     def load(self, ctx, store, inputs, regime, log_name="load.log"):
         files = [a for i in inputs for a in ("--file", i)]
         spec = Spec(ctx.name("load"), self.images(ctx)[0], ["load", "--location", "/store", *files],
                     mounts=ctx.mounts(Mount(store, "/store", readonly=False)), entrypoint=True,
                     memory=ctx.memory)
-        return Step(ctx.runtime.run(spec, ctx.logs / log_name, ctx.timeout_s))
+        loaded = ctx.runtime.run(spec, ctx.logs / log_name, ctx.timeout_s)
+        note = "load time: container start, parsing, all indexes"
+        if loaded.ok:
+            # Its README: after the last load, to compact the database and refresh the optimizer's statistics.
+            note += "; " + self.after_load(ctx, "oxigraph optimize", replace(
+                spec, name=ctx.name("optimize"), command=["optimize", "--location", "/store"]))
+        return Step(loaded, note=note)
 
     def serve(self, ctx, store, regime):
         port = ctx.listen(7878)
@@ -671,10 +683,10 @@ class Jena(Adapter):
         return []
 
     def builds(self):
-        return [("nrese-bench/jena:6.2.0", "competitors/jena")]
+        return [("nrese-bench/jena:6.3.0", "competitors/jena")]
 
     def image(self, ctx):
-        return ctx.setting("JENA_IMAGE", "nrese-bench/jena:6.2.0")
+        return ctx.setting("JENA_IMAGE", "nrese-bench/jena:6.3.0")
 
     def in_memory(self, regime):
         return regime != "none"
@@ -682,8 +694,13 @@ class Jena(Adapter):
     def lazy(self, regime):
         return regime != "none"
 
+    def jvm(self, ctx):
+        # Jena follows a path (`+`, `*`) by recursion (PathEngineSPARQL.ALP_1): with the JVM's default stack one through
+        # 300 k nodes ended in a StackOverflowError, with this one it is answered. A stack takes the memory it uses.
+        return {"JVM_ARGS": f"-Xmx{ctx.heap} -Xss1g"}
+
     def load(self, ctx, store, inputs, regime):
-        env = {"JVM_ARGS": f"-Xmx{ctx.heap}"}
+        env = self.jvm(ctx)
         if regime == "none":
             # JENA_LOADER=xloader: tdb2.xloader, Jena's loader for large data (as Sparqloscope
             # loads DBLP); else tdb2.tdbloader's parallel loader.
@@ -692,7 +709,14 @@ class Jena(Adapter):
                        ["tdb2.tdbloader", "--loader=parallel", "--loc", "/store/db", *inputs])
             spec = Spec(ctx.name("load"), self.image(ctx), command, env,
                         ctx.mounts(Mount(store, "/store", readonly=False)), memory=ctx.memory)
-            return Step(ctx.runtime.run(spec, ctx.logs / "load.log", ctx.timeout_s))
+            loaded = ctx.runtime.run(spec, ctx.logs / "load.log", ctx.timeout_s)
+            note = "load time: container and JVM start, parsing, the node table, the triple indexes"
+            if loaded.ok and all_ntriples(inputs):
+                # Its optimizer page (https://jena.apache.org/documentation/tdb/optimizer.html): load, then tdbstats, its
+                # output moved into the database once whole. It reads the default graph, so not for quads.
+                note += "; " + self.after_load(ctx, "tdb2.tdbstats", replace(spec, name=ctx.name("stats"), command=[
+                    "sh", "-c", "tdb2.tdbstats --loc /store/db > /store/stats.opt && mv /store/stats.opt /store/db/Data-0001/"]))
+            return Step(loaded, note=note)
         # A rule reasoner over an in-memory model: Fuseki reads the data at start-up, the
         # rules run when the model is first asked (the count).
         reasoner = JENA_REASONERS[regime] or ctx.setting("JENA_OWL_REASONER", "OWLMicroFBRuleReasoner")
@@ -713,7 +737,8 @@ class Jena(Adapter):
 """, encoding="utf-8")
         self.endpoint = self.serve_config(ctx, env, store)
         return Step(Measured(self.endpoint.restart_ms or 0.0, None, 0),
-                    note=f"in memory, {reasoner}; the rules run at the first query (count)")
+                    note=f"load time: the server's start with the data read into memory, no rule run yet; {reasoner}, "
+                         "its rules run when it is first asked")
 
     def serve_config(self, ctx, env, store):
         port = ctx.listen(3030)
@@ -754,7 +779,7 @@ class Jena(Adapter):
 """, encoding="utf-8")
             command = ["fuseki-server", "--config=/work/fuseki.ttl", f"--port={port}", timeout]
         spec = Spec(ctx.name("serve"), self.image(ctx), command,
-                    {"JVM_ARGS": f"-Xmx{ctx.heap}"}, ctx.mounts(Mount(store, "/store", readonly=False)),
+                    self.jvm(ctx), ctx.mounts(Mount(store, "/store", readonly=False)),
                     port=port, memory=ctx.memory)
         base = ctx.runtime.url(spec)
         return self.start(ctx, spec, Endpoint(f"{base}/ds/query", f"{base}/ds/update"))
@@ -765,9 +790,7 @@ class Jena(Adapter):
 
 VIRTUOSO_ENV = {
     "DBA_PASSWORD": "bench",
-    "VIRT_PARAMETERS_DIRSALLOWED": "., /data, /rggs, /work, ../vad, /usr/share/proj",
-    "VIRT_PARAMETERS_NUMBEROFBUFFERS": "1360000",
-    "VIRT_PARAMETERS_MAXDIRTYBUFFERS": "1000000",
+    "VIRT_PARAMETERS_DIRSALLOWED": "., /data, /database, /rggs, /work, ../vad, /usr/share/proj",
     # Complete results: no row cap, no cost-based rejection.
     "VIRT_SPARQL_RESULTSETMAXROWS": "1000000000",
     "VIRT_SPARQL_MAXQUERYEXECUTIONTIME": "0",
@@ -775,8 +798,14 @@ VIRTUOSO_ENV = {
 }
 
 
+# NumberOfBuffers and MaxDirtyBuffers by memory in GB, its documentation's table
+# (https://docs.openlinksw.com/virtuoso/rdfperformancetuning/, 16.18).
+VIRTUOSO_BUFFERS = {2: (170000, 130000), 4: (340000, 250000), 8: (680000, 500000), 16: (1360000, 1000000),
+                    32: (2720000, 2000000), 48: (4000000, 3000000), 64: (5450000, 4000000)}
+
+
 class Virtuoso(Adapter):
-    """Loads through its running server: ld_dir, six loaders, checkpoint (start-up excluded)."""
+    """Loads through its running server: ld_dir, its loaders, checkpoint (start-up excluded)."""
 
     key = "virtuoso"
 
@@ -785,14 +814,22 @@ class Virtuoso(Adapter):
 
     def spec(self, ctx, name, store, port=None):
         env = dict(VIRTUOSO_ENV)
-        # Worker threads (ServerThreads; Virtuoso's default 10): VIRTUOSO_SERVER_THREADS,
-        # set by the concurrency case's tracks.
+        # Worker threads (ServerThreads; Virtuoso's default 10): VIRTUOSO_SERVER_THREADS, set by the
+        # concurrency case's defaults track. Else, for a workload with clients, its ini reference's
+        # (https://docs.openlinksw.com/virtuoso/ch-server/): an HTTP thread and a kept connection for each
+        # client, and the server's threads, which those are taken from, above them: 100 in most places.
         if ctx.setting("VIRTUOSO_SERVER_THREADS"):
             env["VIRT_PARAMETERS_SERVERTHREADS"] = ctx.setting("VIRTUOSO_SERVER_THREADS")
-        # The buffers of virtuoso.ini's table for the machine's memory (16 GB above; 32 GB:
-        # 2720000 and 2000000, as Sparqloscope's DBLP setup): VIRTUOSO_NUMBER_OF_BUFFERS and
+        elif ctx.clients:
+            env["VIRT_PARAMETERS_SERVERTHREADS"] = str(max(100, 2 * ctx.clients))
+            env["VIRT_HTTPSERVER_SERVERTHREADS"] = env["VIRT_HTTPSERVER_MAXKEEPALIVES"] = str(ctx.clients)
+        # The buffers of its documentation's table for the container's memory (the 16 GB row where it has no
+        # cap), or the case's own: VIRTUOSO_NUMBER_OF_BUFFERS and
         # VIRTUOSO_MAX_DIRTY_BUFFERS; VIRTUOSO_THREADS_PER_QUERY (ThreadsPerQuery) as the
         # BSBM V3.1 configuration sets it.
+        memory = docker_mib(ctx.memory) // 1024 if ctx.memory else 16
+        row = max((gb for gb in VIRTUOSO_BUFFERS if gb <= memory), default=2)
+        env["VIRT_PARAMETERS_NUMBEROFBUFFERS"], env["VIRT_PARAMETERS_MAXDIRTYBUFFERS"] = map(str, VIRTUOSO_BUFFERS[row])
         for setting, parameter in (("VIRTUOSO_NUMBER_OF_BUFFERS", "NUMBEROFBUFFERS"),
                                    ("VIRTUOSO_MAX_DIRTY_BUFFERS", "MAXDIRTYBUFFERS"),
                                    ("VIRTUOSO_THREADS_PER_QUERY", "THREADSPERQUERY")):
@@ -802,12 +839,33 @@ class Virtuoso(Adapter):
         # virtuoso.ini): VIRTUOSO_HTTP_THREADS.
         if ctx.setting("VIRTUOSO_HTTP_THREADS"):
             env["VIRT_HTTPSERVER_SERVERTHREADS"] = ctx.setting("VIRTUOSO_HTTP_THREADS")
+        # The image's virtuoso.ini calls both MaxClientConnections, which the server reads where it finds no
+        # ServerThreads (viconfig.c cfg_setup): the same value under that name too.
+        for section in ("PARAMETERS", "HTTPSERVER"):
+            if threads := env.get(f"VIRT_{section}_SERVERTHREADS"):
+                env[f"VIRT_{section}_MAXCLIENTCONNECTIONS"] = threads
         return Spec(name, self.images(ctx)[0], [], env,
                     ctx.mounts(Mount(store, "/database", readonly=False)), port=port, entrypoint=True,
                     memory=ctx.memory)
 
     def isql(self, ctx, command: str) -> tuple[int, str]:
         return ctx.runtime.exec(self.server, ["isql", "1111", "dba", "bench", f"exec={command}"], ctx.timeout_s)
+
+    def parts(self, ctx, inputs: list[str], loaders: int) -> list[tuple[str, str]]:
+        """Directory and mask of what each input is loaded from. One loader reads one file, so the bulk loader guide
+        (https://vos.openlinksw.com/dataspace/owiki/wiki/VOS/VirtBulkRDFLoader) splits a data set into several:
+        N-Triples, cut at line ends into a part for each loader, in the database's directory. A file with blank
+        nodes stays whole, as a label names one node within its file only."""
+        out = []
+        for n, path in enumerate(inputs):
+            directory, file = path.rsplit("/", 1)
+            cut = f"/database/parts/{n}"
+            if loaders > 1 and path.endswith(".nt") and ctx.runtime.exec(self.server, [
+                    "sh", "-c", f"! grep -q -m1 '_:' {path} && mkdir -p {cut} && split -n l/{loaders} "
+                                f"--additional-suffix=.nt {path} {cut}/part-"], ctx.timeout_s)[0] == 0:
+                directory, file = cut, "*.nt"
+            out.append((directory, file))
+        return out
 
     def load(self, ctx, store, inputs, regime):
         self.server = ctx.runtime.start(self.spec(ctx, ctx.name("load"), store), ctx.logs / "load-server.log")
@@ -817,25 +875,33 @@ class Virtuoso(Adapter):
                 self.stop(ctx)
                 return Step(Measured(0.0, None, 1), note="the server didn't start")
             time.sleep(0.3)
+        # The guide's most: cores / 2.5.
+        loaders = max(1, int(float(ns.declared_cpus() or ctx.setting("DOCKER_CPUS") or os.cpu_count() or 1) / 2.5))
+        parts = self.parts(ctx, inputs, loaders)
         started = time.monotonic()
         output = []
-        for path in inputs:
-            directory, file = path.rsplit("/", 1)
+        for directory, file in parts:
             output.append(self.isql(ctx, f"ld_dir('{directory}', '{file}', 'http://bench');")[1])
-        with ThreadPoolExecutor(6) as pool:
-            output += [r[1] for r in pool.map(lambda _: self.isql(ctx, "rdf_loader_run();"), range(6))]
+        with ThreadPoolExecutor(loaders) as pool:
+            output += [r[1] for r in pool.map(lambda _: self.isql(ctx, "rdf_loader_run();"), range(loaders))]
         rc, text = self.isql(ctx, "checkpoint;")
         output.append(text)
         ms = (time.monotonic() - started) * 1000
         hosts.evidence_path(ctx.logs / "load.log").write_text("\n".join(output), encoding="utf-8")
+        ctx.runtime.exec(self.server, ["sh", "-c", "rm -rf /database/parts"], ctx.timeout_s)
         peak, kind, memory_note = self.stop_memory(ctx)
-        return Step(Measured(ms, peak, rc, memory_kind=kind, memory_note=memory_note), note="server start-up excluded")
+        return Step(Measured(ms, peak, rc, memory_kind=kind, memory_note=memory_note),
+                    note=f"load time: parsing, all indexes, the checkpoint, by {loaders} loaders; not in it: the server's "
+                         f"start and cutting {sum(file == '*.nt' for _, file in parts)} of {len(inputs)} files into parts")
 
     def serve(self, ctx, store, regime):
         port = ctx.listen(8890, fixed=True)
         spec = self.spec(ctx, ctx.name("serve"), store, port)
         base = ctx.runtime.url(spec)
-        endpoint = self.start(ctx, spec, Endpoint(f"{base}/sparql", f"{base}/sparql", write_graph="http://bench"))
+        # Every query asks for all its rows: unasked, the endpoint cuts an answer at 1,048,576 and says so only in a header.
+        # Above 2,097,151, the most it can collect, it then answers with an error.
+        rows = VIRTUOSO_ENV["VIRT_SPARQL_RESULTSETMAXROWS"]
+        endpoint = self.start(ctx, spec, Endpoint(f"{base}/sparql?maxrows={rows}", f"{base}/sparql", write_graph="http://bench"))
         self.isql(ctx, "GRANT SPARQL_UPDATE TO \"SPARQL\"; DB.DBA.RDF_DEFAULT_USER_PERMS_SET('nobody', 7);")
         return endpoint
 
@@ -852,7 +918,7 @@ class MillenniumDB(Adapter):
     runtimes = {"docker", "rootfs"}
 
     def images(self, ctx):
-        return [ctx.setting("MILLENNIUMDB_IMAGE", "nrese-bench/millenniumdb:ecbf6dd")]
+        return [ctx.setting("MILLENNIUMDB_IMAGE", "nrese-bench/millenniumdb:f1141c3")]
 
     def script_builds(self, ctx):
         # benches/sparql/images.sh millenniumdb: its source at MDB_COMMIT (the Dockerfile's default).
@@ -948,7 +1014,7 @@ class Rdf4j(Adapter):
         hosts.evidence_path(ctx.logs / "load.log").write_text("\n".join(log), encoding="utf-8")
         peak, kind, memory_note = self.stop_memory(ctx)
         return Step(Measured(ms, peak, rc, late, memory_kind=kind, memory_note=memory_note),
-                    note="server start-up excluded; SPARQL LOAD per file" + why)
+                    note="load time: SPARQL LOAD per file, all indexes; not in it: the server's start" + why)
 
     def serve(self, ctx, store, regime):
         spec = self.spec(ctx, ctx.name("serve"), store, ctx.listen(8080))
@@ -1119,43 +1185,6 @@ class Graphdb(Adapter):
             return metadata["productVersion"]
         except (OSError, ValueError, KeyError, TypeError):
             return "-"
-
-
-class Rdfox(Adapter):
-    """UNVERIFIED until a licensed run: an in-memory sandbox that imports the inputs (and,
-    for OWL 2 RL, their OWL axioms as rules: importaxioms), then serves its endpoint."""
-
-    key = "rdfox"
-    regimes = {"none": "", "owl2-rl": "importaxioms"}
-    serves_from_load = True
-    persistent = False
-
-    def images(self, ctx):
-        return [ctx.setting("RDFOX_IMAGE", "oxfordsemantic/rdfox:7.6b")]
-
-    def supports(self, ctx, inputs, regime):
-        if not ctx.licence("RDFOX_LICENSE", "RDFox.lic"):
-            return "needs RDFox.lic in the licences directory, or RDFOX_LICENSE=/path"
-        return super().supports(ctx, inputs, regime)
-
-    def load(self, ctx, store, inputs, regime):
-        port = ctx.listen(12110)
-        script = ["dstore create bench", "active bench", *(f"import {i}" for i in inputs)]
-        if regime == "owl2-rl":
-            script.append("importaxioms")
-        script += [f"set endpoint.port {port}", "endpoint start"]
-        (ctx.work / "load.rdfox").write_text("\n".join(script) + "\n", encoding="utf-8")
-        spec = Spec(ctx.name("serve"), self.images(ctx)[0],
-                    ["-license-file", "/license/RDFox.lic", "sandbox", "/work", "exec /work/load.rdfox"],
-                    mounts=ctx.mounts(Mount(ctx.licence("RDFOX_LICENSE", "RDFox.lic"), "/license/RDFox.lic")),
-                    port=port, entrypoint=True, keep_stdin=True, memory=ctx.memory)
-        base = ctx.runtime.url(spec) + "/datastores/bench/sparql"
-        self.endpoint = self.start(ctx, spec, Endpoint(base, base), timeout_s=ctx.timeout_s)
-        return Step(Measured(self.endpoint.restart_ms or 0.0, None, 0),
-                    note="in memory; start-up included; UNVERIFIED")
-
-    def serve(self, ctx, store, regime):
-        return self.endpoint
 
 
 class Anzograph(Adapter):
@@ -1331,13 +1360,9 @@ class Owlrl(ClosureAdapter):
 
 
 ADAPTERS = {a.key: a for a in (Nrese, NreseOxigraph, NreseFsst, Qlever, Oxigraph, Jena, Virtuoso, MillenniumDB, Rdf4j,
-                                 Graphdb, Rdfox, Anzograph, Nemo, NemoSchemaFirst, NemoSparq, Owlrl)}
+                                 Graphdb, Anzograph, Nemo, NemoSchemaFirst, NemoSparq, Owlrl)}
 
 
 def adapter(key: str) -> Adapter | None:
     cls = ADAPTERS.get(key)
     return cls() if cls else None
-
-
-def warn(text: str):
-    print(text, file=sys.stderr)

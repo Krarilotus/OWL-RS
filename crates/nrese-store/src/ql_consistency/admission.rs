@@ -4,7 +4,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nrese_exec::memory::MemoryWatch;
-use nrese_exec::stop::ROOM_GRAIN;
 use nrese_exec::{Budget, BudgetExceeded};
 use nrese_owl::{
     Axiom, Characteristic, ClassExpr, DataRange, Diagnostic, EntityKind, ExprId, FunctionalKeys,
@@ -112,30 +111,11 @@ pub(super) struct Admit<'a> {
 
 impl Admit<'_> {
     /// Admits `bytes` about to be allocated: charged to the scratch and released at once,
-    /// and from [`ROOM_GRAIN`] up held against the process room read now, which counts what
-    /// is already live. A smaller allocation goes on the latest memory sample.
+    /// and admitted by the process watch ([`MemoryWatch::admit`]).
     pub(super) fn admit(self, bytes: usize) -> crate::StoreResult<()> {
         self.scratch.charge(bytes)?;
         self.scratch.release(bytes);
-        let Some(watch) = self.room.filter(|_| bytes >= ROOM_GRAIN) else {
-            return Ok(());
-        };
-        let reading = watch.room().ok();
-        if reading.is_some_and(|room| u64::try_from(bytes).is_ok_and(|bytes| bytes <= room)) {
-            return Ok(());
-        }
-        let narrow = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
-        let held = watch.limit().saturating_sub(reading.unwrap_or(0));
-        Err(BudgetExceeded {
-            limit: narrow(watch.limit()),
-            requested: bytes,
-            used: narrow(held),
-            shared: true,
-            unread: reading.is_none(),
-            rows: None,
-            for_held: false,
-        }
-        .into())
+        Ok(self.room.map_or(Ok(()), |watch| watch.admit(bytes))?)
     }
 
     /// A figure, or its refusal where checked arithmetic couldn't count it.
@@ -542,43 +522,55 @@ impl Reader<'_> {
         self.reading.premises.push(premise);
     }
 
-    fn definition(&self, term: Term, used: &mut BTreeSet<usize>) -> Result<Vec<QlDatatype>, Cause> {
-        let name = self.label(term);
-        if let Some(&(index, range)) = self.definitions.get(&term) {
-            // Shared OWL membership does not yet guard the RDF language datatype.
-            if !self.declared_datatypes.contains(&term)
+    /// The axiom and the range of `term`'s definition; none for a built-in datatype.
+    fn definition(&self, term: Term) -> Result<Option<(usize, RangeId)>, Cause> {
+        let definition = self.definitions.get(&term).copied();
+        // Shared OWL membership does not yet guard the RDF language datatype.
+        if definition.is_some()
+            && (!self.declared_datatypes.contains(&term)
                 || self.invalid_definitions.contains(&term)
-                || Datatype::from_iri(&name) == Some(Datatype::LangString)
-            {
-                return Err(Cause::GlobalRestriction);
-            }
-            used.insert(index);
-            return self.range(range, used);
+                || Datatype::from_iri(&self.label(term)) == Some(Datatype::LangString))
+        {
+            return Err(Cause::GlobalRestriction);
         }
-        datatype::from_iri(&name)
-            .map(|datatype| vec![datatype])
-            .ok_or_else(|| {
-                if Datatype::from_iri(&name).is_some() {
-                    Cause::OmittedNegative
-                } else {
-                    Cause::UnknownDatatype
-                }
-            })
+        Ok(definition)
     }
 
-    fn range(&self, range: RangeId, used: &mut BTreeSet<usize>) -> Result<Vec<QlDatatype>, Cause> {
-        match self.ontology.range(range) {
-            DataRange::Literal => Ok(vec![Datatype::Literal]),
-            DataRange::Datatype(term) => self.definition(*term, used),
-            DataRange::And(ranges) => {
-                let mut datatypes = BTreeSet::new();
-                for &range in ranges {
-                    datatypes.extend(self.range(range, used)?);
-                }
-                Ok(datatypes.into_iter().collect())
+    /// The built-in datatypes `range` is the intersection of. A defined datatype is followed
+    /// to its range where `enter`, given the definition's axiom, says so. Each range is read
+    /// once, and nesting is no call depth.
+    fn datatypes(
+        &self,
+        range: RangeId,
+        mut enter: impl FnMut(usize) -> bool,
+    ) -> Result<Vec<QlDatatype>, Cause> {
+        let mut datatypes = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut open = vec![range];
+        while let Some(range) = open.pop() {
+            if !seen.insert(range) {
+                continue;
             }
-            _ => Err(Cause::OmittedNegative),
+            match self.ontology.range(range) {
+                DataRange::Literal => {
+                    datatypes.insert(Datatype::Literal);
+                }
+                DataRange::Datatype(term) => match self.definition(*term)? {
+                    Some((axiom, range)) => open.extend(enter(axiom).then_some(range)),
+                    None => {
+                        let name = self.label(*term);
+                        let known = datatype::from_iri(&name);
+                        datatypes.insert(known.ok_or_else(|| match Datatype::from_iri(&name) {
+                            Some(_) => Cause::OmittedNegative,
+                            None => Cause::UnknownDatatype,
+                        })?);
+                    }
+                },
+                DataRange::And(ranges) => open.extend(ranges.iter().rev()),
+                _ => return Err(Cause::OmittedNegative),
+            }
         }
+        Ok(datatypes.into_iter().collect())
     }
 
     fn data_range(
@@ -586,7 +578,10 @@ impl Reader<'_> {
         range: RangeId,
         used: &mut BTreeSet<usize>,
     ) -> Result<Vec<QlDatatype>, Cause> {
-        self.range(range, used)
+        self.datatypes(range, |definition| {
+            used.insert(definition);
+            true
+        })
     }
 
     fn class(&self, expression: ExprId) -> Option<Concept> {
@@ -669,8 +664,12 @@ impl Reader<'_> {
             All, And, DataAll, DataExact, DataHasValue, DataMax, DataMin, DataSome, Exact, HasSelf,
             HasValue, Max, Min, Not, Nothing, Or, Some as ObjectSome,
         };
+        let mut seen = BTreeSet::new();
         let mut pending = vec![expression];
         while let Some(expression) = pending.pop() {
+            if !seen.insert(expression) {
+                continue;
+            }
             match self.ontology.class(expression) {
                 Nothing | Not(_) | DataAll(..) | DataHasValue(..) | DataMax(..) | DataExact(..) => {
                     return true;
@@ -980,8 +979,10 @@ impl Reader<'_> {
                     self.data_range(*range, &mut used)?,
                 ));
             }
-            DatatypeDefinition(term, _) => {
-                self.definition(*term, &mut used)?;
+            DatatypeDefinition(term, range) => {
+                self.definition(*term)?;
+                // The definitions it names are read as axioms of their own.
+                self.datatypes(*range, |_| false)?;
             }
             ClassAssertion(expression, individual) => {
                 let class = self

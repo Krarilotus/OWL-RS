@@ -16,6 +16,9 @@
 
 use nrese_reasoner::RuleProgram;
 
+/// What the fingerprint's line ends in where [`ReasoningState::literals_clear`].
+const CLEAR: &str = " literals-clear";
+
 /// The persisted reasoning state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReasoningState {
@@ -36,6 +39,10 @@ pub struct ReasoningState {
     /// is current only for data that doesn't equate `rdf:nil` with another term, so only a
     /// store whose data does rebuilds, once.
     pub nil_lists: bool,
+    /// The rules have equated no literal with another term, from the rebuild that wrote this
+    /// on: a commit that equates two takes it back before it is logged. The marker says so on the
+    /// fingerprint's line, which a version that doesn't know it can't read: it rebuilds.
+    pub literals_clear: bool,
 }
 
 /// Whether the stored data is consistent under the configured ruleset.
@@ -195,6 +202,7 @@ impl ReasoningState {
             undecided: None,
             compact_equality,
             nil_lists: !compact_equality,
+            literals_clear: false,
         }
     }
 
@@ -240,8 +248,11 @@ impl ReasoningState {
     /// The file form: `key value` lines.
     pub(crate) fn to_text(&self) -> String {
         let mut text = format!(
-            "ruleset {}\nfingerprint {:016x}\nviolations {}\n",
-            self.ruleset, self.fingerprint, self.violations
+            "ruleset {}\nfingerprint {:016x}{}\nviolations {}\n",
+            self.ruleset,
+            self.fingerprint,
+            if self.literals_clear { CLEAR } else { "" },
+            self.violations
         );
         if self.compact_equality {
             text.push_str("equality compact\n");
@@ -252,20 +263,25 @@ impl ReasoningState {
         text
     }
 
-    /// Parses [`to_text`](Self::to_text); `None` for anything else, including the older
-    /// marker that held only the ruleset name (the store then rematerialises once).
+    /// Parses [`to_text`](Self::to_text); `None` for anything else, a line or a value a later
+    /// version may add and the older marker that held only the ruleset name included (the store
+    /// then rematerialises once).
     pub(crate) fn from_text(text: &str) -> Option<Self> {
         let (mut ruleset, mut fingerprint, mut violations) = (None, None, None);
-        let (mut compact_equality, mut nil_lists) = (false, false);
+        let (mut compact_equality, mut nil_lists, mut literals_clear) = (false, false, false);
         for line in text.lines() {
             let (key, value) = line.split_once(' ')?;
             match key {
                 "ruleset" => ruleset = Some(value.to_owned()),
-                "fingerprint" => fingerprint = u64::from_str_radix(value, 16).ok(),
+                "fingerprint" => {
+                    let clear = value.strip_suffix(CLEAR);
+                    literals_clear = clear.is_some();
+                    fingerprint = u64::from_str_radix(clear.unwrap_or(value), 16).ok();
+                }
                 "violations" => violations = value.parse().ok(),
-                "equality" => compact_equality = value == "compact",
-                "lists" => nil_lists = value == "nil-class",
-                _ => {}
+                "equality" if value == "compact" => compact_equality = true,
+                "lists" if value == "nil-class" => nil_lists = true,
+                _ => return None,
             }
         }
         Some(Self {
@@ -275,6 +291,7 @@ impl ReasoningState {
             undecided: None,
             compact_equality,
             nil_lists,
+            literals_clear,
         })
     }
 }
@@ -317,6 +334,28 @@ mod tests {
         );
         // The marker before semantic fingerprints: just the name.
         assert_eq!(ReasoningState::from_text("owl2-rl"), None);
+        // That no literals were equated stands with the fingerprint, on the one line every
+        // version reads as a hexadecimal number: an earlier one, which would keep a line of its
+        // own while it equates two, finds no state there and rebuilds.
+        let clear = format!(
+            "ruleset owl2-rl\nfingerprint {:016x} literals-clear\nviolations 3\nlists nil-class\n",
+            state.fingerprint
+        );
+        let read = ReasoningState::from_text(&clear).map(|read| read.to_text());
+        assert_eq!(read, Some(clear.clone()));
+        assert_ne!(clear, state.to_text());
+        let value = clear.lines().nth(1).unwrap().split_once(' ').unwrap().1;
+        assert!(u64::from_str_radix(value, 16).is_err());
+        for other in ["other", "literals-clear literals-clear"] {
+            let text = clear.replace("literals-clear", other);
+            assert_eq!(ReasoningState::from_text(&text), None, "{other}");
+        }
+        // A line or a value this version doesn't know may change what the rest says: the store
+        // rebuilds rather than trust it.
+        for unknown in ["equality other\n", "lists other\n", "later yes\n"] {
+            let text = format!("{}{unknown}", state.to_text());
+            assert_eq!(ReasoningState::from_text(&text), None, "{unknown}");
+        }
         // Another fingerprint (changed semantics) is not current.
         let stale = ReasoningState {
             fingerprint: state.fingerprint ^ 1,
@@ -376,6 +415,162 @@ mod tests {
                 "{other}: a state written before"
             );
         }
+    }
+
+    /// Spec: whether `owl2-dl` decides the rules' clash is read from the ontology once for a
+    /// state, however often the mode is registered again as it is: where the open rebuilds the
+    /// inferences, and where it finds them current. The clash is undecided throughout.
+    #[test]
+    fn an_open_reads_once_whether_owl2_dl_decides_a_clash() {
+        use crate::witness::{Site, get};
+        use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let store = || {
+            let config = crate::StoreConfig::on_disk(dir.path());
+            Arc::new(crate::StoreService::new(config).unwrap())
+        };
+        let reasoner = |mode| Arc::new(ReasonerService::new(ReasonerConfig::for_mode(mode)));
+        // The rules read the annotation property's domain, OWL 2 DL doesn't.
+        crate::MutationPipeline::new(store(), reasoner(ReasoningMode::Disabled))
+            .execute_update_str(
+                "PREFIX : <http://example.org/> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+                 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+                 INSERT DATA { :note a owl:AnnotationProperty ; rdfs:domain :C .
+                               :C owl:disjointWith :D . :x a :D ; :note 1 }",
+            )
+            .unwrap();
+        let reasoner = reasoner(ReasoningMode::Owl2Dl);
+        for (open, rebuilds) in [("without inferences", true), ("with current ones", false)] {
+            let store = store();
+            let before = get(Site::ClashRead);
+            crate::MutationPipeline::open(Arc::clone(&store), Arc::clone(&reasoner)).unwrap();
+            crate::MutationPipeline::new(Arc::clone(&store), Arc::clone(&reasoner));
+            let reads = get(Site::ClashRead) - before;
+            let rebuilt = store.last_materialisation().is_some();
+            let said = store.consistency();
+            assert_eq!((rebuilt, reads), (rebuilds, 1), "{open}: {said:?}");
+            assert!(
+                matches!(
+                    said,
+                    ConsistencyStatus::Undecided {
+                        why: WhyUndecided::ReadsDifferently,
+                        ..
+                    }
+                ),
+                "{open}: {said:?}"
+            );
+        }
+    }
+
+    /// `store`'s pipeline under `config`, opened while the marker can't be removed.
+    fn open_fails_at_the_marker(
+        store: &std::sync::Arc<crate::StoreService>,
+        config: nrese_reasoner::ReasonerConfig,
+    ) {
+        let reasoner = std::sync::Arc::new(nrese_reasoner::ReasonerService::new(config));
+        crate::metadata::tests::FAIL_REMOVE.set(true);
+        let opened = crate::MutationPipeline::open(std::sync::Arc::clone(store), reasoner);
+        crate::metadata::tests::FAIL_REMOVE.set(false);
+        assert!(
+            matches!(opened, Err(crate::StoreError::Io(_))),
+            "{opened:?}"
+        );
+    }
+
+    /// Spec: an open with reasoning off that fails before it cleared the inferences changes
+    /// nothing: a clash `owl2-dl` doesn't decide proves no conclusion, also after a write of
+    /// the pipeline there was. The hold stays, and the next open clears both.
+    #[test]
+    fn a_failed_open_without_reasoning_draws_nothing_from_an_undecided_clash() {
+        use nrese_rdf::{NamedNode, Triple, vocab::rdf};
+        use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::StoreService::new(crate::StoreConfig::on_disk(dir.path())).unwrap();
+        let store = Arc::new(store);
+        let config = |mode| ReasonerConfig::for_mode(mode);
+        let open = |mode| {
+            let reasoner = Arc::new(ReasonerService::new(config(mode)));
+            crate::MutationPipeline::open(Arc::clone(&store), reasoner).unwrap()
+        };
+        // The rules read the annotation property's domain, OWL 2 DL doesn't.
+        open(ReasoningMode::Disabled)
+            .execute_update_str(
+                "PREFIX : <http://example.org/> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+                 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+                 INSERT DATA { :note a owl:AnnotationProperty ; rdfs:domain :C .
+                               :C owl:disjointWith :D . :x a :D ; :note 1 }",
+            )
+            .unwrap();
+        let dl = open(ReasoningMode::Owl2Dl);
+        let program = config(ReasoningMode::Owl2Dl)
+            .materialised_program()
+            .unwrap();
+        let iri = |name| NamedNode::new_unchecked(format!("http://example.org/{name}"));
+        let unrelated = [Triple::new(iri("x"), rdf::TYPE, iri("E"))];
+        let asked = || store.entails(program.clone(), &unrelated);
+        let before = asked();
+        open_fails_at_the_marker(&store, config(ReasoningMode::Disabled));
+        let failed = asked();
+        assert!(store.is_quarantined(), "the hold is kept");
+        dl.execute_update_str("INSERT DATA { <urn:a> <urn:p> <urn:b> }")
+            .unwrap();
+        let answers = [before, failed, asked()];
+        let undecided = |a: &_| matches!(a, Err(crate::StoreError::Undecided(_)));
+        assert!(answers.iter().all(undecided), "{answers:?}");
+        open(ReasoningMode::Disabled);
+        assert!(!store.is_quarantined(), "the next open clears it");
+    }
+
+    /// Spec: an open under other rules that fails before it replaced the inferences changes
+    /// nothing: an answer from the old ones has the status it had, also after a write of the
+    /// pipeline there was, and an open under the old rules finds them current.
+    #[test]
+    fn a_failed_open_under_other_rules_changes_no_status_and_the_old_rules_need_no_rebuild() {
+        use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, UserRules};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let store = || {
+            let config = crate::StoreConfig::on_disk(dir.path());
+            Arc::new(crate::StoreService::new(config).unwrap())
+        };
+        let plain = || ReasonerConfig::for_mode(ReasoningMode::Owl2Dl);
+        let special = "{ ?x a <http://example.org/D> } => { ?x a <http://example.org/Special> } .";
+        let rules = Arc::new(UserRules::n3("special.n3", special).unwrap());
+        let ruled = |store| {
+            let config = plain().with_rules(Some(Arc::clone(&rules))).unwrap();
+            crate::MutationPipeline::open(store, Arc::new(ReasonerService::new(config))).unwrap()
+        };
+        let told = |store: &crate::StoreService| {
+            let ask = "ASK { <http://example.org/y> a <http://example.org/Special> }";
+            let answer = store.execute_query_str(ask).unwrap();
+            let yes = String::from_utf8_lossy(&answer.payload).contains("true");
+            (yes, answer.completeness.map(|claim| claim.header()))
+        };
+        let kept = ruled(store());
+        kept.execute_update_str(
+            "PREFIX : <http://example.org/> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+             INSERT DATA { :D a owl:Class . :Special a owl:Class . :y a :D }",
+        )
+        .unwrap();
+        let before = told(kept.store());
+        let caveat = |status: &str| status.contains("user rules");
+        assert!(
+            before.0 && before.1.as_deref().is_some_and(caveat),
+            "setup: {before:?}"
+        );
+        open_fails_at_the_marker(kept.store(), plain());
+        let failed = told(kept.store());
+        kept.execute_update_str("INSERT DATA { <urn:a> <urn:p> <urn:b> }")
+            .unwrap();
+        let written = told(kept.store());
+        assert_eq!([&failed, &written], [&before, &before]);
+        drop(kept);
+        let again = ruled(store());
+        let rebuilt = again.store().last_materialisation();
+        assert!(rebuilt.is_none(), "{rebuilt:?}");
+        assert_eq!(told(again.store()), before);
     }
 
     /// A closure semantics version 2 wrote is recomputed by a build of another version, at

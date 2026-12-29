@@ -9,9 +9,9 @@
 use std::str::FromStr;
 
 use super::datatype::Datatype;
-use super::rational::{NumberError, Rational};
+use super::rational::{NumberError, Rational, is_decimal, is_integer_within};
 use super::text;
-use crate::{DateTime, Double, Float};
+use crate::{Boolean, DateTime, Double, Float, ParseError};
 
 /// A data value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -47,6 +47,26 @@ pub enum LiteralError {
     Unsupported(String),
 }
 
+/// [`LiteralError`] before anyone asks for its words.
+enum Unread {
+    IllTyped(Reason),
+    Unsupported(Reason),
+}
+
+enum Reason {
+    Here(&'static str),
+    Parser(ParseError),
+}
+
+impl std::fmt::Display for Reason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Here(why) => f.write_str(why),
+            Self::Parser(error) => error.fmt(f),
+        }
+    }
+}
+
 const NAN32: u32 = 0x7fc0_0000;
 const NAN64: u64 = 0x7ff8_0000_0000_0000;
 
@@ -58,13 +78,58 @@ impl Value {
         datatype: Datatype,
         language: Option<&str>,
     ) -> Result<Value, LiteralError> {
-        let ill = |why: &str| LiteralError::IllTyped(format!("{lexical:?} as {datatype:?}: {why}"));
+        Self::read(lexical, datatype, language).map_err(|error| match error {
+            Unread::IllTyped(why) => {
+                LiteralError::IllTyped(format!("{lexical:?} as {datatype:?}: {why}"))
+            }
+            Unread::Unsupported(why) => LiteralError::Unsupported(format!("{lexical:?}: {why}")),
+        })
+    }
+
+    /// Whether `lexical` is a form of `datatype` ([`Self::parse`] doesn't call it ill-typed),
+    /// whether its value can be held or not: a number by a scan of its digits, a text by its
+    /// characters and an instant by its parts, none of them made, and no reason put into words.
+    pub fn is_form(lexical: &str, datatype: Datatype, language: Option<&str>) -> bool {
+        let read = || {
+            !matches!(
+                Self::read(lexical, datatype, language),
+                Err(Unread::IllTyped(_))
+            )
+        };
+        if language.is_some() {
+            return read();
+        }
+        match datatype {
+            Datatype::Decimal => is_decimal(lexical),
+            Datatype::Boolean => Boolean::from_str(lexical).is_ok(),
+            Datatype::Float => Float::from_str(lexical).is_ok(),
+            Datatype::Double => Double::from_str(lexical).is_ok(),
+            Datatype::DateTime | Datatype::DateTimeStamp => {
+                let zoned = match DateTime::from_str(lexical) {
+                    Ok(instant) => Some(instant.timezone_offset().is_some()),
+                    Err(error) => error.unrepresented(),
+                };
+                zoned.is_some_and(|zoned| zoned || datatype == Datatype::DateTime)
+            }
+            _ => match (datatype.integer_bounds(), datatype.string_floor()) {
+                (Some((lo, hi)), _) => is_integer_within(lexical, lo, hi),
+                (_, Some(floor)) => {
+                    lexical.chars().all(text::is_xml_char)
+                        && (floor == 0 || text::region(lexical) >= floor)
+                }
+                _ => read(),
+            },
+        }
+    }
+
+    fn read(lexical: &str, datatype: Datatype, language: Option<&str>) -> Result<Value, Unread> {
+        let ill = |why| Unread::IllTyped(Reason::Here(why));
+        let invalid = |error| Unread::IllTyped(Reason::Parser(error));
+        let unheld = |why| Unread::Unsupported(Reason::Here(why));
         let number = |r: Result<Rational, NumberError>| match r {
             Ok(r) => Ok(r),
-            Err(NumberError::Range) => Err(LiteralError::Unsupported(format!(
-                "{lexical:?}: a number beyond 128 bits"
-            ))),
-            Err(NumberError::Lexical(e)) => Err(ill(&e.to_string())),
+            Err(NumberError::Range) => Err(unheld("a number beyond 128 bits")),
+            Err(NumberError::Lexical(e)) => Err(invalid(e)),
         };
         if let Some(tag) = language {
             return match datatype {
@@ -83,7 +148,7 @@ impl Value {
                 _ => Err(ill("a language tag on a datatype without one")),
             };
         }
-        let string = |s: &str| -> Result<String, LiteralError> {
+        let string = |s: &str| -> Result<String, Unread> {
             if s.chars().all(text::is_xml_char) {
                 Ok(s.to_owned())
             } else {
@@ -116,12 +181,12 @@ impl Value {
                 Value::Real(r)
             }
             Datatype::Float => {
-                let f = Float::from_str(lexical).map_err(|e| ill(&e.to_string()))?;
+                let f = Float::from_str(lexical).map_err(invalid)?;
                 let x = f32::from(f);
                 Value::Float(if x.is_nan() { NAN32 } else { x.to_bits() })
             }
             Datatype::Double => {
-                let f = Double::from_str(lexical).map_err(|e| ill(&e.to_string()))?;
+                let f = Double::from_str(lexical).map_err(invalid)?;
                 let x = f64::from(f);
                 Value::Double(if x.is_nan() { NAN64 } else { x.to_bits() })
             }
@@ -162,8 +227,8 @@ impl Value {
                     Some(false) if datatype == Datatype::DateTimeStamp => {
                         ill("a dateTimeStamp needs a timezone")
                     }
-                    Some(_) => LiteralError::Unsupported(format!("{lexical:?}: {e}")),
-                    None => ill(&e.to_string()),
+                    Some(_) => Unread::Unsupported(Reason::Parser(e)),
+                    None => invalid(e),
                 })?;
                 // The lexical space first (XML Schema 1.1 Part 2 §3.4.28.1), then what is
                 // represented.
@@ -172,9 +237,7 @@ impl Value {
                     return Err(ill("a dateTimeStamp needs a timezone"));
                 }
                 if fraction_digits(lexical) > 18 {
-                    return Err(LiteralError::Unsupported(format!(
-                        "{lexical:?}: more than 18 fractional digits of a second"
-                    )));
+                    return Err(unheld("more than 18 fractional digits of a second"));
                 }
                 Value::DateTime(instant, timezone)
             }
@@ -184,14 +247,68 @@ impl Value {
                     return Err(ill("not well-balanced, self-contained XML content"));
                 }
                 Err(super::xml::NotCanonical::Undecided) => {
-                    return Err(LiteralError::Unsupported(format!(
-                        "{lexical:?}: an XML literal not decided"
-                    )));
+                    return Err(unheld("an XML literal not decided"));
                 }
             },
             _ => return Err(ill("not a datatype of the map")),
         })
     }
+}
+
+/// Whether `lexical` is no form of the datatype `iri`, one of XML Schema 1.1 outside the map;
+/// `false` too for a datatype whose forms aren't read here (`xsd:NOTATION`, `rdf:JSON`).
+pub fn is_ill_typed_outside_map(iri: &str, lexical: &str) -> bool {
+    // A form its parser takes is valid. One it refuses may only be past what is represented, so
+    // it is read again with its numbers shortened.
+    fn bad<T: FromStr>(lexical: &str) -> bool {
+        T::from_str(lexical).is_err() && T::from_str(&shortened(lexical)).is_err()
+    }
+    // Digits on one side of the seconds' point are enough (Part 2 §3.3.6.2, production 49).
+    fn bad_duration<T: FromStr>(lexical: &str) -> bool {
+        let digit = |c: char| c.is_ascii_digit();
+        bad::<T>(lexical)
+            && match lexical.split_once('.') {
+                Some((a, "S")) if a.ends_with(digit) => bad::<T>(&format!("{a}.0S")),
+                Some((a, b)) if !a.ends_with(digit) && b.starts_with(digit) => {
+                    bad::<T>(&format!("{a}0.{b}"))
+                }
+                _ => true,
+            }
+    }
+    match iri.strip_prefix("http://www.w3.org/2001/XMLSchema#") {
+        Some("error") => true,
+        Some("date") => bad::<crate::Date>(lexical),
+        Some("time") => bad::<crate::Time>(lexical),
+        Some("gYearMonth") => bad::<crate::GYearMonth>(lexical),
+        Some("gYear") => bad::<crate::GYear>(lexical),
+        Some("gMonthDay") => bad::<crate::GMonthDay>(lexical),
+        Some("gDay") => bad::<crate::GDay>(lexical),
+        Some("gMonth") => bad::<crate::GMonth>(lexical),
+        Some("duration") => bad_duration::<crate::Duration>(lexical),
+        Some("yearMonthDuration") => bad_duration::<crate::YearMonthDuration>(lexical),
+        Some("dayTimeDuration") => bad_duration::<crate::DayTimeDuration>(lexical),
+        Some("ID" | "IDREF") => !text::is_ncname(lexical),
+        Some("IDREFS") => !lexical.split(' ').all(text::is_ncname),
+        Some("NMTOKENS") => !lexical.split(' ').all(text::is_nmtoken),
+        Some("QName") => lexical.split(':').count() > 2 || !lexical.split(':').all(text::is_ncname),
+        _ => false,
+    }
+}
+
+/// `form` with each run of more than nine digits cut to one a parser holds and that is as valid
+/// there: still zero or not, with its leading zero or without, a year still a leap year or not.
+fn shortened(form: &str) -> String {
+    let other = |c: char| !c.is_ascii_digit();
+    let pieces = form.split_inclusive(other).map(|piece| {
+        let (run, end) = piece.split_at(piece.trim_end_matches(other).len());
+        match run.trim_start_matches('0').len() {
+            _ if run.len() <= 9 => piece.to_owned(),
+            0 => format!("0{end}"),
+            kept if kept < run.len() => format!("00001{end}"),
+            _ => format!("1{}{end}", &run[run.len() - 4..]),
+        }
+    });
+    pieces.collect()
 }
 
 /// The digits after the point of a date-time's seconds, but trailing zeros.
@@ -271,6 +388,200 @@ mod tests {
 
     fn v(lexical: &str, d: Datatype) -> Value {
         Value::parse(lexical, d, None).unwrap()
+    }
+
+    /// [`Value::is_form`] takes a form exactly where [`Value::parse`] doesn't call it ill-typed:
+    /// every datatype of the map, forms of each kind, the ends of the bounded integers and of 128
+    /// bits, numbers past them, leading zeros past them, and an overflow with junk behind it.
+    #[test]
+    fn a_form_is_taken_where_the_parser_does_not_call_it_ill_typed() {
+        let (digits, zeros) = ("9".repeat(60), "0".repeat(60));
+        let mut forms: Vec<String> = [
+            "",
+            " ",
+            "+",
+            "-",
+            ".",
+            "+.",
+            "--1",
+            "++1",
+            "0",
+            "-0",
+            "+0",
+            "007",
+            "4.",
+            ".5",
+            "+.5",
+            "1..0",
+            "1.0",
+            "1e3",
+            "1E",
+            "INF",
+            "+INF",
+            "-INF",
+            "NaN",
+            "inf",
+            "true",
+            "TRUE",
+            "1/3",
+            "1/0",
+            "a",
+            "a b",
+            " a",
+            "a:b",
+            "en-US",
+            "\t",
+            "\u{1}",
+            "AQ==",
+            "A",
+            "0F",
+            "<a/>",
+            "<a>",
+            "http://e/x",
+            "x@en",
+            "x@",
+            "2001-01-01T00:00:00Z",
+            "2001-01-01T00:00:00",
+            "2001-13-01T00:00:00Z",
+            "100000000001-01-01T00:00:00Z",
+        ]
+        .map(str::to_owned)
+        .into();
+        for &d in Datatype::ALL {
+            for end in d
+                .integer_bounds()
+                .into_iter()
+                .flat_map(<[Option<i128>; 2]>::from)
+                .flatten()
+            {
+                forms.extend([end - 1, end, end + 1].map(|i| i.to_string()));
+            }
+        }
+        for end in [i128::MIN, i128::MIN + 1, i128::MAX] {
+            forms.push(end.to_string());
+        }
+        for tail in ["", ".", ".5", "x", "/1"] {
+            forms.extend(["", "+", "-"].map(|sign| format!("{sign}{digits}{tail}")));
+            forms.extend(["", "+", "-"].map(|sign| format!("{sign}{zeros}7{tail}")));
+        }
+        for &d in Datatype::ALL {
+            for form in &forms {
+                for language in [None, Some("en"), Some("")] {
+                    let ill = matches!(
+                        Value::parse(form, d, language),
+                        Err(LiteralError::IllTyped(_))
+                    );
+                    assert_eq!(
+                        Value::is_form(form, d, language),
+                        !ill,
+                        "{form:?} {d:?} {language:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Spec (XML Schema 1.1 Part 2 §3.3–3.4, each datatype's lexical space; Part 1 §3.16.7.3,
+    /// `xsd:error` has none): a form outside it is told so, a valid one never, whatever the size
+    /// of its numbers.
+    #[test]
+    fn a_form_outside_the_lexical_space_of_a_datatype_outside_the_map_is_told_so() {
+        let huge = "9".repeat(60);
+        let midnight = format!("24:00:00.{}", "0".repeat(30));
+        let (year, months) = (format!("{huge}-02-28"), format!("P{huge}M"));
+        let rows: [(&str, &[&str], &[&str]); 15] = [
+            ("error", &[], &["", "x"]),
+            (
+                "date",
+                &[
+                    "2001-01-01",
+                    "2000-02-29",
+                    "2001-01-01+02:00",
+                    &year,
+                    "100000000000-02-29",
+                    "-100000000004-02-29",
+                ],
+                &[
+                    "2001-02-29",
+                    "x",
+                    "2001-1-1",
+                    " 2001-01-01",
+                    "100000000001-13-01",
+                    "100000000001-02-29",
+                    "0100000000001-01-01",
+                    "100000000001-01-01x",
+                    "2001-0000000001-01",
+                ],
+            ),
+            (
+                "time",
+                &[
+                    "24:00:00",
+                    "10:00:00.5Z",
+                    &midnight,
+                    "10:00:00.12345678901234567890",
+                ],
+                &[
+                    "24:00:01",
+                    "10:00",
+                    "24:00:00.00001000000000",
+                    "24:00:00.10000000000000",
+                ],
+            ),
+            (
+                "gYearMonth",
+                &["2001-12", "100000000001-12"],
+                &["2001-13", "100000000001-13"],
+            ),
+            ("gYear", &["2001", &huge], &["01", "02001", "0000000000"]),
+            ("gMonthDay", &["--02-29"], &["--02-30"]),
+            ("gDay", &["---31"], &["---32"]),
+            ("gMonth", &["--12"], &["--13"]),
+            (
+                "duration",
+                &[
+                    "P1Y",
+                    "-PT0.5S",
+                    &months,
+                    "PT.5S",
+                    "PT1.S",
+                    "P1DT.5S",
+                    "P0000000000Y",
+                ],
+                &["P", "P1S", "1Y", "PT.S", "PT.5", "P.5D", "PT.5.S"],
+            ),
+            (
+                "yearMonthDuration",
+                &["P1Y2M", "P9223372036854775808M"],
+                &["P1D"],
+            ),
+            (
+                "dayTimeDuration",
+                &["P1DT2H", "PT.5S", "PT1.S"],
+                &["P1Y", "P9223372036854775808M"],
+            ),
+            ("IDREF", &["a"], &["1a", "a:b", "a b"]),
+            (
+                "IDREFS",
+                &["a", "a b"],
+                &["", "a 1b", " a", "a ", "a  b", "a\u{c}b"],
+            ),
+            ("NMTOKENS", &["1a b"], &["", "a ,", "a\u{c}b"]),
+            ("QName", &["a", "a:b"], &["", ":a", "a:", "a:b:c"]),
+        ];
+        let told = |name: &str, lexical: &str| {
+            is_ill_typed_outside_map(&format!("http://www.w3.org/2001/XMLSchema#{name}"), lexical)
+        };
+        for (name, valid, ill) in rows {
+            for lexical in valid {
+                assert!(!told(name, lexical), "{name}: {lexical:.40} is valid");
+            }
+            for lexical in ill {
+                assert!(told(name, lexical), "{name}: {lexical:.40} is ill-typed");
+            }
+        }
+        // Not read here, or not XML Schema's.
+        assert!(!told("NOTATION", "1") && !is_ill_typed_outside_map("http://example.com/T", ""));
     }
 
     #[test]

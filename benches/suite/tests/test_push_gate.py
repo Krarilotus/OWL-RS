@@ -56,7 +56,8 @@ gate_unconfirmed = ["dev-host", "dev-host-wsl"]
 gate_confirm = ["shared-host", "timed-host", "checks-host"]
 gate_confirm_windows = ["win-host"]
 """
-# A stand-in for the fleet's CLI: each submit keeps its job file; status, results and cancel as told.
+# A stand-in for the fleet's CLI: each submit keeps its job file; status, results and cancel as told. It knows
+# its jobs as gate-1 only, not by the id each was given.
 FLEET = """#!/bin/sh
 answer() {
   tier=$(cat "$FAKE/tier" 2> /dev/null)
@@ -68,7 +69,8 @@ case "$1" in
     tier=push; grep -q windows-job.ps1 "$2" && tier=windows
     printf '%s\\n' "$tier" > "$FAKE/tier" || exit $?
     echo gate-1 ;;
-  status) cat "$(answer)/status" ;;
+  status) [ "$2" = gate-1 ] || { printf 'no job %s\\n  next: fleet status gate-0\\n' "$2" >&2; exit 1; }
+    cat "$(answer)/status" ;;
   cancel) echo "$2" >> "$FAKE/cancelled" ;;
   results) echo "$(answer)/results" ;;
 esac
@@ -145,7 +147,9 @@ class Repo(unittest.TestCase):
             FLEET_OWNER="t3:test", NRESE_GATE_START_S="0", NRESE_GATE_POLL_S="0")
         policy = self.root / "empty-policy"
         policy.mkdir()
-        (policy / "hosts.toml").write_text("[fleet]\ngate_unconfirmed = []\n", encoding="utf-8")
+        # A push is refused where the overlay names no private term or no mark (scripts/lib/private_terms.py).
+        (policy / "hosts.toml").write_text("[host.zzkeyzz]\n[fleet]\ngate_unconfirmed = []\n", encoding="utf-8")
+        (policy / "publish-deny-added.txt").write_text("ZKNONE\n", encoding="utf-8")
         self.env["NRESE_BENCH_PRIVATE"] = policy.as_posix()
         self.origin = self.root / "origin.git"
         self.git(self.root, "init", "-q", "--bare", str(self.origin))
@@ -273,13 +277,19 @@ class PushGate(Repo):
                 self.git(self.repo, "checkout", "-q", "--detach", tip)
                 previous = own
 
+    def private_name(self):
+        """An overlay whose one private name is zznamezz."""
+        overlay = self.root / "overlay"
+        overlay.mkdir()
+        (overlay / "publish-deny-added.txt").write_text("ZKNONE\n", newline="\n")
+        (overlay / "hosts.toml").write_text('[host.zzkeyzz]\nhostname = "zznamezz"\n[fleet]\ngate_unconfirmed = []\n',
+                                            newline="\n")
+        self.env["NRESE_BENCH_PRIVATE"] = overlay.as_posix()
+
     def test_a_private_host_name_stops_the_push_before_the_fleet(self):
         # Spec (22 Nov: the private-terms rule, scripts/check.sh private_terms, read on the pusher's machine
         # before the fleet's tier): a private host name in a pushed commit's message stops the push, no job sent.
-        overlay = self.root / "overlay"
-        overlay.mkdir()
-        (overlay / "hosts.toml").write_text('[host.zzkeyzz]\nhostname = "zznamezz"\n', newline="\n")
-        self.env["NRESE_BENCH_PRIVATE"] = overlay.as_posix()
+        self.private_name()
         (self.repo / "a.txt").write_text("changed\n", newline="\n")
         self.git(self.repo, "commit", "-q", "-am", "runs on zznamezz")
         tip = self.git(self.repo, "rev-parse", "HEAD")
@@ -290,6 +300,107 @@ class PushGate(Repo):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("message matches", done.stdout)
         self.assertNotIn("zznamezz", done.stdout + done.stderr)
+
+    def line_then(self, *texts):
+        """refactor/engine-v2, here and on origin, with an old commit that names zznamezz and a clean one after it;
+        then a commit of a.txt with each of TEXTS here alone. The ids of the old one, the line's head and those.
+        The base names origin as the project's own repository (Cargo.toml)."""
+        self.base = self.add("Cargo.toml", f'[workspace.package]\nrepository = "{self.origin.as_posix()}"\n')
+        ids = [self.commit("b.txt", "runs on zznamezz\n"), self.commit("b.txt", "runs on a host\n")]
+        self.git(self.repo, "push", "-q", "origin", "HEAD:refs/heads/refactor/engine-v2")
+        return ids + [self.commit("a.txt", text) for text in texts]
+
+    def names_check(self, tip, ref="refs/heads/main", push=None):
+        """A push of TIP to REF from the base (PUSH: made otherwise): the files of the gate the names check let it
+        go on to, or None where it was refused; and what it said, which is never the name."""
+        self.fleet("pending")
+        before = len(self.jobs())
+        done = push() if push else self.push(("refs/heads/x", tip, ref, self.base))
+        said = done.stdout + done.stderr
+        self.assertNotIn("zznamezz", said, "SPEC names-range: the name itself is printed")
+        self.assertEqual("private terms: refused" in said, len(self.jobs()) == before, said)
+        self.assertNotEqual(done.returncode, 0, f"SPEC names-range: the push isn't stopped\n{said}")  # no verdict here
+        return (self.jobs()[before][2] if len(self.jobs()) > before else None), said
+
+    def test_a_push_to_main_is_read_for_what_the_remotes_line_doesnt_show_yet(self):
+        # Spec (23 Dec 2026: the check for private names reads what a push newly publishes): a push to main leaves
+        # out the commits the remote it goes to holds on its refactor/engine-v2 now. The gate's files stay the whole
+        # range's. A new commit's lines and message are read, and a merge's own line though both its parents are
+        # there. A package's branch is read as ever, whatever the line holds.
+        self.private_name()
+        old, line, clean, named = self.line_then("a changed\n", "on zznamezz\n")
+        files, said = self.names_check(clean)
+        self.assertEqual(files, ["a.txt", "b.txt"], f"SPEC names-range: what the line shows refuses the push\n{said}")
+        files, said = self.names_check(named)
+        self.assertEqual((files, named[:9] in said, old[:9] in said), (None, True, False), f"SPEC names-range: new\n{said}")
+        self.git(self.repo, "checkout", "-q", "--detach", clean)
+        self.git(self.repo, "commit", "-q", "--allow-empty", "-m", "for zznamezz")
+        self.assertIsNone(self.names_check(self.git(self.repo, "rev-parse", "HEAD"))[0], "SPEC names-range: a new message")
+        self.git(self.repo, "checkout", "-q", "--detach", old)
+        side = self.commit("c.txt", "c changed\n")
+        self.git(self.repo, "checkout", "-q", "--detach", line)
+        self.git(self.repo, "merge", "-q", "--no-ff", "--no-commit", side)
+        (self.repo / "c.txt").write_text("c on zznamezz\n", newline="\n")
+        self.git(self.repo, "commit", "-q", "-am", "a merge")
+        merge = self.git(self.repo, "rev-parse", "HEAD")
+        both = self.git(self.repo, "commit-tree", f"{line}^{{tree}}", "-p", line, "-p", side, "-m", "the line")
+        self.git(self.repo, "push", "-q", "origin", f"{both}:refs/heads/refactor/engine-v2")
+        files, said = self.names_check(merge)
+        self.assertEqual((files, merge[:9] in said, old[:9] in said), (None, True, False), f"SPEC names-range: a merge\n{said}")
+        self.assertIsNone(self.names_check(clean, "refs/heads/pkg/x")[0], "SPEC names-range: a package's branch")
+
+    def test_only_the_remotes_own_answer_leaves_commits_out(self):
+        # Spec (as above): no local branch, remote-tracking ref or replace ref stands for it, and with no answer every
+        # commit is read, and the check says so: no remote named, a URL Git rewrites for the read, a commit that isn't
+        # here, no such branch there. Nor does another repository's answer count, whatever its line holds: only the
+        # project's own, by the manifest committed, is known to be read and written at one address, with its whole
+        # history.
+        self.private_name()
+        old, line, clean = self.line_then("a changed\n")
+        by_hand = lambda **env: subprocess.run([BASH, "scripts/check.sh", "push"], cwd=self.repo, capture_output=True, text=True,
+                                         env={**self.env, "NRESE_PUSH_REF": "refs/heads/main", "NRESE_PUSH_BASE": self.base, **env},
+                                         timeout=120, stdin=subprocess.DEVNULL)
+        other = self.root / "other.git"
+        self.git(self.root, "init", "-q", "--bare", str(other))
+        self.git(self.repo, "push", "-q", str(other), f"{line}:refs/heads/refactor/engine-v2")
+        hidden = self.git(self.origin, "-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", f"{line}^{{tree}}", "-p", line, "-m", "x")
+        rewrite = f"url.{other.as_posix()}.insteadOf"
+        for name, spoil, push, known in (
+                ("no remote named", lambda: None, by_hand, False),
+                ("another repository", lambda: None, lambda: by_hand(NRESE_PUSH_REMOTE=other.as_posix()), False),
+                ("another one the manifest names on disk alone", lambda: (self.repo / "Cargo.toml").write_text(
+                    f'[workspace.package]\nrepository = "{other.as_posix()}"\n'),
+                 lambda: by_hand(NRESE_PUSH_REMOTE=other.as_posix()), False),
+                ("a commit that isn't here", lambda: self.git(self.origin, "update-ref", "refs/heads/refactor/engine-v2", hidden), None, False),
+                ("a rewritten URL", lambda: self.git(self.repo, "config", rewrite, self.origin.as_posix()), None, False),
+                ("no such branch there", lambda: (self.git(self.repo, "config", "--unset", rewrite),
+                                                  self.git(self.origin, "update-ref", "-d", "refs/heads/refactor/engine-v2")), None, False),
+                ("only refs here hold it", lambda: (self.git(self.origin, "update-ref", "refs/heads/refactor/engine-v2", self.base),
+                                                    self.git(self.repo, "update-ref", "refs/remotes/origin/refactor/engine-v2", clean),
+                                                    self.git(self.repo, "update-ref", "refs/heads/refactor/engine-v2", clean)), None, True),
+                ("a replace ref", lambda: self.git(self.repo, "replace", "--graft", self.base, clean), None, True)):
+            with self.subTest(name):
+                spoil()
+                files, said = self.names_check(clean, push=push)
+                self.assertEqual((files, old[:9] in said, "every commit is read" in said), (None, True, not known),
+                                 f"SPEC names-range: {name}\n{said}")
+
+    def test_which_address_is_the_projects_own(self):
+        # Spec (as above): the one the committed Cargo.toml's [workspace.package] repository names, as it is, with .git,
+        # or an https one's ssh form; compared whole. None named, two named or no file: no address is.
+        named = '[workspace.package]\nrepository = "https://forge.example/team/thing"\n'
+        own = ("https://forge.example/team/thing", "https://forge.example/team/thing.git", "git@forge.example:team/thing.git")
+        others = ("https://forge.example/team/thing/", "https://forge.example/Team/thing", "http://forge.example/team/thing",
+                  "git@forge.example:team/thing", "ssh://git@forge.example/team/thing.git", "git@other.example:team/thing.git",
+                  "https://forge.example/team/thing.git.git", "x https://forge.example/team/thing", "")
+        for text, wanted in ((named, own), (named + named.split("\n", 1)[1], ()), ("[workspace.package]\n", ()),
+                             (named.replace("workspace.", ""), ()), (None, ())):
+            self.git(self.repo, "rm", "-q", "Cargo.toml") if text is None else self.add("Cargo.toml", text)
+            self.git(self.repo, "commit", "-q", "--allow-empty", "-m", "the manifest")
+            done = subprocess.run([BASH, "-c", 'type -P python > /dev/null || python() { python3 "$@"; }  # as check.sh has it\n'
+                                   '. scripts/lib/gate-key.sh; for url; do own_repository "$url" && echo "$url"; done; exit 0',
+                                   "-", *own, *others], cwd=self.repo, capture_output=True, text=True, env=self.env, timeout=60)
+            self.assertEqual((tuple(done.stdout.splitlines()), done.returncode), (wanted, 0), f"SPEC own-address: {text!r}\n{done.stderr}")
 
     def test_growth_without_a_reason_stops_the_push_before_the_fleet(self):
         # Spec (scripts/ratchet.py, its own contract test_ratchet.py): asked on the pusher's machine, before any job.
@@ -359,6 +470,59 @@ class PushGate(Repo):
         self.assertEqual((done.returncode != 0, self.jobs()), (True, []),
                          f"SPEC push-base: a stale engine-v2 is refused before the fleet\n{done.stderr}")
         self.assertIn("fetch first", done.stderr)
+
+    def merged(self):
+        """A package published with a.txt changed, which then took in the line (its c.txt moved):
+        its published head and the new one."""
+        self.git(self.repo, "checkout", "-q", "--detach", self.base)
+        line = self.commit("c.txt", "the line moved\n")
+        self.git(self.repo, "push", "-q", "origin", "HEAD:refs/heads/refactor/engine-v2")
+        self.git(self.repo, "checkout", "-q", "--detach", self.base)
+        published = self.commit("a.txt", "a changed\n")
+        self.git(self.repo, "merge", "-q", "--no-ff", "-m", "the line", line)
+        return published, self.git(self.repo, "rev-parse", "HEAD")
+
+    def test_a_package_that_took_in_the_line_is_gated_on_its_own_files(self):
+        # Spec (23 Dec 2026): once a package took in the line, its push is gated on what it changes against the line,
+        # as its landing is, not on the line's files too; so the pass of its tier run by hand serves the push.
+        published, tip = self.merged()
+        self.fleet("done", self.tree(tip), ["a.txt"])
+        by_hand = subprocess.run([BASH, "scripts/check.sh", "push"], cwd=self.repo, capture_output=True, text=True,
+                                 env=self.env, timeout=120, stdin=subprocess.DEVNULL)
+        self.assertEqual((by_hand.returncode, [files for _, _, files in self.jobs()]), (0, [["a.txt"]]), by_hand.stderr)
+        self.fleet("pending")
+        done = self.push(("refs/heads/pkg/x", tip, "refs/heads/pkg/x", published))
+        self.assertEqual((done.returncode, len(self.jobs())), (0, 1), f"SPEC merged-line\n{done.stdout}{done.stderr}")
+
+    def test_only_a_package_and_a_line_that_answers_narrow_the_range(self):
+        # Spec (as above): a push that lands, on the line or a release branch, or goes to main keeps the range from
+        # what the remote has; so does a package's where the remote's line can't be told.
+        published, tip = self.merged()
+        self.fleet("pending")
+        refs = ("refactor/engine-v2", "release/v9", "main", "pkg/x")
+        for ref in refs:
+            if ref == "pkg/x":
+                self.git(self.origin, "update-ref", "-d", "refs/heads/refactor/engine-v2")
+            self.push(("refs/heads/x", tip, f"refs/heads/{ref}", published))
+        self.assertEqual([files for _, _, files in self.jobs()], [["c.txt"]] * len(refs), "SPEC merged-line: narrowed")
+
+    def test_no_replace_ref_or_graft_moves_the_line_for_a_package(self):
+        # Spec (as above): the commits as stored. One that made the line, moved on since, seem to hold the pushed
+        # commit would leave its files out.
+        published, tip = self.merged()
+        self.git(self.repo, "checkout", "-q", "--detach", f"{tip}^2")
+        line = self.commit("b.txt", "the line moved on\n")
+        self.git(self.repo, "push", "-q", "origin", "HEAD:refs/heads/refactor/engine-v2")
+        (self.repo / ".git/info").mkdir(exist_ok=True)
+        self.fleet("pending")
+        for spoil in (lambda: self.git(self.repo, "replace", "--graft", line, tip),
+                      lambda: (self.git(self.repo, "replace", "-d", line),
+                               self.git(self.repo, "replace", f"{tip}^2", tip)),
+                      lambda: (self.git(self.repo, "replace", "-d", f"{tip}^2"),
+                               (self.repo / ".git/info/grafts").write_text(f"{line} {tip}\n", newline="\n"))):
+            spoil()
+            self.push(("refs/heads/x", tip, "refs/heads/pkg/x", published))
+        self.assertEqual([files for _, _, files in self.jobs()], [["a.txt"]] * 3, "SPEC merged-line: the stored commits")
 
     def test_only_the_push_urls_own_branch_answers(self):
         # Spec (as above): the answer is refactor/engine-v2's own row from the URL the push goes to; a longer ref
@@ -551,8 +715,8 @@ class PushGate(Repo):
                                  f"[{own}]\n{narrower.stderr}")
 
     def test_a_pass_covers_only_its_own_commit(self):
-        """Review r1 (21 Nov 2026): the push tier draws its random seeds from the commit, and the
-        fleet checks out the commit. Another commit with the same tree and a narrower range isn't
+        """Review r1 (21 Nov 2026): the fleet checks out the commit, and its runner is the
+        commit's own. Another commit with the same tree and a narrower range isn't
         covered by the pass: it is gated on its own (here refused: no verdict)."""
         first = self.commit("a.txt", "a changed\n")
         tip = self.commit("b.txt", "b changed\n")
@@ -564,26 +728,6 @@ class PushGate(Repo):
         again = self.push(("refs/heads/pkg/y", twin, "refs/heads/pkg/y", first))
         self.assertEqual((again.returncode != 0, [rev for rev, _, _ in self.jobs()]), (True, [tip, twin]),
                          f"SPEC covering-commit: another commit of the tree passed on the pass\n{again.stderr}")
-
-    def test_a_pass_of_a_commit_with_an_older_runner_covers_nothing_narrower(self):
-        """Review r3 (21 Nov 2026): the fleet gate runs the pushed commit's own check.sh. A commit
-        whose check.sh draws its seeds from the abbreviated id (which grows where another object
-        shares its prefix) may have tried other random cases than another host would. Gated from an
-        updated checkout, its pass still counts for its exact files, but covers no narrower push:
-        that is gated on its own (here refused: no verdict)."""
-        current = (self.repo / "scripts/check.sh").read_text()
-        older = current.replace("16#${head:0:6} ", "16#$(git rev-parse --short=6 HEAD) ")
-        self.assertNotEqual(older, current, "the fixture's runner draws its seeds from the full id")
-        first = self.commit("scripts/check.sh", older)  # an older runner, committed with the change
-        tip = self.commit("b.txt", "b changed\n")
-        (self.repo / "scripts/check.sh").write_text(current, newline="\n")  # the pusher's checkout: updated
-        self.fleet("done", self.tree(tip), ["b.txt", "scripts/check.sh"])
-        done = self.push(("refs/heads/pkg/x", tip, "refs/heads/pkg/x", ZERO))
-        self.assertEqual(done.returncode, 0, f"SPEC verified: {done.stderr}")
-        self.fleet("pending")
-        narrower = self.push(("refs/heads/pkg/x", tip, "refs/heads/pkg/x", first))
-        self.assertEqual((narrower.returncode != 0, len(self.jobs())), (True, 2),
-                         f"SPEC covering-runner: a pass of an older runner covered a narrower push\n{narrower.stderr}")
 
     def test_a_record_without_its_provenance_covers_nothing(self):
         """Review r1 (21 Nov 2026): a line in the pass file that is a bare key, with no record of
@@ -733,9 +877,11 @@ class FleetGate(Repo):
 case "$1" in
   submit) n=$(( $(cat "$FAKE/n" 2> /dev/null || echo 0) + 1 )); echo $n > "$FAKE/n"
           cp "$2" "$FAKE/job-$n.toml"; echo gate-$n ;;
-  status) cat "$FAKE/status-$2" ;;
+  status) [ -e "$FAKE/status-$2" ] || { printf 'no job %s\\n  next: fleet status gate-0\\n' "$2" >&2; exit 1; }
+          cat "$FAKE/status-$2"; [ ! -e "$FAKE/failing-$2" ] ;;
   cancel) echo "$2" >> "$FAKE/cancelled" ;;
-  results) echo "$FAKE/results-$2" ;;
+  results) [ ! -e "$FAKE/ended-$2" ] || { cat "$FAKE/ended-$2"; exit 1; }
+           [ "$3" = --json ] && printf '{"path": "%s"}\\n' "$FAKE/results-$2" || echo "$FAKE/results-$2" ;;
 esac
 """
 
@@ -746,7 +892,8 @@ esac
         # Which hosts' failures count alone, and where a gate runs again: the private overlay's.
         overlay = self.root / "overlay"
         overlay.mkdir()
-        (overlay / "hosts.toml").write_text(FLEET_LISTS, newline="\n")
+        (overlay / "publish-deny-added.txt").write_text("ZKNONE\n", newline="\n")
+        (overlay / "hosts.toml").write_text('[host.zzkeyzz]\n' + FLEET_LISTS, newline="\n")
         self.env["NRESE_BENCH_PRIVATE"] = overlay.as_posix()
 
     def reset(self):
@@ -769,15 +916,17 @@ esac
         (out / "attempt").write_text(f"gate-{n}:1\n")
         (out / "gate.log").write_text("=== summary\n  0  test (1 s)\n")
 
-    def gate(self, mode="push", listed="/dev/null"):
+    def gate(self, mode="push", listed="/dev/null", stderr=subprocess.PIPE):
         """(exit, where it passed, jobs submitted, stderr) of one fleet-gate.sh run for the tip, its list
-        LISTED and that list's hash L."""
+        LISTED and that list's hash L; its stderr goes to STDERR."""
         where = self.fake / "where"
         done = subprocess.run(
             [BASH, "scripts/lib/fleet-gate.sh", mode, listed, self.tree(self.tip), "L", "ID", where.as_posix(),
-             self.tip], cwd=self.repo, capture_output=True, text=True, env=self.env, timeout=120)
+             self.tip], cwd=self.repo, stdout=subprocess.PIPE, stderr=stderr, text=True, env=self.env, timeout=120)
         submitted = int((self.fake / "n").read_text()) if (self.fake / "n").exists() else 0
-        return done.returncode, where.read_text().strip() if where.exists() else "", submitted, done.stderr
+        place, *commit = where.read_text().splitlines() if where.exists() else [""]
+        self.assertEqual(commit, [self.tip] if done.returncode == 0 else [], "SPEC its-commit: a pass names the commit it ran on")
+        return done.returncode, place, submitted, done.stderr
 
     def test_only_a_whole_consistent_record_of_this_job_gives_a_verdict(self):
         failing = [{"name": "test", "code": 1, "seconds": 1}]
@@ -814,13 +963,13 @@ esac
         for record, want in (("L", 0), ("another list", 75)):
             with self.subTest(record):
                 self.reset()
-                self.job(1, "office-pc", "done", tier="windows", list_hash=record)
+                self.job(1, "host-a", "done", tier="windows", list_hash=record)
                 code, _, _, err = self.gate("windows", listed.as_posix())
                 self.assertEqual(code, want, f"SPEC windows-select: a record of list {record!r}\n{err}")
                 job = (self.fake / "job-1.toml").read_text()
                 self.assertIn('NRESE_CONTRACTS = "test_a test_c"', job, "SPEC windows-select: the job isn't told")
         self.reset()
-        self.job(1, "office-pc", "done", tier="windows")
+        self.job(1, "host-a", "done", tier="windows")
         self.assertEqual(self.gate("windows")[0], 0)
         self.assertNotIn("NRESE_CONTRACTS", (self.fake / "job-1.toml").read_text(), "SPEC windows-select: all of them")
 
@@ -929,6 +1078,21 @@ esac
             (got, where, n, 'hosts = ["win-host"]' in (self.fake / "job-2.toml").read_text()),
             (0, "fleet:gate-2@win-host cpu=znver3 re-checking fleet:gate-1@dev-host (failed there)", 2, True),
             f"SPEC windows-unconfirmed\n{err}")
+
+    def test_a_confirming_run_lost_with_its_host_advises_no_other(self):
+        """Spec (24 Dec 2026): a call held to the host the advice names would be a first run there, and its pass
+        would say nothing of the failure that was to be confirmed. A first run lost so is advised (the control)."""
+        self.env["NRESE_FLEET_SILENT_S"] = "1"
+        failing = {"code": 1, "steps": [{"name": "test", "code": 1, "seconds": 1}]}
+        for lost in (2, 1):
+            with self.subTest(lost="the confirming run" if lost == 2 else "the first run"):
+                self.reset()
+                if lost == 2:
+                    self.job(1, "dev-host", "failed", tier="windows", **failing)
+                (self.fake / f"status-gate-{lost}").write_text(json.dumps({"state": "failed", "host": "win-host"}))
+                (self.fake / f"ended-gate-{lost}").write_text(json.dumps({"result": {"cause": "host-lost"}}))
+                got, where, n, err = self.gate("windows")
+                self.assertEqual((got, n, "win-host was lost" in where), (75, lost, lost == 1), f"SPEC lost-confirming\n{where}{err}")
 
     def test_no_gate_under_flags_its_identity_doesnt_name(self):
         """Encoded rustflags: two encoded cfgs gave one identity."""
@@ -1370,6 +1534,52 @@ class WindowsCheck(Repo):
             self.assertIn(line, text, "SPEC windows-job")
         self.assertNotIn("hosts =", text, "SPEC windows-job: the tool picked a host")
 
+    def test_a_check_whose_host_was_lost_says_last_where_the_same_call_runs_next(self):
+        """Spec (24 Dec 2026: a Windows host crashed under a merge check, and its caller had to find out where to go
+        on): the fleet says the job ended with its host, so the check's last line names the hosts the fleet would
+        run the same job on, as the next call takes them: never the lost one, one that can't run it, or one that is closed now
+        (by a rule of the fleet, or unreachable), which is named apart. One that can't take it yet is named with the
+        fleet's reason: a pause the fleet doesn't mark as one is seen there. Without such a host, or without the fleet's answer, it says that.
+        A job that ended otherwise gets no such line, results or none."""
+        tip = self.commit("a.txt", "a changed\n")
+        fleet = (self.fake / "fleet").read_text()
+        (self.fake / "fleet").write_text(fleet.replace(
+            '  results) ', '  check) cp "$2" "$FAKE/checked"; [ -s "$FAKE/check.json" ] || exit 1; cat "$FAKE/check.json" ;;\n'
+            '  results) [ "$3" != --json ] || { cat "$FAKE/ended.json"; exit; }; [ ! -e "$FAKE/none" ] || exit 1; '), newline="\n")
+        lost, linux = {"host": "lost-host", "verdict": "later"}, {"host": "linux-host", "verdict": "never"}
+        other = {"host": "other-host", "verdict": "open"}
+        paused = {"host": "paused-host", "verdict": "later", "reason": "MANUAL-PAUSE by its owner:\n" + "x" * 90,
+                  "reason_typed": {"code": "policy"}}
+        ruled = {"host": "ruled-host", "verdict": "later", "reason_typed": {"code": "policy", "rule": "r1"}}
+        down = {"host": "down-host", "verdict": "later", "reason_typed": {"code": "unreachable"}}
+        self.env.update(NRESE_GATE_HOSTS="lost-host", NRESE_FLEET_SILENT_S="1")
+        was, call = "lost-host was lost while it ran", "call again with NRESE_GATE_HOSTS='other-host'"
+        for cause, offered, results, last in (
+                ("host-lost", [lost, linux, other], True, f"{was}: {call}"),
+                ("host-lost", [lost, linux, other], False, f"{was}: {call}"),
+                ("host-lost", [lost, ruled, other, down], True, f"{was}: {call} (closed now: ruled-host down-host)"),
+                ("host-lost", [lost, paused, ruled], True, f"{was}: call again with NRESE_GATE_HOSTS='paused-host' (paused-host not "
+                 f"yet: MANUAL-PAUSE by its owner: {'x' * 63}; closed now: ruled-host)"),
+                ("host-lost", [lost, ruled], True, f"{was}; closed now: ruled-host, and no other can run it"),
+                ("host-lost", [lost, linux], True, f"{was}, and no other host of the fleet can run it"),
+                ("host-lost", None, True, f"{was}; the fleet didn't say where else it can run"),
+                ("exit:1", [lost, other], True, "no fleet verdict for"), ("exit:1", [lost, other], False, "no fleet verdict for")):
+            with self.subTest(cause=cause, offered=offered and [h["host"] for h in offered], results=results):
+                self.fleet("failed")
+                (self.fake / "status").write_text(json.dumps({"state": "failed", "host": "lost-host"}))
+                (self.fake / "none").unlink(missing_ok=True) if results else (self.fake / "none").touch()
+                (self.fake / "ended.json").write_text(json.dumps({"result": {"cause": cause, "state": "failed"}, **(
+                    {"path": (self.fake / "results").as_posix()} if results else {})}))
+                (self.fake / "check.json").write_text(json.dumps({"jobs": [{"hosts": offered}]}) if offered else "")
+                done = self.check(tip)
+                self.assertEqual(done.returncode, 75, f"SPEC lost-host\n{done.stderr}")
+                said = done.stderr.strip().splitlines()[-1]
+                self.assertTrue(said.startswith(last) if cause == "exit:1" else said == last, f"SPEC lost-host: {last}\n{done.stderr}")
+                if cause == "host-lost":
+                    asked = (self.fake / "checked").read_text()
+                    self.assertNotIn("hosts =", asked, "SPEC lost-host: asked only for the hosts the lost job was held to")
+                    self.assertNotIn(re.search(r'^id = .*$', self.submitted()[-1].read_text(), re.M).group(0) + "\n", asked)
+
     def test_only_the_merge_checks_windows_part_is_a_merge_gate(self):
         """PR #69: every Windows check got the merge-gate class, a package's own proof included.
         It is one only when its caller says the commit goes to refactor/engine-v2 (NRESE_PUSH_REF)."""
@@ -1579,7 +1789,7 @@ class WindowsSelection(Repo):
         """SPEC case 1: a full pass (its list empty) covers any selection of the same inputs."""
         tip = self.commit("a.txt", "a changed\n")
         common = Path(self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
-        (common / "nrese-gate-passed").write_text(f"{self.key(tip, [])} | {tip} fleet:gate-0@office-pc cpu=znver3\n",
+        (common / "nrese-gate-passed").write_text(f"{self.key(tip, [])} | {tip} fleet:gate-0@host-a cpu=znver3\n",
                                                   newline="\n")
         self.fleet("pending")
         done = self.check(tip)
@@ -1877,6 +2087,10 @@ class WindowsJob(Repo):
                  "tracked_changes": "", "job": f"win-{case}", "fleet_host": "win-host", "summary": True},
                 f"SPEC windows-record: case {case}")
             failed = dict([fail.split(":")]) if fail else {}
+            if code == 75:  # no step after it: no other could make a verdict of it
+                self.assertEqual([(s["name"], s["code"]) for s in result["steps"]], [("W3C data", 0), ("build", 75)],
+                                 f"SPEC windows-run: case {case}")
+                continue
             self.assertEqual([(s["name"], s["code"]) for s in result["steps"]],
                              [("W3C data", 0), ("build", int(failed.get("build", 0))),
                               ("clippy", int(failed.get("clippy", 0))), ("test", 0), ("doc tests", 0),
@@ -1912,7 +2126,7 @@ class WindowsJob(Repo):
             [BASH, "scripts/lib/windows-job.sh", tree], cwd=self.repo, stdin=subprocess.DEVNULL, capture_output=True,
             text=True, timeout=120,
             env={**self.env, "PATH": stubs.as_posix() + os.pathsep + self.env["PATH"], "FLEET_OUT": str(out),
-                 "FLEET_JOB": "win-selected", "FLEET_STEP": "1", "FLEET_HOST": "kraris-gptler",
+                 "FLEET_JOB": "win-selected", "FLEET_STEP": "1", "FLEET_HOST": "win-host",
                  "STUB_RUSTUP_LOG": (self.root / "rustup-selected").as_posix(), "NRESE_GATE_CACHE": cache.as_posix(),
                  "NRESE_CONTRACTS": "crate_scan test_a test_c"})
         self.assertEqual(done.returncode, 0, f"{done.stdout}{done.stderr}")
@@ -1971,7 +2185,8 @@ class SuitePython(unittest.TestCase):
                                 newline="\n")
             stand_in.chmod(0o755)
             self.path = f"{stand_in.parent}{os.pathsep}{self.path}"
-        self.command = [BASH, "-c", '. scripts/lib/suite-python.sh && suite_python "$@"', "-",
+        # HOOK, where set: a file of functions the shell takes first, to look on.
+        self.command = [BASH, "-c", '. "${HOOK:-/dev/null}" && . scripts/lib/suite-python.sh && suite_python "$@"', "-",
                         self.cache.as_posix(), requirements.as_posix(), self.host.as_posix()]
         digest = subprocess.run(["git", "hash-object", str(requirements)], capture_output=True, text=True,
                                 check=True).stdout.strip()
@@ -1986,6 +2201,10 @@ class SuitePython(unittest.TestCase):
         return subprocess.run([*self.command, *runtime], cwd=ROOT, capture_output=True, text=True, timeout=60,
                               env=self.environment(**extra))
 
+    def assert_used_now(self, entry: Path, since: float):
+        """ENTRY's mark says that it was used between SINCE and now, in whole seconds."""
+        self.assertTrue(int(since) <= int((entry / ".last-used").read_text()) <= time.time(), "SPEC tools-marked")
+
     def left(self) -> list:
         """The environments in the cache, whole or half."""
         return sorted(p.name for p in self.cache.glob("py-*"))
@@ -1995,12 +2214,49 @@ class SuitePython(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("the suite's Python packages didn't install", done.stderr)
         self.assertEqual(self.left(), [], "SPEC suite-python: a failed install leaves no environment, whole or half")
+        began = time.time()
         done = self.made()
         self.assertEqual((done.returncode, Path(done.stdout.strip())), (0, self.env / "bin"), done.stderr)
         self.assertEqual(self.left(), [self.env.name], "SPEC suite-python: the environment, moved into place")
+        self.assert_used_now(self.env, began)  # whoever takes it, the first too, marks it as used
+        (self.env / ".last-used").write_text("1\n")
+        began = time.time()
         made_once = self.seen.read_text()
         self.assertEqual((self.made().stdout.strip(), self.seen.read_text()), (done.stdout.strip(), made_once),
                          "SPEC suite-python: an environment there is used as it is, never made again")
+        self.assert_used_now(self.env, began)
+
+    def test_an_entrys_mark_is_whole_at_every_moment_or_the_entry_isnt_handed_out(self):
+        """Spec (23 Dec 2026: the gates' sweep reads a mark at any moment, and takes an empty or missing one for the
+        folder's own date): while a job renews the mark of an environment 30 days old, it is whole before and after
+        each write and move (HOOK's echo and mv look). One that can't be written gives no environment and says
+        why; an environment gone meanwhile is made again."""
+        self.assertEqual(self.made().returncode, 0)
+        mark, looks, hook = self.env / ".last-used", self.root / "looks", self.root / "hook.sh"
+        mark.write_text(f"{int(time.time())}\n")
+        os.utime(self.env, (time.time() - 30 * 86400,) * 2)
+        hook.write_text('look() { if [ -s "$MARK" ]; then builtin echo whole; else builtin echo torn; fi >> "$LOOKS"; }\n'
+                        'echo() { look; builtin echo "$@"; }\nmv() { look; command mv "$@"; local s=$?; look; return $s; }\n',
+                        newline="\n")
+        watched = {"HOOK": hook.as_posix(), "MARK": mark.as_posix(), "LOOKS": looks.as_posix()}
+        with self.subTest("whole while it is renewed"):
+            done = self.made(**watched)
+            self.assertEqual((done.returncode, set(looks.read_text().split())), (0, {"whole"}),
+                             f"SPEC mark-whole\n{done.stderr}")
+        mark.unlink()
+        mark.mkdir()  # nothing can be written there
+        with self.subTest("it can't be written"):
+            done = self.made()
+            self.assertEqual((done.returncode, done.stdout, "can't be marked" in done.stderr), (1, "", True),
+                             f"SPEC mark-or-nothing\n{done.stderr}")
+            self.assertEqual(self.left(), [self.env.name], "SPEC mark-or-nothing: and nothing is left beside it")
+        mark.rmdir()
+        hook.write_text('mv() { [ -e "$LOOKS" ] || { : > "$LOOKS"; rm -rf "${MARK%/*}"; }; command mv "$@"; }\n', newline="\n")
+        looks.unlink()
+        self.seen.unlink()
+        done = self.made(**watched)
+        self.assertEqual((done.returncode, self.seen.read_text(), self.left()), (0, "-m venv\n-m pip\n", [self.env.name]),
+                         f"SPEC mark-gone\n{done.stderr}")
 
     def test_a_job_that_waited_for_the_lock_uses_the_environment_made_meanwhile(self):
         """A job that found no environment removed the one another job
@@ -2027,6 +2283,7 @@ class SuitePython(unittest.TestCase):
         """A job killed while making one left its `.partial-*`, which
         nothing removed (no cache sweep runs on Windows)."""
         (self.cache / f"{self.env.name}.partial-a1b2c3" / "Lib").mkdir(parents=True)
+        (self.cache / f"{self.env.name}.partial-d4e5f6").write_text("")  # a mark it was writing
         (self.env / "Lib").mkdir(parents=True)  # and one without a Python, no environment
         done = self.made()
         self.assertEqual((done.returncode, Path(done.stdout.strip())), (0, self.env / "bin"), done.stderr)
@@ -2104,10 +2361,13 @@ class SuitePython(unittest.TestCase):
                          f"SPEC suite-python: nothing of it is left\n{done.stderr}")
         url = "https://api.nuget.org/v3-flatcontainer/python/3.13.3/python.3.13.3.nupkg\n"
         for attempt in ("fetched", "there"):
+            began = time.time()
             done = windows(sha)
             self.assertEqual((done.returncode, Path(done.stdout.strip())), (0, python),
                              f"SPEC suite-python: python.org's package, {attempt}\n{done.stderr}")
             self.assertEqual(self.seen.read_text(), url * 2, f"SPEC suite-python: fetched once ({attempt})")
+            self.assert_used_now(python.parents[1], began)
+            (python.parents[1] / ".last-used").write_text("1\n")
         python.write_text("#!/bin/sh\necho 3.12.0\n", newline="\n")  # no longer the declared build
         done = windows(sha)
         self.assertEqual((done.returncode, self.seen.read_text().count(url)), (0, 3),

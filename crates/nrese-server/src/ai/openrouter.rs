@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -68,7 +68,9 @@ impl AiProviderClient for OpenRouterClient {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            bail!("openrouter request failed with status {status}: {body}");
+            return Err(anyhow::Error::msg(status).context(format!(
+                "openrouter request failed with status {status}: {body}"
+            )));
         }
 
         let payload: OpenRouterChatResponse = response

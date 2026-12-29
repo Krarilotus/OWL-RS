@@ -36,7 +36,7 @@ layout, evaluation, parallelism, incremental maintenance, equality, machine leve
 - Distributed query processing: TriAD, AdPart, WORQ, Wukong (RDMA), Virtuoso Cluster.
 - Distributed datalog: BigDatalog; distributed RDFox (Ajileye, Motik and Horrocks).
 - Replication, high availability and consistency for knowledge graph stores.
-- Needed for: the design of G6 (coverage plan §6), the Draco runs.
+- Needed for: the design of G6 (coverage plan §6), the cluster runs.
 
 ### G3. Compact data structures for RDF
 
@@ -105,7 +105,7 @@ datatype manager, `owl:real` and `owl:rational`, satisfiability with counts.
 - Fair configurations: equal resources against each system's best configuration.
 - Memory measures: resident against committed against proportional.
 - Statistics: interleaving, confidence intervals.
-- Needed for: the fair benchmark on Draco.
+- Needed for: the fair benchmark on the cluster.
 
 ### S9. GPU acceleration of joins and datalog
 

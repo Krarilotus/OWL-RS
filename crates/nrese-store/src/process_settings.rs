@@ -2,9 +2,10 @@
 //! huge pages and the reasoning release (D16-489). The engine and the allocator keep one
 //! value each for the whole process, so they are set once: by the server from its
 //! configuration before it opens a store ([`apply_process_settings`]), otherwise by the first
-//! store the process opens. Every store opened after that leaves them as they are, so a store
-//! the server opens for itself (the system store, a draft check's scratch store) or another
-//! repository can't replace the operator's choice.
+//! store the process opens (one refused for its directory's role sets nothing). Every store
+//! opened after that leaves them as they are, so a store the server opens for itself (the
+//! system store, a draft check's scratch store) or another repository can't replace the
+//! operator's choice.
 
 use std::sync::OnceLock;
 

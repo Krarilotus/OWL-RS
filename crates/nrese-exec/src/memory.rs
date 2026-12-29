@@ -13,6 +13,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Instant;
 
+use crate::BudgetExceeded;
+use crate::stop::ROOM_GRAIN;
+
 /// Whether this target has the readers ([`process_bytes`], [`available_bytes`] and the
 /// others): Linux and Windows. Elsewhere every reading is [`Unread::Unsupported`], and a
 /// memory limit can't be enforced, so its configuration refuses one.
@@ -212,10 +215,7 @@ impl ReadOnce {
         let failed = self.failed.load(Ordering::Acquire);
         #[cfg(test)]
         self.joined.fetch_add(1, Ordering::AcqRel);
-        let mut latest = self
-            .reading
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut latest = crate::lock(&self.reading);
         let known = self.known.load(Ordering::Acquire);
         if known != 0 {
             return Ok(known);
@@ -289,15 +289,57 @@ pub fn stop_cause(reading: Reading, limit: u64) -> Option<MemoryStopCause> {
     }
 }
 
+/// Elects one caller per [`MemoryWatch::INTERVAL_MICROS`], for a reading many workers ask for:
+/// the one elected reads, and what the others are answered is their caller's to say.
+#[derive(Debug)]
+pub struct Interval {
+    started: Instant,
+    /// Microseconds after `started` of the last election (0: none yet).
+    last: AtomicU64,
+}
+
+/// Started now, no caller elected yet.
+impl Default for Interval {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            last: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Interval {
+    /// The latest election (0: none yet); it changes once per interval at most.
+    pub fn last(&self) -> u64 {
+        self.last.load(Ordering::Relaxed)
+    }
+
+    /// Whether this caller is elected: none was yet, or the last one an interval ago.
+    pub fn due(&self, now: Instant) -> bool {
+        let now = u64::try_from(now.saturating_duration_since(self.started).as_micros())
+            .unwrap_or(u64::MAX);
+        let last = self.last();
+        (last == 0 || now.saturating_sub(last) >= MemoryWatch::INTERVAL_MICROS)
+            && self
+                .last
+                .compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+    }
+
+    /// Elects the next caller whenever it asks.
+    fn reset(&self) {
+        self.last.store(0, Ordering::Relaxed);
+    }
+}
+
 /// A process-wide limit and its latest reading ([`PROCESS`]), read with `read`.
 struct ProcessLimit {
     /// 0: none.
     limit: AtomicU64,
-    /// Microseconds since `epoch` of the last reading.
-    last: AtomicU64,
-    /// That reading's [`MemoryStopCause`], as its code.
+    /// When it is read; made at the first poll.
+    every: OnceLock<Interval>,
+    /// The latest reading's [`MemoryStopCause`], as its code.
     stopped: AtomicU8,
-    epoch: OnceLock<Instant>,
     read: fn() -> Reading,
 }
 
@@ -305,16 +347,17 @@ impl ProcessLimit {
     const fn new(read: fn() -> Reading) -> Self {
         Self {
             limit: AtomicU64::new(0),
-            last: AtomicU64::new(0),
+            every: OnceLock::new(),
             stopped: AtomicU8::new(0),
-            epoch: OnceLock::new(),
             read,
         }
     }
 
     fn set(&self, limit: u64) {
         self.limit.store(limit, Ordering::Relaxed);
-        self.last.store(0, Ordering::Relaxed);
+        if let Some(every) = self.every.get() {
+            every.reset();
+        }
         self.stopped.store(0, Ordering::Relaxed);
     }
 
@@ -325,22 +368,10 @@ impl ProcessLimit {
     /// Whether the latest reading stops work, and why, from that one reading.
     fn stop(&self) -> Option<MemoryStopCause> {
         let limit = self.limit()?;
-        let epoch = self.epoch.get_or_init(Instant::now);
-        let now = u64::try_from(epoch.elapsed().as_micros())
-            .unwrap_or(u64::MAX)
-            .max(1);
-        let latest = || MemoryStopCause::of(self.stopped.load(Ordering::Relaxed));
-        let last = self.last.load(Ordering::Relaxed);
-        if last != 0 && now.saturating_sub(last) < MemoryWatch::INTERVAL_MICROS {
-            return latest();
-        }
+        let every = self.every.get_or_init(Interval::default);
         // One reader per interval; the others go on with the last answer.
-        if self
-            .last
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-        {
-            return latest();
+        if !every.due(Instant::now()) {
+            return MemoryStopCause::of(self.stopped.load(Ordering::Relaxed));
         }
         let cause = stop_cause((self.read)(), limit);
         self.stopped
@@ -403,9 +434,8 @@ pub fn process_limit_exceeded() -> bool {
 #[derive(Debug)]
 pub struct MemoryWatch {
     limit: u64,
-    started: Instant,
-    /// Microseconds after `started` of the last reading.
-    last: AtomicU64,
+    /// When the memory is read.
+    every: Interval,
     /// Why it stopped, as a [`MemoryStopCause`]'s code (0: it didn't); set once.
     stopped: AtomicU8,
     read: fn() -> Reading,
@@ -425,8 +455,7 @@ impl MemoryWatch {
     pub fn with_reader(limit: u64, read: fn() -> Reading) -> Self {
         Self {
             limit,
-            started: Instant::now(),
-            last: AtomicU64::new(0),
+            every: Interval::default(),
             stopped: AtomicU8::new(0),
             read,
         }
@@ -444,6 +473,29 @@ impl MemoryWatch {
         (self.read)().map(|held| self.limit.saturating_sub(held))
     }
 
+    /// Admits `bytes` about to be allocated: from [`ROOM_GRAIN`] up against the room read now
+    /// ([`Self::room`]), which counts what is already live. A smaller allocation goes on the
+    /// latest memory sample. A refusal is the caller's to pass on: the watch goes on.
+    pub fn admit(&self, bytes: usize) -> Result<(), BudgetExceeded> {
+        if bytes < ROOM_GRAIN {
+            return Ok(());
+        }
+        let reading = self.room().ok();
+        if reading.is_some_and(|room| u64::try_from(bytes).is_ok_and(|bytes| bytes <= room)) {
+            return Ok(());
+        }
+        let narrow = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
+        Err(BudgetExceeded {
+            limit: narrow(self.limit),
+            requested: bytes,
+            used: narrow(self.limit.saturating_sub(reading.unwrap_or(0))),
+            shared: true,
+            unread: reading.is_none(),
+            rows: None,
+            for_held: false,
+        })
+    }
+
     /// Why it stopped, once [`Self::exceeded`] said so; `None` before.
     pub fn cause(&self) -> Option<MemoryStopCause> {
         MemoryStopCause::of(self.stopped.load(Ordering::Relaxed))
@@ -455,17 +507,8 @@ impl MemoryWatch {
         if self.stopped.load(Ordering::Relaxed) != 0 {
             return true;
         }
-        let now = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let last = self.last.load(Ordering::Relaxed);
-        if now.saturating_sub(last) < Self::INTERVAL_MICROS && last != 0 {
-            return false;
-        }
         // One reader per interval; the others go on with the old answer.
-        if self
-            .last
-            .compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-        {
+        if !self.every.due(Instant::now()) {
             return false;
         }
         let Some(cause) = stop_cause((self.read)(), self.limit) else {
@@ -778,9 +821,7 @@ mod imp {
 
     pub fn peak_process_bytes() -> Option<u64> {
         let status = std::fs::read_to_string("/proc/self/status").ok()?;
-        let line = status.lines().find(|line| line.starts_with("VmHWM:"))?;
-        let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-        Some(kib * 1024)
+        super::meminfo_bytes(&status, "VmHWM:")
     }
 
     /// Writing 5 resets the high-water mark to the resident set (Linux 4.0 on).
@@ -924,7 +965,8 @@ fn statm_bytes(text: &str, page: u64) -> Option<Statm> {
     })
 }
 
-/// A `/proc/meminfo` field (`MemTotal:`, `MemAvailable:`) in bytes.
+/// A `/proc/meminfo` field (`MemTotal:`, `MemAvailable:`) in bytes, or one of
+/// `/proc/self/status`, whose lines are alike.
 #[cfg(any(target_os = "linux", test))]
 fn meminfo_bytes(text: &str, field: &str) -> Option<u64> {
     let line = text.lines().find(|line| line.starts_with(field))?;
@@ -998,7 +1040,8 @@ mod tests {
     use super::*;
 
     /// The process limit is read as set, holds past it, and doesn't latch: under a limit
-    /// no process meets again, it no longer holds. In a process of its own ([`alone`]), as
+    /// no process meets again, it no longer holds. A new limit is read at once, not an
+    /// interval after the last reading. In a process of its own ([`alone`]), as
     /// the limit is the process's; the limit it found is set again.
     ///
     /// [`alone`]: crate::measure::alone
@@ -1015,6 +1058,8 @@ mod tests {
         assert_eq!(process_limit_stop(), Some(MemoryStopCause::OverLimit));
         set_process_limit(u64::MAX);
         assert!(!process_limit_exceeded(), "no process holds that much");
+        set_process_limit(1);
+        assert!(process_limit_exceeded(), "a new limit is read at once");
         set_process_limit(0);
         assert_eq!(process_limit(), None);
         assert!(!process_limit_exceeded());
@@ -1421,7 +1466,10 @@ mod tests {
 
     #[test]
     fn a_watch_trips_past_its_limit_and_stays_tripped() {
-        assert!(!MemoryWatch::new(u64::MAX).exceeded());
+        let within = MemoryWatch::new(u64::MAX);
+        assert!(!within.exceeded());
+        // Asked again at once: not either, whether that reads the memory anew or not.
+        assert!(!within.exceeded(), "nor when asked again at once");
         let watch = MemoryWatch::new(1);
         assert!(watch.exceeded());
         assert!(watch.exceeded());
@@ -1552,6 +1600,20 @@ mod tests {
         assert_eq!(state().as_deref(), Some("1"));
         assert!(set_transparent_huge_pages(incoming.as_deref() == Some("1")));
         assert_eq!(state(), incoming);
+    }
+
+    #[test]
+    fn one_caller_is_elected_per_interval() {
+        let interval = Interval::default();
+        let now = Instant::now();
+        assert!(interval.due(now));
+        assert!(!interval.due(now));
+        let later = now + std::time::Duration::from_micros(2 * MemoryWatch::INTERVAL_MICROS);
+        assert!(interval.due(later));
+        assert!(!interval.due(later));
+        interval.reset();
+        assert!(interval.due(later), "the first to ask after a reset");
+        assert!(!interval.due(later));
     }
 
     /// Spec ([`MemoryWatch::exceeded`]: a watch with no reading yet reads at its first poll): a watch made

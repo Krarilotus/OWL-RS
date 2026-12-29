@@ -27,7 +27,7 @@ import unittest
 
 import isolation  # the suite's git environment policy (inherit())
 
-READS = ("scripts/check.sh", "scripts/lib/target_list.py")
+READS = ("scripts/check.sh",)
 
 ROOT = Path(__file__).resolve().parents[3]
 BASH = shutil.which("bash")
@@ -50,9 +50,7 @@ RECORD = '#!/bin/sh\necho "{name} $*" >> "$CALLS"\nexit 0\n'
 # ALONE_FAILS ("crate:exit ..."): `check` of each crate it names, with its test targets, exits so: one
 # whose tests don't compile alone (101), or the guard refusing the build (75).
 STUBS = {
-    # A test run reports one test run, as libtest's result line does (the seeds step counts them).
     "scripts/cargo-guarded.sh": '#!/bin/sh\necho "guarded ${NRESE_FUZZ_SEED:+seed=$NRESE_FUZZ_SEED }$*" >> "$CALLS"\n'
-                                '[ "$1" != test ] || echo "test result: ok. 1 passed; 0 failed; 0 ignored"\n'
                                 '[ "$1" = check ] || exit 0\ncase " $* " in *" --tests "*) ;; *) exit 0 ;; esac\n'
                                 'for fail in ${ALONE_FAILS:-}; do [ "${fail%%:*}" != "$4" ] || exit "${fail#*:}"; done\n'
                                 'exit 0\n',
@@ -60,32 +58,24 @@ STUBS = {
     "scripts/check-locks.sh": RECORD.format(name="locks"),
     "scripts/check-features.sh": RECORD.format(name="features"),
     "scripts/check-names.sh": RECORD.format(name="names"),
+    "scripts/check-doc-paths.py": "",  # every path the documents name exists (check.sh guards)
     "scripts/miri.sh": RECORD.format(name="miri"),
     "scripts/check-python-names.py": 'import os, sys\nopen(os.environ["CALLS"], "a")'
                                      '.write("python-names " + " ".join(sys.argv[1:]) + "\\n")\n',
     "scripts/lib/test-targets.py": 'import sys\nprint("-p " + sys.argv[2] + " --lib")\n',
-    "scripts/lib/fuzz-targets.txt": "alpha:lib:random\nbeta:lib:random\n",
     "scripts/lib/gate-tools.txt": "cargo-deny 0.20.2\n",  # the dependency checks' pin (check.sh deny_version)
-    "scripts/lib/source-scans.txt": "",  # no test reads a file outside its crate (check.sh source_scans)
     "benches/suite/tests/isolation.py": 'import os\nopen(os.environ["CALLS"], "a").write("suite\\n")\n',
     # Contracts the tier selects by what they read (benches/suite/tests/contracts.py, copied in as it
     # is): one of the gate's scripts, and the crate scan, which a crate's sources reach.
     "benches/suite/tests/test_gate.py": 'READS = ("scripts/",)\n',
     "benches/suite/tests/crate_scan.py": 'READS = ("crates/**/src/**/*.rs",)\n',
     "crates/alpha/Cargo.toml": '[package]\nname = "alpha"\n',
+    "crates/alpha/src/lib.rs": "fn seeded_walk() {}\n",
     "crates/beta/Cargo.toml": '[package]\nname = "beta"\n',
+    "crates/beta/src/lib.rs": "fn seeded_walk() {}\nfn checkout_read() {}\n",  # check.sh named_tests
     "apps/nrese-console/package.json": "{}\n",
 }
 TOOLS = {"cargo": CARGO, "npm": RECORD.format(name="npm"), "npx": RECORD.format(name="npx")}
-# git on a host whose repository holds another object sharing the commit's first six hex digits:
-# `rev-parse --short=6 HEAD` gives seven; anything else, git itself (REAL_GIT, filled in by the test).
-AMBIGUOUS_GIT = """#!/bin/sh
-if [ "$*" = "rev-parse --short=6 HEAD" ]; then
-  "REAL_GIT" rev-parse HEAD | cut -c1-7
-  exit
-fi
-exec "REAL_GIT" "$@"
-"""
 # The crate part of a list, fixed within a comparison: none, a crate others depend on, the crate
 # depending on it, a workspace-wide file (every crate).
 CRATE_PARTS = (frozenset(), frozenset({"crates/alpha/src/lib.rs"}), frozenset({"crates/beta/src/lib.rs"}),
@@ -122,7 +112,7 @@ def side_checks(stdout, calls):
 
 def facts(stdout, calls):
     """What one run of the tier did, as a set: each step of its summary; each crate linted; each crate
-    tested, fully or fast (fully includes fast); each crate whose random tests ran; each crate compiled
+    tested, fully or fast (fully includes fast); each crate whose random tests ran, or whose source scans; each crate compiled
     alone; each Python file whose names were checked."""
     done = {("step", m) for m in re.findall(r"(?m)^ +\d+  (.+) \(\d+ s\)$", stdout)}
     for line in calls:
@@ -136,6 +126,8 @@ def facts(stdout, calls):
             done |= {("seeds", c) for c in crates}
         elif words[1] == "clippy":
             done |= {("clippy", c) for c in crates}
+        elif words[1] == "test" and "checkout_" in words:
+            done |= {("scans", c) for c in crates}
         elif words[1] == "test":
             fully = "--tests" in words
             done |= {("test", c, "fast") for c in crates} | {("test", c, "full") for c in crates if fully}
@@ -174,7 +166,6 @@ class PushTierMonotone(unittest.TestCase):
             (cls.repo / rel).parent.mkdir(parents=True, exist_ok=True)
             (cls.repo / rel).write_text(text, newline="\n")
         shutil.copy(ROOT / "benches/suite/tests/contracts.py", cls.repo / "benches/suite/tests/contracts.py")
-        shutil.copy(ROOT / "scripts/lib/target_list.py", cls.repo / "scripts/lib/target_list.py")
         (cls.repo / "scripts/cargo-guarded.sh").chmod(0o755)  # check.sh runs it, as the tree's is
         for args in (["add", "-A"], ["commit", "-q", "-m", "base"],
                      ["update-ref", "refs/remotes/origin/refactor/engine-v2", "HEAD"]):
@@ -183,17 +174,14 @@ class PushTierMonotone(unittest.TestCase):
             cls.runs = dict(zip(TABLE, pool.map(cls.tier, range(len(TABLE)), TABLE)))
 
     @classmethod
-    def tier(cls, n, files, first=None, alone_fails=""):
-        """The tier's run over FILES, with FIRST's tools first on PATH and ALONE_FAILS's crate failing to
-        compile alone: (exit code, its standard output, its calls, all its output)."""
+    def tier(cls, n, files, alone_fails=""):
+        """The tier's run over FILES, with ALONE_FAILS's crate failing to compile alone: (exit code, its standard output, its calls, all its output)."""
         own = cls.root / f"run-{n}"
         own.mkdir()
         (own / "files").write_text("".join(f"{f}\n" for f in sorted(files)), newline="\n")
         calls = own / "calls"
         env = {**cls.env, "CALLS": calls.as_posix(), "NRESE_FILES_FROM": (own / "files").as_posix(),
                "ALONE_FAILS": alone_fails}
-        if first:
-            env["PATH"] = first.as_posix() + os.pathsep + env["PATH"]
         done = subprocess.run([BASH, "scripts/check.sh", "push"], cwd=cls.repo, capture_output=True, text=True,
                               env=env, timeout=120, stdin=subprocess.DEVNULL)
         lines = calls.read_text().splitlines() if calls.exists() else []
@@ -205,15 +193,15 @@ class PushTierMonotone(unittest.TestCase):
                 self.assertEqual(code, 0, out)
 
     def test_one_crates_file_runs_its_checks_and_its_dependents_fast_tests(self):
-        # Worked by hand from the push tier's description (scripts/check.sh's header): alpha changed,
+        # Worked by hand from the push tier's case (scripts/check.sh): alpha changed,
         # beta depends on it; a crate's sources reach the crate scan (its own step); the source scans run
-        # on every push (none listed here). The fixture's reading of a run, checked once.
+        # on every push (beta's). The fixture's reading of a run, checked once.
         _, stdout, calls, out = self.runs[frozenset({"crates/alpha/src/lib.rs"})]
-        steps = {"fmt", "clippy", "W3C data", "test", "seeds", "locks", "features", "crates alone",
-                 "source scans", "crate scan"}
+        steps = {"fmt", "clippy", "docs", "W3C data", "test", "seeds", "crates alone",
+                 "source scans", "crate scan", "document paths"}
         expected = {("step", s) for s in steps} | {("clippy", "alpha"), ("test", "alpha", "full"),
                                                    ("test", "alpha", "fast"), ("test", "beta", "fast"),
-                                                   ("seeds", "alpha"), ("alone", "alpha"), ("alone", "beta")}
+                                                   ("seeds", "alpha"), ("scans", "beta"), ("alone", "alpha"), ("alone", "beta")}
         self.assertEqual(facts(stdout, calls), expected, f"SPEC push-tier-selection: the run as read\n{out}")
 
     def test_a_crate_that_fails_to_compile_alone_fails_the_tier(self):
@@ -230,26 +218,6 @@ class PushTierMonotone(unittest.TestCase):
         code, stdout, _, out = self.tier(len(TABLE) + 2, {"crates/alpha/src/lib.rs"}, alone_fails="alpha:75 beta:101")
         self.assertEqual(code, 75, f"SPEC crates-alone: a later failure turned the guard's 75 into a verdict\n{out}")
         self.assertRegex(stdout, r"(?m)^ +75  crates alone \(\d+ s\)$", out)
-
-    def test_the_seeds_come_from_the_full_commit_id(self):
-        """Review r2 (21 Nov 2026): the random tests' seeds are drawn from the commit, its id's first six
-        hex digits, the same on every host. A host whose repository holds another object sharing those
-        six digits abbreviates the id longer (`git rev-parse --short=6` gives seven); the seeds don't
-        change with it. Here git stands in for such a host: it answers that abbreviation with seven
-        digits and runs everything else as git does."""
-        ambiguous = self.root / "ambiguous"
-        ambiguous.mkdir(exist_ok=True)
-        (ambiguous / "git").write_text(AMBIGUOUS_GIT.replace("REAL_GIT", shutil.which("git").replace("\\", "/")),
-                                       newline="\n")
-        (ambiguous / "git").chmod(0o755)
-        head = subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD"], capture_output=True, text=True,
-                              env=self.env, check=True).stdout.strip()
-        base = int(head[:6], 16) % 100000 + 1000
-        code, _, calls, out = self.tier(len(TABLE), {"crates/alpha/src/lib.rs"}, first=ambiguous)
-        self.assertEqual(code, 0, out)
-        seeds = [w.split("=", 1)[1] for line in calls for w in line.split()[1:2] if w.startswith("seed=")]
-        self.assertEqual(seeds, [str(base), str(base + 1), str(base + 2)],
-                         f"SPEC seeds-from-the-commit: seeds not drawn from the id's first six digits\n{out}")
 
     def test_files_reaching_no_crate_only_add_checks(self):
         for smaller, larger in ((s, t) for s in TABLE for t in TABLE if s < t):

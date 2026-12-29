@@ -5,12 +5,14 @@
 //!     [--store DIR] [--load FILE]... --queries DIR [--runs 5] [--warmup 1] [--batch 1 [--batch-queries A,B]] \
 //!     [--timeout-s 120] [--only SUBSTRING] [--label NAME] [--json OUT] [--baseline JSON] \
 //!     [--explain] [--qerror] [--format tsv|json|xml|csv] [--shapes FILE]
-//!     [--shacl-report FILE] [--reason MODE]
-//!     [--rules FILE.n3] [--reason-runs 1] [--results DIR] [--routes] [--commits FILE]
-//!     [--readers 0] [--clients N --duration-s 10] [--threads N] [--export FILE]
+//!     [--shacl-report FILE] [--shacl-gate off|enforce [--gate-probe FILE] [--gate-passes FILE]]
+//!     [--reason MODE]
+//!     [--rules FILE.n3] [--reason-runs 1] [--results DIR] [--routes]
+//!     [--commits FILE [--first-read]] [--then-commits FILE]... [--readers 0] [--clients N --duration-s 10] [--threads N]
+//!     [--export FILE]
 //!     [--canonicalize FILE]... [--prepare-vector-graph DIM:METRIC] [--read-graphs IRI,...]
 //!     [--replication COMMITS:QUADS [--store DIR] [--replication-probe swap-one]]
-//!     [--held-views N,...] [--staggered-views VIEWS:ROWS]
+//!     [--transaction FILE] [--disk-proof] [--killed | --reopened] [--held-views N,...] [--staggered-views VIEWS:ROWS]
 //!     [--recovery-prepare COMMITS:QUADS] [--recovery COMMITS:QUADS --store DIR --load FILE]
 //!     [--support-sets K|off] [--support-reader FILE [--support-commits FILE] [--support-updates FILE]]
 //! cargo run --release -p nrese-store --example perf_lab -- generate KIND OUT [key=value]...
@@ -28,7 +30,8 @@
 //!   that also has long ones). The result is serialised as the server
 //!   would (TSV for SELECT, JSON for ASK, N-Triples for CONSTRUCT/DESCRIBE) into a
 //!   counting sink, so evaluation, term decoding and serialisation are all included.
-//! - **Report:** rows, p50, min and max per query, peak memory (Linux), and a JSON file
+//! - **Report:** its settings (`settings`; with `--settings` them alone, no data read), rows,
+//!   p50, min and max per query, peak memory (Linux), and a JSON file
 //!   for `benches/baselines/`. `--baseline` adds the ratio against an earlier JSON report.
 //!   `--shapes` loads a SHACL shapes file into the shapes graph and times validating the
 //!   data against it (`--runs` times), before the queries; `--shacl-report FILE` writes
@@ -66,12 +69,39 @@
 //!   and phases in the report). `--commits FILE` applies one SPARQL update per line as a
 //!   commit through the mutation pipeline, which maintains the closure, with `--readers N`
 //!   threads running the query set meanwhile; after the commits the closure is computed
-//!   afresh and must have the same size. `--clients N` runs the query set on N threads for
-//!   `--duration-s`. `--threads N` sizes the thread pool (1: single-threaded). `--export`
+//!   afresh and must have the same size. A commit that is refused ends them, its time apart
+//!   (`refused_ms`). With `--first-read` the thread that commits runs one query of the set right
+//!   after each commit, then the same once more, timed apart (`first_reads`): what a reader
+//!   waits for the new revision.
+//!   `--then-commits FILE` (repeatable) measures the query set again on a store that took
+//!   commits: after the measurement above, FILE's updates are applied, one commit per line, and
+//!   every query measured as `NAME@STEM` (FILE's stem); a second file goes on from there. The
+//!   report's `states` tell what each measurement ran on (`modes::State`). `--after-only` leaves
+//!   out the first measurement, on the loaded store.
+//!   `--disk-proof`, with `--commits`, proves what they did with the disk, on a store on disk or in
+//!   memory, and times the disk's own part between and after them (the report's `disk`, `disk.rs`).
+//!   `--killed`, with `--store`, `--load` and `--commits`, does that in a child of this program and kills
+//!   it; `--reopened`, with `--store`, opens what it left, times the open and the queries after it, and
+//!   proves that the log was replayed (the report's `reopen`, `crash.rs`).
+//!   `--transaction FILE` asks the queries again inside a transaction that holds FILE's updates
+//!   and is never committed (the report's `transaction`, `pending.rs`).
+//!   `--cache-bytes N` gives the store a result cache (0, the lab's default: none; `default`: the
+//!   one a store has that sets none). `--cache-hits` reports what it answered in each query's
+//!   measured runs (`cache_hits`). The reading walks the whole cache just before them, outside
+//!   the time but not without effect on it, so only a case that needs it asks. `--empty-cache`
+//!   empties it before each execution, inside the time: every one computes its answer and keeps it;
+//!   each query's `cache_entries` is what the last one left in it.
+//!   `--shacl-gate off|enforce` sets the store's SHACL commit gate for `--commits` (shapes from
+//!   `--shapes`), and the report's `gate` proves what it did (`modes::gate`): the commits it
+//!   checked; whether it then refused `--gate-probe FILE`, one update that violates a shape, and
+//!   let `--gate-passes FILE` through, one that did until the commits changed the shapes; and
+//!   whether a validation of the whole store found the same before and after the commits.
+//!   `--clients N` runs the query set on N threads for `--duration-s`. `--threads N` sizes the thread pool (1: single-threaded). `--export`
 //!   writes the store's statements, inferred ones included, as N-Triples (the closure the
 //!   stores without reasoning load). `--canonicalize` canonicalises blank nodes.
 //!   `--parse-turtle FILE` parses a Turtle file `--runs` times on one thread, nothing stored
-//!   (the Turtle parser alone); `--split-turtle FILE:PARTS` cuts it into up to PARTS chunks
+//!   (the Turtle parser alone); `--read FILE` reads a file of any format as a bulk load reads
+//!   Binary RDF or RDF/XML; `--split-turtle FILE:PARTS` cuts a Turtle file into up to PARTS chunks
 //!   as bulk load does, nothing parsed (the skim alone). The file comes first: the native
 //!   bench runtime maps a container path only at the start of a word.
 //!   `--prepare-vector-graph 64:cosine` synchronously prepares that vector space before
@@ -104,8 +134,11 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
+mod crash;
+mod disk;
 mod generate;
 mod modes;
+mod pending;
 mod recovery;
 mod support;
 #[allow(dead_code)]
@@ -120,8 +153,8 @@ use std::time::{Duration, Instant};
 
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, UserRules};
 use nrese_store::{
-    BulkLoadRequest, CancellationToken, GraphTarget, MutationPipeline, PreparedQuery,
-    QueryResultKind, ShaclValidationRequest, SolutionsResultFormat, SparqlQueryRequest,
+    BulkLoadRequest, CancellationToken, GateSeverity, GraphTarget, MutationPipeline, PreparedQuery,
+    QueryResultKind, ShaclGate, ShaclValidationRequest, SolutionsResultFormat, SparqlQueryRequest,
     StoreConfig, StoreService,
 };
 
@@ -321,6 +354,28 @@ mod freed_tests {
         assert_eq!(freed, Some(4096));
     }
 
+    /// Spec: the tests of one process share the two switches, and some call `run`. A run without
+    /// the options leaves a count that is on, or a measurement beside it would read nothing.
+    #[test]
+    fn a_run_leaves_a_count_that_is_on() {
+        use std::sync::atomic::Ordering;
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("nrese-switches-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        std::fs::write(dir.join("q.rq"), "SELECT (7 AS ?n) {}").expect("written");
+        let raw = vec!["--queries".to_owned(), dir.display().to_string()];
+        let args = super::parse_args(raw).expect("arguments");
+        let switches = [&super::COUNT_ALLOCATIONS, &super::COUNT_LIVE];
+        let before = switches.map(|switch| switch.swap(true, Ordering::SeqCst));
+        let ended = super::run(&args, &mut super::Report::default()).map_err(|e| e.to_string());
+        let on = switches.map(|switch| switch.load(Ordering::SeqCst));
+        for (switch, was) in switches.into_iter().zip(before) {
+            switch.store(was, Ordering::SeqCst);
+        }
+        std::fs::remove_dir_all(&dir).expect("removed");
+        assert_eq!((ended, on), (Ok(()), [true, true]));
+    }
+
     /// `--count-allocations` alone counts calls and bytes, as base's perf lab does: the live
     /// count (and so its peaks) stays where it was, however much is held. (Holding `ONE`: no
     /// `bytes_freed_by` switches live counting on meanwhile.)
@@ -448,20 +503,35 @@ struct Args {
     json: Option<PathBuf>,
     baseline: Option<PathBuf>,
     explain: bool,
+    /// Report the settings and stop before any data is read.
+    settings: bool,
     faults: bool,
     qerror: bool,
     format: SolutionsResultFormat,
     shapes: Option<PathBuf>,
     shacl_report: Option<PathBuf>,
+    shacl_gate: Option<ShaclGate>,
+    gate_probe: Option<PathBuf>,
+    gate_passes: Option<PathBuf>,
     reason: Option<ReasoningMode>,
     rules: Option<PathBuf>,
     reason_runs: usize,
     results: Option<PathBuf>,
     routes: bool,
     commits: Option<PathBuf>,
+    first_read: bool,
+    then_commits: Vec<PathBuf>,
+    after_only: bool,
+    disk_proof: bool,
+    killed: bool,
+    to_be_killed: bool,
+    reopened: bool,
+    transaction: Option<PathBuf>,
     readers: usize,
     clients: Vec<usize>,
     cache_bytes: usize,
+    cache_hits: bool,
+    empty_cache: bool,
     /// A durable store's automatic checkpoint threshold, in WAL bytes (unset: the default).
     checkpoint_after_wal_bytes: Option<u64>,
     duration: Duration,
@@ -473,6 +543,7 @@ struct Args {
     parse_only: bool,
     kernel: Option<String>,
     parse_turtle: Option<PathBuf>,
+    read: Option<PathBuf>,
     split_turtle: Option<(usize, PathBuf)>,
     replication: Option<String>,
     replication_probe: bool,
@@ -492,7 +563,7 @@ struct Args {
     support_updates: Option<PathBuf>,
 }
 
-fn parse_args() -> Result<Args, String> {
+fn parse_args(raw: Vec<String>) -> Result<Args, String> {
     let mut args = Args {
         store: None,
         load: Vec::new(),
@@ -507,20 +578,34 @@ fn parse_args() -> Result<Args, String> {
         json: None,
         baseline: None,
         explain: false,
+        settings: false,
         faults: false,
         qerror: false,
         format: SolutionsResultFormat::Tsv,
         shapes: None,
         shacl_report: None,
+        shacl_gate: None,
+        gate_probe: None,
+        gate_passes: None,
         reason: None,
         rules: None,
         reason_runs: 1,
         results: None,
         routes: false,
         commits: None,
+        first_read: false,
+        then_commits: Vec::new(),
+        after_only: false,
+        disk_proof: false,
+        killed: false,
+        to_be_killed: false,
+        reopened: false,
+        transaction: None,
         readers: 0,
         clients: Vec::new(),
         cache_bytes: 0,
+        cache_hits: false,
+        empty_cache: false,
         checkpoint_after_wal_bytes: None,
         duration: Duration::from_secs(10),
         threads: None,
@@ -531,6 +616,7 @@ fn parse_args() -> Result<Args, String> {
         parse_only: false,
         kernel: None,
         parse_turtle: None,
+        read: None,
         split_turtle: None,
         replication: None,
         replication_probe: false,
@@ -549,7 +635,7 @@ fn parse_args() -> Result<Args, String> {
         support_commits: None,
         support_updates: None,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = raw.into_iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
@@ -571,11 +657,21 @@ fn parse_args() -> Result<Args, String> {
             "--json" => args.json = Some(value()?.into()),
             "--baseline" => args.baseline = Some(value()?.into()),
             "--explain" => args.explain = true,
+            "--settings" => args.settings = true,
             "--faults" => args.faults = true,
             "--results" => args.results = Some(value()?.into()),
             "--qerror" => args.qerror = true,
             "--shapes" => args.shapes = Some(value()?.into()),
             "--shacl-report" => args.shacl_report = Some(value()?.into()),
+            "--shacl-gate" => {
+                args.shacl_gate = Some(match value()?.as_str() {
+                    "off" => ShaclGate::Off,
+                    "enforce" => ShaclGate::Enforce(GateSeverity::Violation),
+                    other => return Err(format!("--shacl-gate off|enforce, not {other}")),
+                })
+            }
+            "--gate-probe" => args.gate_probe = Some(value()?.into()),
+            "--gate-passes" => args.gate_passes = Some(value()?.into()),
             "--reason" => {
                 let name = value()?;
                 args.reason = Some(
@@ -591,14 +687,25 @@ fn parse_args() -> Result<Args, String> {
             }
             "--routes" => args.routes = true,
             "--commits" => args.commits = Some(value()?.into()),
+            "--first-read" => args.first_read = true,
+            "--then-commits" => args.then_commits.push(value()?.into()),
+            "--after-only" => args.after_only = true,
+            "--disk-proof" => args.disk_proof = true,
+            crash::KILLED => args.killed = true,
+            crash::TO_BE_KILLED => args.to_be_killed = true,
+            "--reopened" => args.reopened = true,
+            "--transaction" => args.transaction = Some(value()?.into()),
             "--readers" => {
                 args.readers = value()?.parse().map_err(|e| format!("--readers: {e}"))?
             }
             "--cache-bytes" => {
-                args.cache_bytes = value()?
-                    .parse()
-                    .map_err(|e| format!("--cache-bytes: {e}"))?
+                args.cache_bytes = match value()?.as_str() {
+                    "default" => nrese_store::DEFAULT_QUERY_CACHE_BYTES,
+                    bytes => bytes.parse().map_err(|e| format!("--cache-bytes: {e}"))?,
+                }
             }
+            "--cache-hits" => args.cache_hits = true,
+            "--empty-cache" => args.empty_cache = true,
             "--checkpoint-after-wal-bytes" => {
                 args.checkpoint_after_wal_bytes = Some(
                     value()?
@@ -628,6 +735,7 @@ fn parse_args() -> Result<Args, String> {
             "--parse-only" => args.parse_only = true,
             "--kernel" => args.kernel = Some(value()?),
             "--parse-turtle" => args.parse_turtle = Some(value()?.into()),
+            "--read" => args.read = Some(value()?.into()),
             "--split-turtle" => {
                 let spec = value()?;
                 let (file, parts) = spec
@@ -716,6 +824,18 @@ fn parse_args() -> Result<Args, String> {
     if args.runs == 0 || args.reason_runs == 0 || args.batch == 0 {
         return Err("--runs, --reason-runs and --batch must be > 0".into());
     }
+    if args.after_only && args.then_commits.is_empty() {
+        return Err("--after-only needs --then-commits".into());
+    }
+    if args.disk_proof && args.commits.is_none() {
+        return Err("--disk-proof needs --commits".into());
+    }
+    if (args.killed || args.to_be_killed) && (args.store.is_none() || args.commits.is_none()) {
+        return Err("--killed needs --store and --commits".into());
+    }
+    if args.reopened && (args.store.is_none() || !args.load.is_empty() || args.commits.is_some()) {
+        return Err("--reopened needs --store, and neither loads nor commits".into());
+    }
     Ok(args)
 }
 
@@ -747,6 +867,10 @@ struct Measured {
     /// Page faults of the first execution, and the later executions' mean.
     first_faults: Option<u64>,
     faults: Option<u64>,
+    /// What the result cache answered in the measured runs (`--cache-hits`).
+    cache_hits: Option<u64>,
+    /// What the last execution left in the cache that was emptied before it (`--empty-cache`).
+    cache_entries: Option<usize>,
 }
 
 /// Runs the query `executions` times back to back under one timeout: the rows of an execution
@@ -754,9 +878,10 @@ struct Measured {
 fn run_once(
     store: &StoreService,
     prepared: &PreparedQuery,
-    timeout: Duration,
+    args: &Args,
     executions: usize,
 ) -> Result<(u64, Duration), String> {
+    let timeout = args.timeout;
     let token = CancellationToken::new();
     // The process's watchdog cancels at the timeout: armed before the timed window, disarmed
     // after it, so that no thread starts inside it (benches/PROTOCOL.md §5).
@@ -765,6 +890,9 @@ fn run_once(
     let started = Instant::now();
     let mut result = Ok(());
     for _ in 0..executions {
+        if args.empty_cache {
+            store.clear_query_cache();
+        }
         sink = CountingSink::default();
         result = store.run_query(prepared, &token, &mut sink).map(|_| ());
         if result.is_err() {
@@ -830,6 +958,8 @@ fn measure(store: &StoreService, text: &str, args: &Args, batch: usize) -> Measu
                 error: Some(e.to_string()),
                 first_faults: None,
                 faults: None,
+                cache_hits: None,
+                cache_entries: None,
             };
         }
     };
@@ -840,6 +970,8 @@ fn measure(store: &StoreService, text: &str, args: &Args, batch: usize) -> Measu
         error: None,
         first_faults: None,
         faults: None,
+        cache_hits: None,
+        cache_entries: None,
     };
     // Page faults are read before the first execution, after it, and after the last sample,
     // never between two later samples: a read there (a /proc file on Linux) left the next
@@ -848,9 +980,13 @@ fn measure(store: &StoreService, text: &str, args: &Args, batch: usize) -> Measu
     let start = nrese_exec::memory::page_faults();
     let mut after_first = None;
     let mut later_executions = 0u64;
+    let mut hits = 0;
     for i in 0..args.warmup + args.runs {
+        if args.cache_hits && i == args.warmup {
+            hits = store.query_cache_stats().hits;
+        }
         let executions = if i >= args.warmup { batch } else { 1 };
-        match run_once(store, &prepared, args.timeout, executions) {
+        match run_once(store, &prepared, args, executions) {
             Ok((rows, elapsed)) => {
                 match i {
                     0 => after_first = Some(nrese_exec::memory::page_faults()),
@@ -876,6 +1012,12 @@ fn measure(store: &StoreService, text: &str, args: &Args, batch: usize) -> Measu
             0 => 0,
             n => (end.saturating_sub(first) as f64 / n as f64).round() as u64,
         });
+    }
+    if args.cache_hits {
+        measured.cache_hits = Some(store.query_cache_stats().hits.saturating_sub(hits));
+    }
+    if args.empty_cache {
+        measured.cache_entries = Some(store.query_cache_stats().entries);
     }
     measured.times.sort();
     measured
@@ -1247,7 +1389,7 @@ impl Report {
             ));
         }
         format!(
-            "{{\n  \"label\": {label:?},\n  \"open_s\": {:.6},\n  \"load_s\": {:.6},\n  \"peak_mib\": {},\n  \"cgroup_peak_mib\": {},\n  \"sum_p50_ms\": {:.3},{}{}\n  \"queries\": [\n{}\n  ]\n}}\n",
+            "{{\n  \"label\": {label:?},\n  \"open_s\": {:.6},\n  \"load_s\": {:.6},\n  \"peak_mib\": {},\n  \"cgroup_peak_mib\": {},\n  \"sum_p50_ms\": {:.TIME_DIGITS$},{}{}\n  \"queries\": [\n{}\n  ]\n}}\n",
             self.open_s,
             self.load_s,
             memory.map_or("\"unread\"".to_owned(), |(peak, _)| peak.to_string()),
@@ -1264,6 +1406,26 @@ impl Report {
 
 /// Whose reads the queries are (`--read-graphs`); every graph when unset.
 static SCOPE: std::sync::OnceLock<nrese_store::ReadScope> = std::sync::OnceLock::new();
+
+/// The decimals of every millisecond in the report: to the nanosecond the clock is read in (a report to the
+/// microsecond read 3 -> 4 us as a third more). The report says it (`time_digits`), so that a reader
+/// knows a time's precision and needn't guess it from its values.
+pub(crate) const TIME_DIGITS: usize = 6;
+
+/// What the run is configured with, in the report (`settings`): a comparison of two trees refuses a pair that
+/// differs (benches/suite/suitekit/paired.py). Every field of the store's settings, by their own `Debug`, so that
+/// a new one can't be left out; the process's memory limit as resolved, since its default is a share.
+fn settings(args: &Args, config: &StoreConfig) -> String {
+    format!(
+        "{config:#?}\nprocess_memory_limit: {:?}\nquery_memory_limit: {:?}\nthreads: {:?}\nmachine_threads: {:?}",
+        config
+            .process_memory_bytes
+            .bytes_with(nrese_store::memory::capacity),
+        QUERY_MEMORY.get(),
+        args.threads,
+        std::thread::available_parallelism().ok(),
+    )
+}
 
 /// Each query's memory limit in bytes (`NRESE_MAX_QUERY_MEMORY_BYTES`, as the server's request
 /// limit); none when unset or 0, the lab's default.
@@ -1306,16 +1468,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(system_alloc))]
     // SAFETY: mimalloc's `mi_collect` may be called at any time, from any thread.
     nrese_engine::memory::set_release(|force| unsafe { libmimalloc_sys::mi_collect(force) });
-    let args =
-        parse_args().map_err(|e| format!("{e}\nsee the usage at the top of perf_lab/main.rs"))?;
+    let args = parse_args(raw)
+        .map_err(|e| format!("{e}\nsee the usage at the top of perf_lab/main.rs"))?;
     if let Some(bytes) = bytes_setting("NRESE_MAX_QUERY_MEMORY_BYTES")? {
         let _ = QUERY_MEMORY.set(bytes);
     }
     if !args.read_graphs.is_empty() {
-        let access = nrese_sparql::GraphAccess {
-            graphs: args.read_graphs.clone(),
-            ..Default::default()
-        };
+        let access = support::access(args.read_graphs.clone(), false);
         let _ = SCOPE.set(nrese_store::ReadScope::of(Some(Arc::new(access))));
     }
     if let Some(access) = &args.support_reader {
@@ -1341,6 +1500,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// An error if `loaded` quarantined statements it couldn't read: a measurement over input
 /// that wasn't read is none. The lab loads as the store does by default (quarantine), and
 /// stops after such a load (D16-546: N-Quads named `.nt` "loaded 0 quads", no error).
+/// The lab is also built over older releases: only fields that v1.5.0 has.
 fn all_read(loaded: &nrese_store::BulkLoadReport) -> Result<(), Box<dyn std::error::Error>> {
     if loaded.quarantined == 0 {
         return Ok(());
@@ -1351,7 +1511,7 @@ fn all_read(loaded: &nrese_store::BulkLoadReport) -> Result<(), Box<dyn std::err
         .map(|example| format!("\n  {}:{}: {}", example.file, example.line, example.reason))
         .collect();
     Err(format!(
-        "the load quarantined {} statements it could not read (load {}), the first:{first}",
+        "the load could not read {} statements or more (load {}), the first:{first}",
         loaded.quarantined,
         loaded.load.as_deref().unwrap_or_default()
     )
@@ -1359,10 +1519,15 @@ fn all_read(loaded: &nrese_store::BulkLoadReport) -> Result<(), Box<dyn std::err
 }
 
 fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(threads) = args.threads {
+    if let Some(threads) = args.threads
+        && !args.settings
+    {
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build_global()?;
+    }
+    if let (true, Some(dir)) = (args.killed, &args.store) {
+        return crash::prepare(dir);
     }
     let config = match &args.store {
         Some(dir) => StoreConfig::on_disk(dir),
@@ -1409,6 +1574,7 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         ))
         .unwrap_or_default(),
         support_sets: args.support_sets.unwrap_or(config.support_sets),
+        shacl_gate: args.shacl_gate.unwrap_or(config.shacl_gate),
         // What searches rank and select among, as the server takes it (`NRESE_SEARCH_SCOPE`:
         // global, reader).
         search_scope: nrese_store::SearchScope::from_name(&setting("NRESE_SEARCH_SCOPE"))
@@ -1423,8 +1589,18 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
             .unwrap_or(config.total_query_memory_bytes),
         ..config
     };
-    COUNT_ALLOCATIONS.store(args.count_allocations, Ordering::Relaxed);
-    COUNT_LIVE.store(args.count_live, Ordering::Relaxed);
+    report
+        .sections
+        .push(("time_digits", TIME_DIGITS.to_string()));
+    report
+        .sections
+        .push(("settings", format!("{:?}", settings(args, &config))));
+    if args.settings {
+        return Ok(());
+    }
+    // Both begin off. Switched on only: a run in one test must not end a count in another.
+    COUNT_ALLOCATIONS.fetch_or(args.count_allocations, Ordering::Relaxed);
+    COUNT_LIVE.fetch_or(args.count_live, Ordering::Relaxed);
     if let Some(kernel) = &args.kernel {
         report
             .sections
@@ -1448,6 +1624,12 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         report
             .sections
             .push(("parse_turtle", modes::parse_turtle(file, args.runs)?));
+        return Ok(());
+    }
+    if let Some(file) = &args.read {
+        report
+            .sections
+            .push(("read", modes::read(file, args.runs)?));
         return Ok(());
     }
     if let Some((parts, file)) = &args.split_turtle {
@@ -1479,6 +1661,7 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         return Ok(());
     }
     let mut phases: Vec<(&'static str, String)> = Vec::new();
+    let proved = (args.disk_proof || args.reopened).then(|| config.clone());
     let started = Instant::now();
     let store = Arc::new(StoreService::new(config)?);
     report.open_s = started.elapsed().as_secs_f64();
@@ -1526,7 +1709,12 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
     };
     let reasoner = ReasonerConfig::for_mode(args.reason.unwrap_or(ReasoningMode::Disabled))
         .with_rules(rules)?;
-    let program = reasoner.materialised_program();
+    let mut program = reasoner.materialised_program();
+    // A reopened store's inferences are looked at, as at the server's start, and not made again.
+    let settled = match args.reopened {
+        true => Some(crash::settle(&store, program.take().as_ref())?),
+        false => None,
+    };
     // Under `owl2-dl` the store enters the mode with its pipeline (the bounds, the
     // consistency gate, a status on every answer); the commits below use the same one.
     let mut dl_pipeline = reasoner.mode().is_dl().then(|| {
@@ -1594,13 +1782,16 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
             args.reason_runs,
             ms(done.phases.modules)
         );
-        let samples: Vec<String> = times.iter().map(|t| format!("{:.3}", ms(*t))).collect();
+        let samples: Vec<String> = times
+            .iter()
+            .map(|t| format!("{:.TIME_DIGITS$}", ms(*t)))
+            .collect();
         report.sections.push((
             "reason",
             format!(
                 "{{\"program\": {:?}, \"asserted\": {}, \"inferred\": {}, \"violations\": {}, \"rounds\": {}, \
-                 \"runs\": {}, \"p50_ms\": {p50:.3}, \"max_ms\": {max:.3}, \"samples_ms\": [{}], \"grounding_ms\": {:.3}, \
-                 \"joins_ms\": {:.3}, \"modules_ms\": {:.3}, \"merge_ms\": {:.3}, \"consistency_ms\": {:.3}, \"bindings\": {}, \"probes\": {}, \"new_facts\": {}, \"passes\": {}}}",
+                 \"runs\": {}, \"p50_ms\": {p50:.TIME_DIGITS$}, \"max_ms\": {max:.TIME_DIGITS$}, \"samples_ms\": [{}], \"grounding_ms\": {:.TIME_DIGITS$}, \
+                 \"joins_ms\": {:.TIME_DIGITS$}, \"modules_ms\": {:.TIME_DIGITS$}, \"merge_ms\": {:.TIME_DIGITS$}, \"consistency_ms\": {:.TIME_DIGITS$}, \"bindings\": {}, \"probes\": {}, \"new_facts\": {}, \"passes\": {}}}",
                 done.ruleset,
                 done.asserted,
                 done.inferred,
@@ -1626,6 +1817,7 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         }
         phases.push(("reason", phase.json()));
     }
+    let mut validated = None;
     if let Some(shapes) = &args.shapes {
         all_read(&store.bulk_load(&BulkLoadRequest {
             files: vec![shapes.clone()],
@@ -1657,18 +1849,19 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         }
         let samples: Vec<String> = times
             .iter()
-            .map(|t| format!("{:.3}", t.as_secs_f64() * 1e3))
+            .map(|t| format!("{:.TIME_DIGITS$}", t.as_secs_f64() * 1e3))
             .collect();
         let (p50, _, max) = modes::percentiles(&mut times);
         eprintln!("shacl: {results} results, p50 {p50:.2} ms (max {max:.2})");
         report.sections.push((
             "shacl",
             format!(
-                "{{\"results\": {results}, \"runs\": {}, \"p50_ms\": {p50:.3}, \"max_ms\": {max:.3}, \"samples_ms\": [{}]}}",
+                "{{\"results\": {results}, \"runs\": {}, \"p50_ms\": {p50:.TIME_DIGITS$}, \"max_ms\": {max:.TIME_DIGITS$}, \"samples_ms\": [{}]}}",
                 args.runs,
                 samples.join(", ")
             ),
         ));
+        validated = last.filter(|_| args.shacl_gate.is_some());
     }
     if let Some(access) = &args.support_reader {
         report.sections.extend(support::measure(
@@ -1707,10 +1900,27 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
                 Arc::new(ReasonerService::new(reasoner.clone())),
             )
         });
-        report.sections.push((
-            "commits",
-            modes::commits(&pipeline, file, &texts, args.readers)?,
-        ));
+        let mut receipts = args.shacl_gate.map(|_| modes::Receipts::default());
+        let mut watch = match (args.disk_proof, &proved) {
+            (true, Some(config)) => Some(disk::Watch::new(config)?),
+            _ => None,
+        };
+        report.sections.extend(modes::commits(
+            &pipeline,
+            file,
+            &texts,
+            args.readers,
+            args.first_read,
+            receipts.as_mut(),
+            watch.as_mut(),
+        )?);
+        if let (true, Some(dir)) = (args.to_be_killed, &args.store) {
+            return crash::wait(&store, dir, file);
+        }
+        if let (Some(config), Some(watch)) = (&proved, watch) {
+            let proof = disk::proof(&store, config, watch)?;
+            report.sections.push(("disk", proof));
+        }
         if let Some(program) = &program {
             // The maintained closure against one computed afresh, both as stored: the
             // report's count is the closure handed to the engine, which in compact mode
@@ -1733,6 +1943,11 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
             ));
         }
         phases.push(("commits", phase.json()));
+        if let (Some(policy), Some(receipts)) = (args.shacl_gate, &receipts) {
+            let probes = [args.gate_probe.as_deref(), args.gate_passes.as_deref()];
+            let gate = modes::gate(&pipeline, policy, receipts, validated.as_ref(), probes)?;
+            report.sections.push(("gate", gate));
+        }
     }
     let views = !args.held_views.is_empty() || args.staggered_views.is_some();
     if views || args.recovery_prepare.is_some() {
@@ -1853,7 +2068,9 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         store.prepare_statistics();
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         eprintln!("planner statistics prepared in {ms:.1} ms");
-        report.sections.push(("statistics_ms", format!("{ms:.3}")));
+        report
+            .sections
+            .push(("statistics_ms", format!("{ms:.TIME_DIGITS$}")));
     }
     if let Some((dimension, metric)) = args.prepare_vector_graph {
         let phase = Phase::start();
@@ -1892,8 +2109,40 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
     }
     let mut estimates: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let queries_phase = Phase::start();
-    for (file, text) in files.iter().zip(&texts) {
-        let name = file.file_stem().unwrap().to_string_lossy().into_owned();
+    // The set on the store as it stands, then again after each file of `--then-commits`.
+    let pipeline = (!args.then_commits.is_empty()).then(|| {
+        MutationPipeline::new(
+            Arc::clone(&store),
+            Arc::new(ReasonerService::new(reasoner.clone())),
+        )
+    });
+    let mut states: Vec<modes::State> = pipeline
+        .iter()
+        .map(|_| modes::State::loaded(&store))
+        .collect();
+    let rounds = (0..=args.then_commits.len()).flat_map(|round| {
+        let set = files.iter().zip(&texts).enumerate();
+        set.map(move |(i, (file, text))| (round, i == 0, file, text))
+    });
+    for (round, first, file, text) in rounds {
+        if let Some(pipeline) = &pipeline
+            && first
+            && round > 0
+        {
+            states.last_mut().expect("the loaded one").measured(&store);
+            states.push(modes::State::after(
+                pipeline,
+                &args.then_commits[round - 1],
+            )?);
+        }
+        if round == 0 && args.after_only {
+            continue;
+        }
+        let query = file.file_stem().unwrap().to_string_lossy().into_owned();
+        let name = match round {
+            0 => query.clone(),
+            _ => format!("{query}@{}", states[round].name),
+        };
         if args.parse_only {
             let (json, p50) = modes::parse_and_plan(&store, &name, text, args.runs)?;
             report.queries.push(json);
@@ -1902,11 +2151,14 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         }
         // Batched where asked: every query, or those `--batch-queries` names.
         let batch = match &args.batch_queries {
-            Some(names) if !names.contains(&name) => 1,
+            Some(names) if !names.contains(&query) => 1,
             _ => args.batch,
         };
         let m = measure(&store, text, args, batch);
-        if let Some(dir) = &args.results {
+        // A query without an answer has none to write: its error is reported below.
+        if let Some(dir) = &args.results
+            && m.error.is_none()
+        {
             write_results(&store, text, args, &dir.join(format!("{name}.out")))?;
         }
         if args.explain {
@@ -1934,8 +2186,17 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
             m.rows
         );
         let mut extra = String::new();
+        if let Some(hits) = m.cache_hits {
+            extra.push_str(&format!(",\n      \"cache_hits\": {hits}"));
+        }
+        if let Some(entries) = m.cache_entries {
+            extra.push_str(&format!(",\n      \"cache_entries\": {entries}"));
+        }
         if let Some(first) = m.first {
-            extra.push_str(&format!(",\n      \"first_ms\": {:.3}", ms(first)));
+            extra.push_str(&format!(
+                ",\n      \"first_ms\": {:.TIME_DIGITS$}",
+                ms(first)
+            ));
         }
         if let Some(first) = m.first_faults {
             let later = m.faults.unwrap_or(0);
@@ -1968,24 +2229,44 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
                 operators(&store, text)
             ));
         }
-        // Batched samples are means of several executions: reported to the nanosecond.
-        let digits = if batch > 1 { 6 } else { 3 };
         if batch > 1 {
             extra.push_str(&format!(",\n      \"batch\": {batch}"));
         }
         let samples: Vec<String> = m
             .times
             .iter()
-            .map(|t| format!("{:.digits$}", ms(*t)))
+            .map(|t| format!("{:.TIME_DIGITS$}", ms(*t)))
             .collect();
         report.queries.push(format!(
-            "    {{\n      \"name\": \"{name}\",\n      \"rows\": {},\n      \"p50_ms\": {p50:.digits$},\n      \"min_ms\": {min:.digits$},\n      \"max_ms\": {max:.digits$},\n      \"samples_ms\": [{}]{extra}\n    }}",
+            "    {{\n      \"name\": \"{name}\",\n      \"rows\": {},\n      \"p50_ms\": {p50:.TIME_DIGITS$},\n      \"min_ms\": {min:.TIME_DIGITS$},\n      \"max_ms\": {max:.TIME_DIGITS$},\n      \"samples_ms\": [{}]{extra}\n    }}",
             m.rows,
             samples.join(", ")
         ));
     }
     if !files.is_empty() {
         println!("sum of p50: {:.1} ms", report.sum_p50);
+    }
+    if let Some(file) = &args.transaction {
+        let stem = |file: &PathBuf| {
+            file.file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+        };
+        let named = files.iter().filter_map(stem).zip(texts.iter().cloned());
+        let queries: Vec<_> = named.collect();
+        let section = pending::measure(&store, file, &queries, args.runs, || Ok(()))?;
+        report.sections.push(("transaction", section));
+    }
+    if let (Some(settled), Some(config)) = (&settled, &proved) {
+        let proof = crash::proof(&store, config, settled)?;
+        report.sections.push(("reopen", proof));
+    }
+    if !args.then_commits.is_empty() {
+        states.last_mut().expect("the loaded one").measured(&store);
+        let states: Vec<String> = states.iter().map(modes::State::json).collect();
+        eprintln!("states: {}", states.join(", "));
+        report
+            .sections
+            .push(("states", format!("{{{}}}", states.join(", "))));
     }
     if args.batch > 1 {
         report.sections.push(("batch", args.batch.to_string()));
@@ -2019,6 +2300,214 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         Err(unread) => println!("memory {unread}"),
     }
     Ok(())
+}
+
+/// A query set's run where one query has no answer (refused at its memory limit, or failed).
+#[cfg(test)]
+mod results_tests {
+    use super::{Report, parse_args, run};
+
+    #[test]
+    fn a_query_without_an_answer_ends_neither_the_run_nor_another_query_s_answer() {
+        let dir = std::env::temp_dir().join(format!("nrese-results-{}", std::process::id()));
+        let (queries, answers) = (dir.join("queries"), dir.join("answers"));
+        std::fs::create_dir_all(&queries).expect("a directory");
+        std::fs::write(queries.join("a-fails.rq"), "SELECT nothing").expect("written");
+        std::fs::write(queries.join("b-answers.rq"), "SELECT (7 AS ?n) {}").expect("written");
+        let path = |p: &std::path::Path| p.display().to_string();
+        let raw = ["--queries", &path(&queries), "--results", &path(&answers)];
+        let args = parse_args(raw.map(str::to_owned).to_vec()).expect("arguments");
+        let mut report = Report::default();
+        let ended = run(&args, &mut report).map_err(|e| e.to_string());
+        let written = |name: &str| std::fs::read_to_string(answers.join(name)).ok();
+        let (failed, answered) = (written("a-fails.out"), written("b-answers.out"));
+        std::fs::remove_dir_all(&dir).expect("removed");
+        assert_eq!(ended, Ok(()));
+        assert_eq!(report.queries.len(), 2, "both queries reported");
+        assert!(report.queries[0].contains("\"error\""));
+        assert_eq!(failed, None, "no answer, no file");
+        assert_eq!(answered.as_deref(), Some("?n\n7\n"));
+    }
+
+    /// A run of `queries` over 100 loaded statements, with the arguments `more` and a file of
+    /// `--then-commits` per `(name, updates)`: how it ended, the queries reported and the states.
+    fn lab(
+        test: &str,
+        queries: &[(&str, &str)],
+        more: &[&str],
+        files: &[(&str, &str)],
+    ) -> (
+        Result<(), String>,
+        Vec<serde_json::Value>,
+        serde_json::Value,
+    ) {
+        let dir = std::env::temp_dir().join(format!("nrese-{test}-{}", std::process::id()));
+        let path = |name: &str| dir.join(name).display().to_string();
+        std::fs::create_dir_all(dir.join("queries")).expect("a directory");
+        for (name, text) in queries {
+            std::fs::write(dir.join(format!("queries/{name}.rq")), text).expect("written");
+        }
+        let loaded: String = (0..100)
+            .map(|i| format!("<e:s{i}> <e:p> <e:o> .\n"))
+            .collect();
+        std::fs::write(dir.join("data.nt"), loaded).expect("written");
+        let mut raw = vec!["--load".to_owned(), path("data.nt")];
+        raw.extend(["--queries".to_owned(), path("queries")]);
+        raw.extend(["--results".to_owned(), path("answers")]);
+        raw.extend(more.iter().map(|&arg| arg.to_owned()));
+        for (name, updates) in files {
+            let file = format!("{name}.ru");
+            std::fs::write(dir.join(&file), updates).expect("written");
+            raw.extend(["--then-commits".to_owned(), path(&file)]);
+        }
+        let mut report = Report::default();
+        let ended =
+            parse_args(raw).and_then(|args| run(&args, &mut report).map_err(|e| e.to_string()));
+        std::fs::remove_dir_all(&dir).expect("removed");
+        let json = |text: &str| serde_json::from_str(text).expect("JSON");
+        let states = report.sections.iter().find(|(name, _)| *name == "states");
+        (
+            ended,
+            report.queries.iter().map(|q| json(q)).collect(),
+            states.map_or(serde_json::Value::Null, |(_, text)| json(text)),
+        )
+    }
+
+    const LOADED: (&str, &str) = ("q", "SELECT ?s { ?s <e:p> ?o }");
+
+    /// Spec: each file's updates are commits of their own after the load, and the query set
+    /// answers from the store as they left it. A state tells how many runs its index has and how
+    /// many statements its commits removed, so a merge that folded them into the load shows.
+    #[test]
+    fn the_queries_are_measured_again_after_each_file_of_commits() {
+        let insert = |i: usize| format!("INSERT DATA {{ <e:n{i}> <e:p> <e:o> }}\n");
+        let one = insert(0);
+        let edit = insert(1) + "DELETE DATA { <e:s0> <e:p> <e:o> }\n";
+        // As many statements as a merge with the loaded ones takes.
+        let many: String = (2..42)
+            .map(|i| format!("<e:n{i}> <e:p> <e:o> . "))
+            .collect();
+        let many = format!("INSERT DATA {{ {many} }}\n");
+        let files = [("one", &*one), ("edit", &*edit), ("many", &*many)];
+        let (ended, queries, states) = lab("states", &[LOADED], &[], &files);
+        assert_eq!(ended, Ok(()));
+        let rows: Vec<_> = queries.iter().map(|q| (&q["name"], &q["rows"])).collect();
+        let expected = [("q", 100), ("q@one", 101), ("q@edit", 101), ("q@many", 141)];
+        assert_eq!(rows.len(), expected.len());
+        for ((name, rows), (wanted, count)) in rows.into_iter().zip(expected) {
+            assert_eq!((name, rows), (&wanted.into(), &count.into()));
+        }
+        for (state, runs, removed) in [
+            ("loaded", 1, 0),
+            ("one", 2, 0),
+            ("edit", 2, 1),
+            ("many", 1, 0),
+        ] {
+            let state = (state, &states[state]["runs"], &states[state]["removed"]);
+            assert_eq!(state, (state.0, &runs.into(), &removed.into()));
+        }
+    }
+
+    /// Spec: with `--after-only` the queries never run on the loaded store, whose answer may need
+    /// more than the one after the commits; what came before each measurement is told all the same.
+    #[test]
+    fn after_only_leaves_the_loaded_store_unmeasured() {
+        let one = [("one", "INSERT DATA { <e:n0> <e:p> <e:o> }\n")];
+        let (ended, queries, states) = lab("after-only", &[LOADED], &["--after-only"], &one);
+        assert_eq!(ended, Ok(()));
+        let rows: Vec<_> = queries.iter().map(|q| (&q["name"], &q["rows"])).collect();
+        assert_eq!(rows, [(&"q@one".into(), &101.into())]);
+        let runs = [&states["loaded"]["runs"], &states["one"]["runs"]];
+        assert_eq!(runs, [&serde_json::json!(1), &serde_json::json!(2)]);
+    }
+
+    /// Spec: `--after-only` without commits to measure after would measure nothing, so it is refused.
+    #[test]
+    fn after_only_without_commits_is_refused() {
+        let (ended, queries, _) = lab("after-nothing", &[LOADED], &["--after-only"], &[]);
+        assert_eq!(ended, Err("--after-only needs --then-commits".into()));
+        assert!(queries.is_empty());
+    }
+
+    /// Spec: `--disk-proof` proves something of commits, so without any it is refused.
+    #[test]
+    fn a_disk_proof_without_commits_is_refused() {
+        let args = parse_args(vec!["--disk-proof".to_owned()]).map(|_| ());
+        assert_eq!(args, Err("--disk-proof needs --commits".into()));
+    }
+
+    /// Spec: what is killed has a store on disk with commits in its log; what is reopened is that
+    /// store as it was left.
+    #[test]
+    fn a_kill_needs_a_log_and_a_reopen_adds_nothing_to_it() {
+        let parsed = |raw: &[&str]| parse_args(raw.iter().map(|&a| a.to_owned()).collect()).is_ok();
+        assert!(parsed(&["--killed", "--store", "s", "--commits", "c"]));
+        assert!(!parsed(&["--killed", "--store", "s"]));
+        assert!(!parsed(&["--killed", "--commits", "c"]));
+        assert!(parsed(&["--reopened", "--store", "s"]));
+        assert!(!parsed(&["--reopened"]));
+        assert!(!parsed(&["--reopened", "--store", "s", "--load", "d"]));
+        assert!(!parsed(&["--reopened", "--store", "s", "--commits", "c"]));
+    }
+
+    /// Spec: a state is what its commits made it, so a refused one ends the run.
+    #[test]
+    fn a_refused_commit_measures_no_state() {
+        let (ended, queries, _) = lab("refused", &[LOADED], &[], &[("wrong", "INSERT nothing\n")]);
+        assert!(ended.is_err());
+        let names: Vec<_> = queries.iter().map(|q| &q["name"]).collect();
+        assert_eq!(names, ["q"], "the loaded store's alone");
+    }
+
+    /// Spec: with `--cache-hits`, `cache_hits` tells how often the result cache answered a query's
+    /// timed runs. The first run of a query is no hit, whatever ran it again after its time was
+    /// taken (its answer written); the same query asked again is one; a warm-up's are not counted.
+    #[test]
+    fn a_query_s_cache_hits_are_those_of_its_timed_runs() {
+        // Ten thousand pairs summed into one row: worth keeping.
+        let heavy =
+            "SELECT (SUM(STRLEN(CONCAT(STR(?a), STR(?b)))) AS ?n) { ?a <e:p> ?x . ?b <e:p> ?y }";
+        let told = |field: &str, warmup: &str, more: &[&str]| {
+            let mut args = vec![
+                "--warmup",
+                warmup,
+                "--runs",
+                "1",
+                "--cache-bytes",
+                "default",
+            ];
+            args.extend(more);
+            let queries = [("a-first", heavy), ("b-again", heavy)];
+            let (ended, queries, _) = lab("hits", &queries, &args, &[]);
+            assert_eq!(ended, Ok(()));
+            [0, 1].map(|i: usize| queries[i][field].as_u64())
+        };
+        let hits = |warmup: &str, more: &[&str]| told("cache_hits", warmup, more);
+        let [first, again] = hits("0", &["--cache-hits"]);
+        assert_eq!(first, Some(0));
+        assert!(again > Some(0), "{again:?}");
+        // One timed run each, after three warm-ups that hit too (all but the very first).
+        assert_eq!(hits("3", &["--cache-hits"]), [again, again]);
+        // Emptied before each execution, it answers none, whatever ran before.
+        let emptied = ["--cache-hits", "--empty-cache", "--batch", "3"];
+        assert_eq!(hits("3", &emptied), [Some(0), Some(0)]);
+        // It is emptied, not off: the last execution's answer is in it.
+        let kept = told("cache_entries", "3", &emptied);
+        assert!(kept.iter().all(|entries| *entries > Some(0)), "{kept:?}");
+        // Reading them walks the whole cache just before a timed run: only where asked for.
+        assert_eq!(hits("0", &[]), [None, None]);
+    }
+
+    /// Spec: `--cache-bytes default` is the cache a store has that sets none.
+    #[test]
+    fn the_default_cache_is_the_store_s_own() {
+        let raw = ["--cache-bytes", "default"].map(str::to_owned).to_vec();
+        let args = parse_args(raw).map(|args| args.cache_bytes);
+        assert_eq!(
+            args,
+            Ok(nrese_store::StoreConfig::default().query_cache_bytes)
+        );
+    }
 }
 
 /// The timeout of every timed run, by one thread for the whole process (benches/PROTOCOL.md §5;

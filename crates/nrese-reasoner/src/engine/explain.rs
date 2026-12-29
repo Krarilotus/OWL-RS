@@ -8,7 +8,7 @@ use nrese_engine::{GraphSelector, ReadModel, Snapshot, TermId, Transaction};
 use super::{Program, decoded, pattern, triple};
 use crate::delta::{Base, VisitsBase};
 use crate::eval::{GroundProgram, NEVER, Poller, Probe, Stop, Stopped, Visit};
-use crate::explain::Exhausted;
+use crate::explain::{DERIVATIONS, Exhausted};
 use crate::ir::{Triple, Violation};
 
 /// What an OWL 2 RL consistency rule's violation means, for reject reports.
@@ -56,17 +56,58 @@ pub fn explain_violation(
     explain_violation_until(program, violation, tx, readable, None, NEVER)
 }
 
+/// The state a violation is explained in ([`explain_violation_until`]): a refused write's
+/// pending state, or a published snapshot. Not re-exported: only this module implements it.
+pub trait ViolationState {
+    /// The term `id` names.
+    fn decode(&self, id: TermId) -> Option<nrese_rdf::Term>;
+    /// Whether a statement matching `bound` holds in `model`, in any graph.
+    fn holds_any(&self, model: ReadModel, bound: [Option<u64>; 3]) -> bool;
+    /// The state as a snapshot, made only for a list premise's derivation.
+    fn as_snapshot(&self) -> Snapshot;
+}
+
+impl ViolationState for Transaction<'_> {
+    fn decode(&self, id: TermId) -> Option<nrese_rdf::Term> {
+        Transaction::decode(self, id)
+    }
+
+    fn holds_any(&self, model: ReadModel, bound: [Option<u64>; 3]) -> bool {
+        let bound = pattern(bound, GraphSelector::Any);
+        self.quads_for_pattern_in(model, &bound).next().is_some()
+    }
+
+    fn as_snapshot(&self) -> Snapshot {
+        self.pending_snapshot()
+    }
+}
+
+impl ViolationState for Snapshot {
+    fn decode(&self, id: TermId) -> Option<nrese_rdf::Term> {
+        Snapshot::decode(self, id)
+    }
+
+    fn holds_any(&self, model: ReadModel, bound: [Option<u64>; 3]) -> bool {
+        let bound = pattern(bound, GraphSelector::Any);
+        self.quads_for_pattern_in(model, &bound).next().is_some()
+    }
+
+    fn as_snapshot(&self) -> Snapshot {
+        self.clone()
+    }
+}
+
 /// The refusal under the operation's stop, with its prospective ground program
 /// where already available. If enrichment is stopped, the clash still stands.
 pub fn explain_violation_until(
     program: &Program,
     violation: &Violation,
-    tx: &Transaction<'_>,
+    tx: &impl ViolationState,
     readable: Option<&dyn Fn(Triple) -> bool>,
     ground: Option<&GroundProgram>,
     stop: Stop<'_>,
 ) -> crate::RejectExplanation {
-    use crate::ir::{Head, Term};
+    use crate::ir::Term;
     let decode = |id: u64| decoded(tx.decode(TermId::from_raw(id)), id);
     let value = |term: Term| match term {
         Term::Const(c) => Some(c),
@@ -77,35 +118,38 @@ pub fn explain_violation_until(
     let mut list_evidence = Vec::new();
     let mut via = Vec::new();
     let proof = OnceCell::new();
-    let rule = program
-        .rules
-        .iter()
-        .find(|r| r.name == violation.rule && r.head == Head::Inconsistent);
+    let holds =
+        |[s, p, o]: Triple| tx.holds_any(ReadModel::Materialised, [Some(s), Some(p), Some(o)]);
+    // The rule that fired: a name can be several rules' (`eq-diff1` has two forms, a user's
+    // rule may be named like a built-in one), and says what is wrong only of a built-in one.
+    let place = violation.source.map(|place| place as usize);
+    let rule = place.and_then(|place| program.rules.get(place));
+    let meaning = match place.is_some_and(|place| place >= program.built_in) {
+        true => describe(""),
+        false => describe(&violation.rule),
+    };
     // Two disjoint properties' facts that give one subject one value have no rule of their
     // own: their bindings are the two facts ([`super::datatypes::disjoint_values_within`]).
     let mut value_clash = Vec::new();
     // prp-pdw's declaration too, in the direction the state holds it: before the two facts,
     // as a rule lists its schema premise first, so the instance stays the focus.
-    if let ("prp-pdw-value", &[_, p, _, q, _], Some(pdw)) = (
+    if let (None, "prp-pdw-value", &[_, p, _, q, _], Some(pdw)) = (
+        place,
         violation.rule.as_str(),
         violation.bindings.as_slice(),
         program.property_disjoint_with,
     ) {
-        let holds = |[s, d, o]: Triple| {
-            let bound = pattern([Some(s), Some(d), Some(o)], GraphSelector::Any);
-            tx.quads_for_pattern_in(ReadModel::Materialised, &bound)
-                .next()
-                .is_some()
-        };
         value_clash.extend(
             [[p, pdw, q], [q, pdw, p]]
                 .into_iter()
                 .find(|&fact| holds(fact)),
         );
     }
-    if let ("prp-pdw-value" | "prp-adp-value", &[x, p, y, q, z]) =
-        (violation.rule.as_str(), violation.bindings.as_slice())
-    {
+    if let (None, "prp-pdw-value" | "prp-adp-value", &[x, p, y, q, z]) = (
+        place,
+        violation.rule.as_str(),
+        violation.bindings.as_slice(),
+    ) {
         value_clash.extend([[x, p, y], [x, q, z]]);
     }
     if rule.is_some() || !value_clash.is_empty() {
@@ -114,13 +158,7 @@ pub fn explain_violation_until(
             let [Some(s), Some(p), Some(o)] = fact else {
                 continue;
             };
-            let asserted = tx
-                .quads_for_pattern_in(
-                    ReadModel::Asserted,
-                    &pattern([Some(s), Some(p), Some(o)], GraphSelector::Any),
-                )
-                .next()
-                .is_some();
+            let asserted = tx.holds_any(ReadModel::Asserted, [Some(s), Some(p), Some(o)]);
             if readable.is_some_and(|readable| !asserted || !readable([s, p, o])) {
                 withheld += 1;
                 continue;
@@ -137,15 +175,10 @@ pub fn explain_violation_until(
                 && let Some(vocabulary) = &program.lists
                 && !stop()
                 && vocabulary.may_derive([s, p, o], |bound| {
-                    tx.quads_for_pattern_in(
-                        ReadModel::Materialised,
-                        &pattern(bound, GraphSelector::Any),
-                    )
-                    .next()
-                    .is_some()
+                    tx.holds_any(ReadModel::Materialised, bound)
                 })
                 && let Some((snapshot, ground)) = proof.get_or_init(|| {
-                    let snapshot = tx.pending_snapshot();
+                    let snapshot = tx.as_snapshot();
                     let ground = match ground {
                         Some(ground) => Cow::Borrowed(ground),
                         None => Cow::Owned(program.ground_program_until(&snapshot, stop).ok()?),
@@ -215,17 +248,12 @@ pub fn explain_violation_until(
     };
     let summary = if premises.is_empty() && withheld == 0 {
         let bindings: Vec<String> = violation.bindings.iter().map(|&id| decode(id)).collect();
-        format!(
-            "{} ({}): {}",
-            violation.rule,
-            describe(&violation.rule),
-            bindings.join(", ")
-        )
+        format!("{} ({}): {}", violation.rule, meaning, bindings.join(", "))
     } else {
         format!(
             "{} ({}): {}{via}{hidden}",
             violation.rule,
-            describe(&violation.rule),
+            meaning,
             premises.join("; ")
         )
     };
@@ -372,15 +400,16 @@ pub struct JustificationAnswer {
 
 /// The justifications of the fact `[s, p, o]` in `snapshot` under `program`: minimal sets
 /// of asserted statements it follows from, computed on its proof graph
-/// ([`crate::explain::proof_graph`], the proof IR of `nrese-owl`). `None` if it
-/// doesn't hold. `readable` as for [`explain_fact`].
+/// (`explain::proof_graph`, the proof IR of `nrese-owl`). `None` if it
+/// doesn't hold; [`Exhausted`] if it holds and the graph has no justification of it. So an
+/// empty `core` says that no statement is in every one. `readable` as for [`explain_fact`].
 pub fn justify_fact(
     program: &Program,
     snapshot: &Snapshot,
     fact: Triple,
     mode: JustificationMode,
     readable: Option<&dyn Fn(Triple) -> bool>,
-) -> Option<JustificationAnswer> {
+) -> Option<Result<JustificationAnswer, Exhausted>> {
     justify_fact_until(program, snapshot, fact, mode, readable, NEVER)
 }
 
@@ -392,7 +421,7 @@ pub fn justify_fact_until(
     mode: JustificationMode,
     readable: Option<&dyn Fn(Triple) -> bool>,
     stop: Stop<'_>,
-) -> Option<JustificationAnswer> {
+) -> Option<Result<JustificationAnswer, Exhausted>> {
     let base = SnapshotBase {
         snapshot,
         axioms: &program.axioms,
@@ -403,6 +432,13 @@ pub fn justify_fact_until(
     }
     let ground = program.ground_program_until(snapshot, stop).ok()?;
     let graph = crate::explain::proof_graph(&base, &ground, fact, EXPLANATION_BUDGET, &poll)?;
+    if !graph.derivable(&|_| true) {
+        return Some(Err(Exhausted {
+            budget: EXPLANATION_BUDGET,
+            counted: "distinct statements",
+            branches: DERIVATIONS,
+        }));
+    }
     let (sets, complete) = match mode {
         JustificationMode::One => (graph.one().into_iter().collect(), graph.complete),
         JustificationMode::Core => (vec![graph.core()], graph.complete),
@@ -416,9 +452,9 @@ pub fn justify_fact_until(
                 _ => JUSTIFICATIONS_AT_MOST,
             };
             let found = graph.justifications(limit, JUSTIFICATION_BUDGET);
-            // Top-k asks for k: having them is the whole answer.
+            // Top-k asks for the k smallest: having them is the whole answer.
             let complete = found.complete
-                || matches!(mode, JustificationMode::Top(k) if found.found.len() == k && graph.complete);
+                || matches!(mode, JustificationMode::Top(k) if found.found.len() == k && found.ranked);
             (found.found, complete)
         }
     };
@@ -455,7 +491,7 @@ pub fn justify_fact_until(
             origin: "asserted",
         }
     };
-    Some(JustificationAnswer {
+    Some(Ok(JustificationAnswer {
         mode,
         sets: sets
             .into_iter()
@@ -463,7 +499,7 @@ pub fn justify_fact_until(
             .collect(),
         complete,
         verified,
-    })
+    }))
 }
 
 /// A committed state as the reasoner reads it: asserted and inferred statements of every

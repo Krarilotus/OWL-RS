@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT ?u WHERE { VALUES ?u { e:u7 } OPTIONAL { ?p e:author ?u } FILTER (!BOUND(?p)) }

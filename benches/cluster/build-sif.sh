@@ -7,7 +7,7 @@
 # Where the images come from, in this order:
 #   1. <sif-dir>/<name>.tar, a `docker save` archive (docker-archive://): how the images this
 #      repository builds (nrese-bench/*) reach a cluster without Docker. On a workstation:
-#        docker save nrese-bench/jena:6.2.0 -o <sif-dir>/nrese-bench_jena_6.2.0.tar
+#        docker save nrese-bench/jena:6.3.0 -o <sif-dir>/nrese-bench_jena_6.3.0.tar
 #      then copy the directory to the cluster.
 #   2. The local Docker daemon (docker-daemon://), where Docker runs next to Apptainer.
 #   3. The image's registry (docker://), for the pulled images.

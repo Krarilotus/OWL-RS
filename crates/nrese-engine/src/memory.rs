@@ -40,7 +40,7 @@ static BETWEEN_ROUNDS: AtomicBool = AtomicBool::new(false);
 /// round, so whether one round's freed buffers still count when the next allocates depends on
 /// timing. It costs time, as the memory given back is soon taken and faulted in again:
 /// LUBM 100's peak 2,074 → 1,776 MiB for 5.6 % more reasoning time, RL-1 −25 % for 6.6 %,
-/// commits-rdfs's reasoning peak −28 % for 14 % (office-pc, 13 Oct 2026). A thread of its
+/// commits-rdfs's reasoning peak −28 % for 14 % (one Linux host, 13 Oct 2026). A thread of its
 /// own halves the cost and keeps most of the memory; no variant measured was free.
 pub fn set_release_between_rounds(on: bool) {
     BETWEEN_ROUNDS.store(on, Ordering::Relaxed);

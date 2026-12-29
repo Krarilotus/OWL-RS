@@ -28,6 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use nrese_engine::{Snapshot, TermId};
+use nrese_exec::memory::MemoryWatch;
 use nrese_exec::{Budget, Reservation};
 use nrese_owl::{Statement, Term, Treatments};
 use nrese_rdf::Term as RdfTerm;
@@ -234,10 +235,10 @@ pub(crate) enum Refutation {
 impl QlAssessment {
     /// The QL base and whether a separate user rule program contributes to the reading.
     pub(crate) fn ruleset(ruleset: &str) -> Option<bool> {
-        let (base, custom) = ruleset
-            .split_once("+custom:")
-            .map_or((ruleset, false), |(base, _)| (base, true));
-        (base == "owl2-ql").then_some(custom)
+        match ruleset.strip_prefix("owl2-ql")? {
+            "" => Some(false),
+            rest => rest.starts_with("+custom:").then_some(true),
+        }
     }
 
     /// A completed assessment can follow the same asserted reading into a new
@@ -376,11 +377,12 @@ impl QlAssessment {
         tx: &nrese_engine::Transaction<'_>,
         publication: nrese_engine::AssertedIdentity,
         stop: &dyn Fn() -> bool,
+        room: Option<&MemoryWatch>,
     ) -> StoreResult<Option<Self>> {
         let Some(state) = &self.state else {
             return Ok(None);
         };
-        match state.advance(self, tx, publication, stop) {
+        match state.advance(self, tx, publication, stop, room) {
             Err(error) if error.memory_refusal().is_some() => {
                 Ok(Some(Self::assessment_memory_stop()))
             }
@@ -392,6 +394,7 @@ impl QlAssessment {
         &self,
         tx: &nrese_engine::Transaction<'_>,
         stop: &dyn Fn() -> bool,
+        room: Option<&MemoryWatch>,
     ) -> StoreResult<bool> {
         if self.clash().is_some()
             && (tx.inserted().next().is_some() || tx.deleted().next().is_some())
@@ -400,25 +403,27 @@ impl QlAssessment {
         }
         self.state
             .as_ref()
-            .map_or(Ok(false), |state| state.unchanged(tx, stop))
+            .map_or(Ok(false), |state| state.unchanged(tx, stop, room))
     }
 
     pub(crate) fn invalid_after(
         &self,
         tx: &nrese_engine::Transaction<'_>,
         stop: &dyn Fn() -> bool,
+        room: Option<&MemoryWatch>,
     ) -> StoreResult<Option<Option<TermId>>> {
         if self.state.is_none() {
             return Ok(None);
         }
-        let invalid = query::ill_typed_after(tx, self.invalid, stop)
-            .ok_or(StoreError::MaterialisationCancelled)?;
+        let invalid = query::ill_typed_after(tx, self.invalid, stop, room).map_err(stopped)?;
         // The lexical report names the first bad literal of the final view.
         // A newly asserted invalid term could change which witness that is.
-        let new_invalid = invalid.is_some()
-            && tx
-                .inserted()
-                .any(|quad| stop() || query::is_ill_typed(quad.object, &|id| tx.decode(id)));
+        let new_invalid = invalid.is_some() && {
+            let (poll, objects) = (query::polled(stop).within(room), tx.inserted());
+            query::first_ill_typed(objects.map(|q| q.object), &|id| tx.decode(id), &poll)
+                .map_err(stopped)?
+                .is_some()
+        };
         check_stop(stop)?;
         Ok((!new_invalid).then_some(invalid))
     }
@@ -527,12 +532,27 @@ impl QlAssessment {
         let proof = self.clash()?;
         let key = proof.keys.first().expect("a clash certificate");
         Some(nrese_reasoner::RejectExplanation {
-            summary: format!("OWL 2 QL clash: {}", key.denial),
+            summary: clash_summary(key),
             violated_constraint: key.denial.clone(),
             focus_resource: key.individuals.join(", "),
             evidence: explain_statements(&proof.statements(), decode),
         })
     }
+
+    /// The first clash in one line, for the log: its denial and the individuals it is at, as
+    /// the assessment holds them (a clash of the schema alone is at none). No statement is read.
+    pub(crate) fn clash_line(&self) -> Option<String> {
+        let key = self.clash()?.keys.first().expect("a clash certificate");
+        Some(match key.individuals.as_slice() {
+            [] => clash_summary(key),
+            at => format!("{}, at {}", clash_summary(key), at.join(", ")),
+        })
+    }
+}
+
+/// What a clash's explanation and its log line say first.
+fn clash_summary(key: &kernel::ClashKey) -> String {
+    format!("OWL 2 QL clash: {}", key.denial)
 }
 
 /// Lets integration tests demand that an entry point skip assessment work, including
@@ -563,6 +583,15 @@ fn explain_statements(
             })
         })
         .collect()
+}
+
+/// The error of a search that `stop` ended: a refused allocation is the assessment's memory
+/// answer, not its caller's stop, which would end the commit.
+fn stopped(stop: nrese_exec::Stop) -> StoreError {
+    match stop {
+        nrese_exec::Stop::Memory(refused) => refused.into(),
+        _ => StoreError::MaterialisationCancelled,
+    }
 }
 
 fn check_stop(stop: &dyn Fn() -> bool) -> StoreResult<()> {
@@ -634,7 +663,7 @@ pub(crate) fn decide_kept(
     invalid: Option<Option<TermId>>,
     budget: Arc<Budget>,
     hub_degree: usize,
-    room: Option<&nrese_exec::memory::MemoryWatch>,
+    room: Option<&MemoryWatch>,
 ) -> StoreResult<QlAssessment> {
     #[cfg(test)]
     tests::note_attempt();
@@ -644,7 +673,7 @@ pub(crate) fn decide_kept(
     };
     let invalid = match invalid {
         Some(invalid) => invalid,
-        None => query::ill_typed(snapshot, stop).ok_or(StoreError::MaterialisationCancelled)?,
+        None => query::ill_typed(snapshot, stop, room).map_err(stopped)?,
     };
     QlAssessment::with_kept_fallback(folded::decide_with_witness(
         snapshot, binding, stop, invalid, charge, hub_degree, room,

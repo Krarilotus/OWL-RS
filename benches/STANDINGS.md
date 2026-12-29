@@ -1,14 +1,14 @@
 # Standings: NRESE against every contender
 
-Generated 2026-11-21 by `python benches/suite/suite.py standings --write` from the run records' `versus` entries ([runs/](runs/README.md)). Don't edit it by hand.
+Generated 2026-12-29 by `python benches/suite/suite.py standings --write` from the run records' `versus` entries ([runs/](runs/README.md)). Don't edit it by hand.
 
-Per case and contender, the newest comparison on each host: answers first (each system against the reference systems; a wrong, missing or unchecked answer is never timed), then NRESE's time over the queries both answered right, as NRESE / contender with its 95 % bootstrap interval (below 1: NRESE faster). **win**: faster beyond max(10 %, the spread) and 2 ms, the interval below 1; **loss**: the other way round; **tie**: neither; **no-verdict**: nothing both answered right. A rule engine's time is its materialisation (`reason`), timed only where its derived relations' counts passed their checks. Load and memory (serve peak, with its kind) as the same ratio. A case marked ★ is the contender's home turf ([cases/](cases/README.md) `home_turf`).
+Per case and contender, the newest comparison on each host: answers first (each system against the reference systems; a wrong, missing or unchecked answer is never timed), then NRESE's time over the queries both answered right, as NRESE / contender with its 95 % bootstrap interval (below 1: NRESE faster). **win**: faster beyond max(10 %, the spread) and 2 ms, the interval below 1; **loss**: the other way round; **tie**: neither; **no-verdict**: nothing both answered right, or a condition missed. The time is that of a client that acknowledges at once. The summary counts only a lead: a win or loss whose record shows all seven conditions of [versus.py](suite/suitekit/versus.py); one marked **no receipt** claims none. A rule engine's time is its materialisation (`reason`), timed only where its derived relations' counts passed their checks. Load and memory (serve peak, with its kind) as the same ratio. A case marked ★ is the contender's home turf ([cases/](cases/README.md) `home_turf`).
 
 † before the reset of 25 Oct 2026 (engine-v2 re-based on 59e5e24c): history, not the current engine's result: a row or newest date marked so. 0 of the 0 run records are.
 
 ## Summary
 
-| Contender | Home turf: win / tie / loss / no verdict | All cases: win / tie / loss / no verdict | Answers not ok | Newest |
+| Contender | Home turf: win / loss / no lead | All cases: win / loss / no lead | Answers not ok | Newest |
 |---|---|---|---|---|
 | qlever | - | - | - | not measured yet |
 | oxigraph | - | - | - | not measured yet |
@@ -20,6 +20,7 @@ Per case and contender, the newest comparison on each host: answers first (each 
 | souffle | - | - | - | not measured yet |
 | vlog | - | - | - | not measured yet |
 | glog | - | - | - | not measured yet |
+| flowlog | - | - | - | not measured yet |
 | owlrl | - | - | - | not measured yet |
 | hermit | - | - | - | not measured yet |
 | openllet | - | - | - | not measured yet |
@@ -45,20 +46,21 @@ The owner's bar: beat each competitor on its home turf. Per contender of [suite/
 
 | Contender | Home-turf cases | Runnable here | Newest verdict on its home turf |
 |---|---|---|---|
-| qlever | q-large-result, text-search, clients-sweep, cache-replay, sparqloscope-dblp | yes; cache-replay: no content check (not timed); sparqloscope-dblp: declared memory-limit; sparqloscope-dblp: no content check (not timed) | q-large-result: not measured; text-search: not measured; clients-sweep: not measured; cache-replay: not measured; sparqloscope-dblp: not measured |
-| oxigraph | open-first-query, watdiv-10m | yes; watdiv-10m: no content check (not timed) | open-first-query: not measured; watdiv-10m: not measured |
+| qlever | q-large-result, text-search, clients-sweep, cache-replay, sparqloscope-dblp | yes; sparqloscope-dblp: declared memory-limit; sparqloscope-dblp: no content check (not timed) | q-large-result: not measured; text-search: not measured; clients-sweep: not measured; cache-replay: not measured; sparqloscope-dblp: not measured |
+| oxigraph | open-first-query, watdiv-10m | yes | open-first-query: not measured; watdiv-10m: not measured |
 | virtuoso | clients-lookups, writes-under-readers, bsbm-explore-100m, bsbm-bi-100m | yes; bsbm-explore-100m: no content check (not timed); bsbm-bi-100m: no content check (not timed) | clients-lookups: not measured; writes-under-readers: not measured; bsbm-explore-100m: not measured; bsbm-bi-100m: not measured |
-| jena | horst-lubm10, load-entities, watdiv-100m | yes; horst-lubm10: no content check (not timed); watdiv-100m: no content check (not timed) | horst-lubm10: not measured; load-entities: not measured; watdiv-100m: not measured |
+| jena | horst-lubm10, load-entities, watdiv-100m | yes; watdiv-100m: no content check (not timed) | horst-lubm10: not measured; load-entities: not measured; watdiv-100m: not measured |
 | millenniumdb | **gap: none defined** | yes (docker, rootfs) | - |
 | rdf4j | commits-plain | yes | commits-plain: not measured |
 | nemo | custom-tc | yes | custom-tc: not measured |
 | souffle | **gap: none defined** | yes (kit) | - |
 | vlog | **gap: none defined** | yes (kit) | - |
 | glog | **gap: none defined** | yes (kit) | - |
+| flowlog | **gap: none defined** | yes (kit) | - |
 | owlrl | **gap: none defined** | yes (docker, apptainer) | - |
 | hermit | **gap: none defined** | yes (kit) | - |
 | openllet | dl-transitive | yes | dl-transitive: not measured |
-| konclude | dl-transitive-400, horn-classify | yes; dl-transitive-400: declared gave-up; horn-classify: no content check (not timed) | dl-transitive-400: not measured; horn-classify: not measured |
+| konclude | dl-transitive-200-consistency, dl-transitive-400-consistency, dl-transitive-200-classify, dl-transitive-400-classify, horn-classify | yes; dl-transitive-400-classify: declared timeout | dl-transitive-200-consistency: not measured; dl-transitive-400-consistency: not measured; dl-transitive-200-classify: not measured; dl-transitive-400-classify: not measured; horn-classify: not measured |
 | elk | el-classify, el-classify-irregular | yes | el-classify: not measured; el-classify-irregular: not measured |
 | graphdb | **gap: none defined** | licensed: runs, its results stay local | - |
 | rdfox | **gap: none defined** | no: refused (no evaluation licence (12 Oct 2026): its published numbers only, as reported) | - |
@@ -74,7 +76,7 @@ The owner's bar: beat each competitor on its home turf. Per contender of [suite/
 | maplib | **gap: none defined** | yes (kit) | - |
 | corese | **gap: none defined** | yes (kit) | - |
 
-Gaps, no home-turf case defined (19 of 28): millenniumdb, souffle, vlog, glog, owlrl, hermit, graphdb, rdfox, allegrograph, stardog, anzograph, qdrant, milvus, pgvector, lancedb, topbraid, pyshacl, maplib, corese.
+Gaps, no home-turf case defined (20 of 29): millenniumdb, souffle, vlog, glog, flowlog, owlrl, hermit, graphdb, rdfox, allegrograph, stardog, anzograph, qdrant, milvus, pgvector, lancedb, topbraid, pyshacl, maplib, corese.
 Home turfs of systems not in suite/systems.toml (no runner here): glog-vlog.
 
 ## rdfox: reported, not measured by us

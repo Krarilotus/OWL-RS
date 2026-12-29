@@ -7,10 +7,10 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Take};
 use std::path::Path;
 
 use memchr::memchr2;
-use nrese_rdf::{GraphName, Iri, IriParseError, Quad, QuadRef};
+use nrese_rdf::{GraphName, Iri, IriParseError, Quad, QuadRef, Term};
 
 use crate::binary::BinaryParser;
-use crate::blank::BlankNodes;
+use crate::blank::{BlankNodes, NameKey};
 use crate::error::{RdfParseError, RdfSyntaxError, TextPosition};
 use crate::format::RdfFormat;
 use crate::input::{Before, Lines};
@@ -18,6 +18,7 @@ use crate::jsonld::JsonLdOptions;
 use crate::jsonld::parser::{JsonLdParser, JsonLdSettings};
 use crate::ntriples::LineParser;
 use crate::rdfxml::{RdfXmlParser, RdfXmlSettings};
+use crate::repair::{LanguageStrings, as_plain};
 use crate::turtle::split::{Cut, Skim, Skimmer, directives_before};
 use crate::turtle::{TurtleParser, TurtleSettings};
 
@@ -39,7 +40,9 @@ pub struct RdfParser {
     default_graph: GraphName,
     without_named_graphs: bool,
     blank_nodes: BlankNodes,
+    unnamed_key: NameKey,
     unchecked: bool,
+    language_strings: LanguageStrings,
     max_nesting: usize,
     json_ld: JsonLdOptions,
     recover: bool,
@@ -57,7 +60,9 @@ impl RdfParser {
             default_graph: GraphName::DefaultGraph,
             without_named_graphs: false,
             blank_nodes: BlankNodes::AsWritten,
+            unnamed_key: NameKey::Random,
             unchecked: false,
+            language_strings: LanguageStrings::default(),
             max_nesting: MAX_NESTING,
             json_ld: JsonLdOptions::default(),
             recover: false,
@@ -93,6 +98,28 @@ impl RdfParser {
         self
     }
 
+    /// Names the nodes a document gives no label (`[]`, a list's cells, a JSON-LD node object
+    /// without an `@id`) from `key`, where by default a key random for each document does; and so
+    /// a label N-Triples can't write, or that begins as these names do. With its labels as
+    /// written, the same document read whole with the same key has the same names, in every
+    /// version of this library; two documents read with one key share them. A document read in
+    /// parts doesn't take the key.
+    pub fn with_unnamed_key(mut self, key: u128) -> Self {
+        self.unnamed_key = NameKey::Given(key);
+        self
+    }
+
+    /// The names a store's startup preload has always given, for that preload alone: it reads its
+    /// ontology file again at each start, into a store that holds the names of the last one, of an
+    /// earlier version too. JSON-LD's node objects without an `@id` are counted from `jg0`, and its
+    /// labels that begin with `j` or that N-Triples can't write become `jx` and their bytes in
+    /// hexadecimal; Binary RDF's labels stay whatever they are, one N-Triples can't write too. It
+    /// goes when the loader gives a key of the file's own ([`Self::with_unnamed_key`]).
+    pub fn with_preload_names(mut self) -> Self {
+        self.unnamed_key = NameKey::Preload;
+        self
+    }
+
     /// Takes IRIs as they are written, without checking they are well formed: faster, for
     /// input known to be valid.
     pub fn unchecked(mut self) -> Self {
@@ -112,6 +139,20 @@ impl RdfParser {
     /// a Turtle or TriG statement that recovery finds no end of), that it may be cut off.
     pub fn recovering(mut self) -> Self {
         self.recover = true;
+        self
+    }
+
+    /// For a file an earlier version wrote: `"x"^^rdf:langString` or `rdf:dirLangString`
+    /// without its language tag, which is no literal and else a syntax error, is read as the
+    /// plain string `"x"`, inside triple terms too. As the statement after it is asked for,
+    /// `report` gets up to 100 characters each of such a statement's subject and predicate, as
+    /// N-Triples writes them, and of the literal's text, then the datatype (no graph, no triple
+    /// terms around it), and the byte the reader had reached after the statement (JSON-LD: none).
+    pub fn repairing(
+        mut self,
+        report: impl Fn(String, Option<u64>) + Send + Sync + 'static,
+    ) -> Self {
+        self.language_strings = LanguageStrings::repaired_with(Box::new(report));
         self
     }
 
@@ -153,7 +194,13 @@ impl RdfParser {
                 self.wrap(Inner::RdfXmlSlice(RdfXmlParser::new(bytes, settings)))
             }
             RdfFormat::BinaryRdf => {
-                let parser = BinaryParser::new(bytes, self.blank_nodes.clone(), self.unchecked);
+                let parser = BinaryParser::new(
+                    bytes,
+                    self.blank_nodes.clone(),
+                    self.unnamed_key,
+                    self.unchecked,
+                    self.language_strings.clone(),
+                );
                 self.wrap(Inner::BinarySlice(parser))
             }
             _ => self.parser(Lines::from_slice(bytes, 0)),
@@ -186,7 +233,9 @@ impl RdfParser {
                 let parser = BinaryParser::new(
                     BufReader::new(reader),
                     self.blank_nodes.clone(),
+                    self.unnamed_key,
                     self.unchecked,
+                    self.language_strings.clone(),
                 );
                 self.wrap(Inner::BinaryReader(parser))
             }
@@ -199,7 +248,9 @@ impl RdfParser {
             trig: self.format == RdfFormat::TriG,
             base: self.base_iri.clone(),
             blank_nodes: self.blank_nodes.clone(),
+            unnamed_key: self.unnamed_key,
             unchecked: self.unchecked,
+            language_strings: self.language_strings.clone(),
             max_depth: self.max_nesting,
             n3: self.format == RdfFormat::N3,
             recover: self.recover,
@@ -210,7 +261,9 @@ impl RdfParser {
         JsonLdSettings {
             base: self.base_iri.clone(),
             blank_nodes: self.blank_nodes.clone(),
+            unnamed_key: self.unnamed_key,
             unchecked: self.unchecked,
+            language_strings: self.language_strings.clone(),
             max_depth: self.max_nesting,
             options: self.json_ld.clone(),
             recover: self.recover,
@@ -221,7 +274,9 @@ impl RdfParser {
         RdfXmlSettings {
             base: self.base_iri.clone(),
             blank_nodes: self.blank_nodes.clone(),
+            unnamed_key: self.unnamed_key,
             unchecked: self.unchecked,
+            language_strings: self.language_strings.clone(),
             recover: self.recover,
         }
     }
@@ -241,6 +296,8 @@ impl RdfParser {
             without_named_graphs: self.without_named_graphs,
             recovers,
             done: false,
+            language_strings: self.language_strings,
+            repaired: None,
         }
     }
 
@@ -271,8 +328,7 @@ impl RdfParser {
             .map(|w| {
                 let (start, end) = (w[0] as usize, w[1] as usize);
                 self.clone().parser(
-                    Lines::from_slice(&bytes[start..end], w[0])
-                        .after(Before::Bytes(&bytes[..start])),
+                    Lines::from_slice(&bytes[start..end], w[0]).after(Before::Bytes(bytes, start)),
                 )
             })
             .collect())
@@ -388,6 +444,7 @@ impl RdfParser {
                     self.format == RdfFormat::NQuads,
                     self.unchecked,
                     self.blank_nodes.clone(),
+                    self.language_strings.clone(),
                 ),
             },
             other => Inner::Unsupported(Some(other)),
@@ -443,6 +500,21 @@ enum Inner<'a, R: Read> {
     Unsupported(Option<RdfFormat>),
 }
 
+impl<R: Read> Inner<'_, R> {
+    /// The byte the reader had reached after the statement handed out last.
+    fn end(&self) -> Option<u64> {
+        match self {
+            Self::Lines { lines, .. } => Some(lines.end()),
+            Self::Turtle(parser) | Self::N3(parser, _) => Some(parser.offset()),
+            Self::RdfXmlSlice(parser) => Some(parser.offset()),
+            Self::RdfXmlReader(parser) => Some(parser.offset()),
+            Self::BinarySlice(parser) => Some(parser.offset),
+            Self::BinaryReader(parser) => Some(parser.offset),
+            Self::JsonLd(_) | Self::JsonLdReader(..) | Self::Unsupported(_) => None,
+        }
+    }
+}
+
 /// The quads of one document. [`QuadParser::next_ref`] borrows each quad from the parser's
 /// buffers (no allocation per term); as an `Iterator` it gives owned quads.
 pub struct QuadParser<'a, R: Read> {
@@ -453,6 +525,10 @@ pub struct QuadParser<'a, R: Read> {
     recovers: bool,
     /// After an error that stops the document: nothing more.
     done: bool,
+    language_strings: LanguageStrings,
+    /// Where the current quad was repaired ([`RdfParser::repairing`]): its start as it was
+    /// read, and the object it is given out with.
+    repaired: Option<(String, Term)>,
 }
 
 impl<R: Read> QuadParser<'_, R> {
@@ -466,7 +542,12 @@ impl<R: Read> QuadParser<'_, R> {
             without_named_graphs,
             recovers,
             done,
+            language_strings,
+            repaired,
         } = self;
+        if repaired.is_some() {
+            tell(inner, language_strings, repaired);
+        }
         if *done {
             return None;
         }
@@ -477,8 +558,39 @@ impl<R: Read> QuadParser<'_, R> {
                 *done = error.ends_document() || !*recovers;
                 Some(Err(error.ending(*done, false)))
             }
+            Some(Ok(quad)) if language_strings.found() => Some(Ok(as_plain(quad, repaired))),
             step => step,
         }
+    }
+
+    /// The byte the reader had reached after the statement handed out last (JSON-LD: none). In
+    /// RDF/XML the end of the tag that completed it, so an error's own place tells which
+    /// statements stand before it.
+    pub fn reached(&self) -> Option<u64> {
+        self.inner.end()
+    }
+
+    /// What N-Triples, N-Quads, Turtle or TriG is read from (other formats and slices: none).
+    pub fn reader(&self) -> Option<&R> {
+        match &self.inner {
+            Inner::Lines { lines, .. } => lines.reader(),
+            Inner::Turtle(parser) => parser.reader(),
+            _ => None,
+        }
+    }
+}
+
+/// Reports the statement handed out last, which was repaired. Like [`as_plain`] it stays out of
+/// [`QuadParser::next_ref`], so that this is built into its caller's loop.
+#[cold]
+#[inline(never)]
+fn tell<R: Read>(
+    inner: &Inner<'_, R>,
+    language_strings: &LanguageStrings,
+    repaired: &mut Option<(String, Term)>,
+) {
+    if let Some((start, _)) = repaired.take() {
+        language_strings.report(start, inner.end());
     }
 }
 

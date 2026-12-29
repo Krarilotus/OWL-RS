@@ -144,6 +144,23 @@ class LaunchOwner(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 ns.run_args(ROOT, "suite", environ={"FLEET_JOB": JOB, "NRESE_SUITE_MEMORY_GB": value})
 
+    def test_under_a_quiet_slot_every_container_started_is_the_measurements_own(self):
+        # Spec: scripts/lib/quiet-watch.py suspends a busy container of the slot's job namespace unless it carries the
+        # slot's token (nrese.quiet), as it never stops a process the measurement runs. A helper the suite starts inside
+        # the slot (its data hash, the store size) is the measurement's too: paused, the suite would wait on it for good
+        # (seen 15 Dec, a comparison job's `sha256sum` helper paused for an hour). Each carries the token once.
+        slot = {**DECLARED, "NRESE_QUIET_TOKEN": "tok-1"}
+        docker = Docker()
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, slot), patch("subprocess.run", docker), \
+                patch.object(DockerRuntime, "names", return_value=[]), patch.object(DockerRuntime, "sample"):
+            runtime = DockerRuntime(Path(tmp), 0)
+            runtime.store_bytes("nrese-store-x")
+            runtime.start(Spec("serve", "sha256:fixture", ["true"]), None)
+        self.assertEqual(len(docker.runs()), 2)
+        for argv in docker.runs():
+            self.assertEqual(argv.count("nrese.quiet=tok-1"), 1, argv)
+        self.assertNotIn("nrese.quiet=tok-1", ns.run_args(ROOT, "suite", environ=DECLARED))
+
     @unittest.skipUnless(BASH, "needs bash")
     def test_a_makers_container_carries_the_jobs_label_once(self):
         # ns_labels gives the label (#132); ns_maker_args added its own beside it: one owner of it.
@@ -156,14 +173,16 @@ class LaunchOwner(unittest.TestCase):
 
     def test_no_container_start_is_built_outside_the_launch_owner(self):
         """A `docker run`/`create` argv spelled out anywhere in the suite's code, or in the DL kit's (the ORE and
-        W3C runs, which fleet jobs declaring their containers start), but ns.py bypasses the owner. Seen: the
-        literal forms (the docker executable or ns.executable() followed by "run"/"create", ns.docker(["run" ...).
+        W3C runs, which fleet jobs declaring their containers start) or the fast suite's (its comparison jobs), but
+        ns.py bypasses the owner. Seen: the
+        literal forms (the docker executable or ns.executable() followed by "run"/"create", docker(["run" ...,
+        a ["run", "--rm" ... list).
         Not seen: an argv assembled from variables; the shell makers have their own owner (release_gate held_makers);
         the other kits are listed, not migrated (D16-586)."""
         launch = re.compile(r'''(["']docker["']|executable\(\))\s*,\s*["'](run|create)["']|'''
-                            r'''\.docker\(\s*\[\s*["'](run|create)["']''')
+                            r'''\bdocker\(\s*\[\s*["'](run|create)["']|\[\s*["']run["']\s*,\s*["']--rm["']''')
         found = [f"{path.relative_to(ROOT).as_posix()}:{n}"
-                 for base in (ROOT / "benches" / "suite", ROOT / "benches" / "reasoning" / "dl")
+                 for base in (ROOT / "benches" / "suite", ROOT / "benches" / "reasoning" / "dl", ROOT / "benches" / "fast")
                  for path in sorted(base.rglob("*.py")) if "tests" not in path.relative_to(base).parts
                  and path.name != "ns.py"
                  for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1) if launch.search(line)]

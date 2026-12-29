@@ -1311,7 +1311,7 @@ fn unmarked(read: impl Fn(&MutationPipeline) -> (Vec<String>, Claim)) -> Vec<Str
         (ANNOTATION_AXIOMS, "annotation-property axioms"),
         (
             PUNNED_EQUALITY,
-            "a class or property name and an individual equal",
+            "a class, datatype or property name and an individual equal",
         ),
     ] {
         let dl = pipeline();

@@ -620,8 +620,8 @@ impl Pending {
                 .is_some()
     }
 
-    /// Named graphs that are non-empty including pending changes, in id order.
-    pub(in crate::engine) fn named_graphs(&self) -> Vec<TermId> {
+    /// Named graphs that are `asked` for and non-empty including pending changes, in id order.
+    pub(in crate::engine) fn named_graphs(&self, asked: impl Fn(TermId) -> bool) -> Vec<TermId> {
         let mut graphs: Vec<TermId> = self
             .base
             .named_graphs()
@@ -630,7 +630,7 @@ impl Pending {
             .collect();
         graphs.sort_unstable();
         graphs.dedup();
-        graphs.retain(|&graph| self.contains_named_graph(graph));
+        graphs.retain(|&graph| asked(graph) && self.contains_named_graph(graph));
         graphs
     }
 

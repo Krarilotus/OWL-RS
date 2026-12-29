@@ -74,6 +74,7 @@ args = ["--reason", "owl2-rl", "--reason-runs", "5"]
 queries = "clique"
 metric = "reason.p50_ms"
 check = { "q.pairs.value" = "expect.pairs", "q.one-component.value" = "300" }
+pinned = "the component's 300 nodes, itself among them"
 route = { "reason.rounds" = "<= 3" }
 cap_gb = 6
 systems = ["nemo:owl2-rl", "jena:owl-horst", "graphdb:owl2-rl", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
@@ -90,6 +91,7 @@ args = ["--reason", "owl2-rl", "--reason-runs", "16"]
 queries = "sameas"
 metric = "reason.p50_ms"
 check = { "q.values.value" = "expect.values", "q.same-as.value" = "expect.same_as_pairs", "q.knows.value" = "expect.knows", "q.group-values.rows" = 10 }
+pinned = "q.group-values.rows: one value for each of the ten in a group"
 route = {}
 cap_gb = 6
 systems = ["nemo:owl2-rl", "graphdb:owl2-rl", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
@@ -106,6 +108,7 @@ env = { NRESE_REASONING_EQUALITY = "compact" }
 queries = "sameas"
 metric = "reason.p50_ms"
 check = { "q.values.value" = "expect.values", "q.same-as.value" = "expect.same_as_pairs", "q.knows.value" = "expect.knows", "q.group-values.rows" = 10 }
+pinned = "q.group-values.rows: one value for each of the ten in a group"
 route = { "held.inferred" = "<= 2000000" }
 cap_gb = 6
 systems = ["qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
@@ -123,6 +126,7 @@ queries = "sameas"
 metric = "reason.p50_ms"
 # The closure is the same under either equality (crates/nrese-store/src/config.rs).
 check = { "q.values.value" = "expect.values", "q.same-as.value" = "expect.same_as_pairs", "q.knows.value" = "expect.knows", "q.group-values.rows" = 10 }
+pinned = "q.group-values.rows: one value for each of the ten in a group"
 route = {}
 cap_gb = 6
 systems = []
@@ -136,6 +140,7 @@ args = ["--reason", "owl2-rl", "--reason-runs", "8"]
 queries = "chain"
 metric = "reason.p50_ms"
 check = { "q.pairs.value" = "expect.pairs", "q.from-start.value" = "2499" }
+pinned = "q.from-start.value: the 2,499 nodes behind the first"
 route = { "reason.rounds" = "<= 3" }
 cap_gb = 6
 systems = ["nemo:owl2-rl", "jena:owl-horst", "graphdb:owl2-rl", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
@@ -154,6 +159,7 @@ args = ["--reason", "owl2-rl", "--runs", "3"]
 queries = "lubm"
 metric = "reason.p50_ms"
 check = { "reason.inferred" = 8726957, "q.q06.rows" = 1048532, "q.q14.rows" = 795970, "q.q09.rows" = 27247 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 8726942 }, why = "15 fewer: it doesn't derive the statements that need no premise (prp-ap, cls-thing, cls-nothing1)" } }
 route = { "reason.rounds" = "<= 6" }
 cap_gb = 12
 systems = ["nemo:owl2-rl", "jena:owl-horst", "graphdb:owl2-rl", "qlever:closure", "oxigraph:closure", "virtuoso:closure", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
@@ -170,11 +176,14 @@ args = ["--reason", "owl2-rl", "--reason-runs", "10", "--runs", "3"]
 queries = "owl2bench"
 metric = "reason.p50_ms"
 check = { "reason.inferred" = 1399575, "q.q20.rows" = 1311932 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 1399563 }, why = "12 fewer: it doesn't derive the statements that need no premise (prp-ap, cls-thing, cls-nothing1)" } }
 route = { "reason.rounds" = "<= 6" }
 cap_gb = 6
 systems = ["nemo:owl2-rl", "jena:owl-horst", "graphdb:owl2-rl", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
 hangs = { "jena:owl-horst" = "6 Oct 2026: Jena's OWL rules gave no answer to the count within 900 s nor to q01 after 27 min in all (lazy reasoning over a 1.3 M-pair clique); stopped, recorded, not run again" }
 pinned = "NRESE 5 Oct 2026, the closure Nemo and owlrl agree with (run record office-b); 21 Nov 2026 +12 (1,399,563 to 1,399,575): the rule table's premise-free statements this data doesn't already hold (prp-ap, cls-nothing1) and owl:Nothing's scm-cls statements, by a diff of both closures"
+# LUBM 10 under OWL 2 RL infers 830,018 statements, Nemo's 829,971 and 47 that its rule file leaves out:
+# ../reasoning/nemo/README.md. The three equality cases build on this count too.
 [[case]]
 name = "rl-single-thread"
 area = "reasoning"
@@ -185,12 +194,16 @@ extra = ["volume:univ-bench.nt"]
 args = ["--reason", "owl2-rl", "--reason-runs", "6", "--threads", "1"]
 queries = ""
 metric = "reason.p50_ms"
-check = {}
+check = { "reason.inferred" = 830018 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 830003 }, why = "15 fewer: the statements without a premise (benches/reasoning/nemo/README.md)" } }
+pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out (benches/reasoning/nemo/README.md)"
 route = {}
 cap_gb = 4
 systems = ["nemo:owl2-rl"]
 home_turf = "glog-vlog"
 
+# LUBM 10 under full RDFS infers 526,325 statements, Nemo's 526,313 and 12 about two more datatypes:
+# ../reasoning/nemo/README.md.
 [[case]]
 name = "rdfs-full-lubm10"
 area = "reasoning"
@@ -201,11 +214,14 @@ extra = ["volume:univ-bench.nt"]
 args = ["--reason", "rdfs-full", "--reason-runs", "25", "--runs", "10"]
 queries = "lubm"
 metric = "reason.p50_ms"
-check = {}
+check = { "reason.inferred" = 526325 }
+pinned = "Nemo's 526,313 by W3C's patterns and axioms, and six statements for each of two more datatypes (benches/reasoning/nemo/README.md)"
 route = {}
 cap_gb = 4
 systems = ["qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
 
+# The queries' answers are checked, not how many statements it infers: RDFS-Plus is a named selection of rules, not a
+# specification, so no other engine's rules could be written for it but from ours, and they would only repeat us.
 [[case]]
 name = "rdfs-plus-lubm10"
 area = "reasoning"
@@ -216,11 +232,18 @@ extra = ["volume:univ-bench.nt"]
 args = ["--reason", "rdfs-plus", "--reason-runs", "60", "--runs", "10"]
 queries = "lubm"
 metric = "reason.p50_ms"
-check = {}
+pinned = "LUBM(10,0)'s published counts (ql-lubm10 names them): the complete ones for q01-q05, q11, q13 and q14; the RDFS-level ones for q06-q10 and q12, whose Student and Chair are defined by an intersection, which these rules don't read"
+check = { "q.q01.rows" = 4, "q.q02.rows" = 28, "q.q03.rows" = 6, "q.q04.rows" = 34, "q.q05.rows" = 719, "q.q06.rows" = 75547, "q.q07.rows" = 59, "q.q08.rows" = 5916, "q.q09.rows" = 1233, "q.q10.rows" = 0, "q.q11.rows" = 224, "q.q12.rows" = 0, "q.q13.rows" = 33, "q.q14.rows" = 75547 }
 route = {}
 cap_gb = 4
 systems = ["graphdb:rdfs-plus", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
 
+# The queries' answers are checked, not how many statements it infers: NRESE leaves out kinds of statement that
+# ter Horst's rules derive, as others print them: every term `sameAs` itself and a `Resource`; classes, properties
+# and lists declared as such; each class and property a subclass, subproperty or equivalent of itself, and each
+# class a subclass of `Resource`; and RDFS's own axioms with what they say of its datatypes. What NRESE infers on
+# LUBM 1 those rules derive too. The paper with his axioms for the OWL words isn't at hand, so whether they would
+# add more isn't known. The 14 counts are RDFS-Plus's too: a run without the rules that OWL-Horst adds would pass.
 [[case]]
 name = "horst-lubm10"
 area = "reasoning"
@@ -231,11 +254,14 @@ extra = ["volume:univ-bench.nt"]
 args = ["--reason", "owl-horst", "--reason-runs", "50", "--runs", "10"]
 queries = "lubm"
 metric = "reason.p50_ms"
-check = {}
+pinned = "as rdfs-plus-lubm10"
+check = { "q.q01.rows" = 4, "q.q02.rows" = 28, "q.q03.rows" = 6, "q.q04.rows" = 34, "q.q05.rows" = 719, "q.q06.rows" = 75547, "q.q07.rows" = 59, "q.q08.rows" = 5916, "q.q09.rows" = 1233, "q.q10.rows" = 0, "q.q11.rows" = 224, "q.q12.rows" = 0, "q.q13.rows" = 33, "q.q14.rows" = 75547 }
 route = {}
 cap_gb = 4
 systems = ["jena:owl-horst", "graphdb:owl-horst", "anzograph:owl-horst", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
 home_turf = "jena"
+# The suite's count of every statement is no query of LUBM's; it makes Jena's rules derive everything at once.
+settings = { SKIP_COUNT = "1" }
 
 [[case]]
 name = "ql-lubm10"
@@ -327,6 +353,21 @@ cap_gb = 6
 systems = ["nemo:custom", "jena:custom", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
 home_turf = "nemo"
 rewrite = "expressible"
+
+[[case]]
+name = "custom-two-classes"
+area = "reasoning"
+what = "one Notation3 user rule over 20,000 people and 4,000 courses: a person who takes a course is a student. Its two class conditions meet only through the statement between them, so the order in which the rule's conditions are joined is what the case measures: read one after the other, the classes pair every person with every course"
+semantics = "custom"
+data = "takers people=20000 courses=4000"
+args = ["--reason", "custom", "--rules", "/src/benches/fast/rules/students.n3", "--reason-runs", "3"]
+queries = "students"
+metric = "reason.p50_ms"
+check = { "q.students.value" = "expect.students", "reason.inferred" = "expect.students" }
+route = {}
+cap_gb = 4
+systems = []
+
 # --- maintenance: commits, deletions, readers -------------------------------------------------
 
 [[case]]
@@ -339,6 +380,7 @@ args = ["--reason", "owl2-rl", "--commits", "{data}.commits.ru", "--readers", "8
 queries = "churn"
 metric = "commits.p50_ms"
 check = { "closure_after_commits.equal" = "true", "commits.commits" = 4000, "q.students.value" = "200500" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); q.students.value: its 200,000 people and 500 professors"
 route = { "commits.incremental" = "== true" }
 cap_gb = 6
 systems = ["graphdb:owl2-rl"]
@@ -353,9 +395,48 @@ args = ["--reason", "rdfs", "--commits", "{data}.commits.ru"]
 queries = "churn"
 metric = "commits.p50_ms"
 check = { "closure_after_commits.equal" = "true", "commits.commits" = 4000 }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn)"
 route = { "commits.incremental" = "== true" }
 cap_gb = 6
 systems = ["graphdb:rdfs"]
+
+[[case]]
+name = "commits-first-read-rdfs"
+area = "maintenance"
+what = "a reader's first query after each of 2,000 one-statement commits under RDFS, run by the thread that committed as soon as its commit returns. The time is that whole read, its query's own cost included (first_reads.again_p50_ms has that cost, from the same query run once more). The query asks for the inferred statements the commits change and always finds some, 21 at most"
+semantics = "rdfs"
+data = "churn people=200000 changes=1000 links=1"
+args = ["--reason", "rdfs", "--commits", "{data}.commits.ru", "--first-read"]
+queries = "churn-first-read"
+repeat = 5
+metric = "first_reads.p99_ms"
+# The rows of the 1,000 reads after the adding commits, and of the 1,000 after the removing ones, are the
+# generator's counts of the members each commit leaves. Reads that lag behind their commits, or miss what
+# follows from them, change one or both. What two sums can't show: errors within a half that cancel out, and most
+# rare, single late reads: only one commit in 50 changes this club, so after the others an old answer is a right one.
+check = { "commits.commits" = 2000, "first_reads.rows_after_adding" = "expect.club7_read_after_adding", "first_reads.rows_after_removing" = "expect.club7_read_after_removing", "closure_after_commits.equal" = "true" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn)"
+route = { "commits.incremental" = "== true" }
+cap_gb = 2
+est_min = 1
+systems = []
+
+[[case]]
+name = "commits-first-read-rl"
+area = "maintenance"
+what = "the same first reads under OWL 2 RL, each timed whole"
+semantics = "owl2-rl"
+data = "churn people=200000 changes=1000 links=1"
+args = ["--reason", "owl2-rl", "--commits", "{data}.commits.ru", "--first-read"]
+queries = "churn-first-read"
+repeat = 5
+metric = "first_reads.p99_ms"
+check = { "commits.commits" = 2000, "first_reads.rows_after_adding" = "expect.club7_read_after_adding", "first_reads.rows_after_removing" = "expect.club7_read_after_removing", "closure_after_commits.equal" = "true" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn)"
+route = { "commits.incremental" = "== true" }
+cap_gb = 2
+est_min = 1
+systems = []
 
 [[case]]
 name = "commits-plain"
@@ -367,10 +448,51 @@ args = ["--commits", "{data}.commits.ru", "--readers", "4"]
 queries = "churn"
 metric = "commits.p50_ms"
 check = { "commits.commits" = 20000 }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn)"
 route = {}
 cap_gb = 4
 systems = ["rdf4j:plain", "oxigraph:plain", "jena:plain"]
 home_turf = "rdf4j"
+
+# A commit on a store on disk, and the same commits in memory. Every process makes the store it commits to, so no
+# build ever opens another's. `disk.proof` (perf_lab disk.rs): on disk each single commit synced its log, on a file
+# system that a disk keeps, and the files hold the store; in memory no commit made an `fdatasync`. The disk's row is
+# the last: a sweep's headline is its last row's.
+[[case]]
+name = "commits-disk"
+area = "maintenance"
+what = "4,000 commits of three statements, first added, then removed, by one writer: in memory, and on a store on disk, which syncs its log at each commit. disk.probe_p50_ms, taken between the commits, is the disk's own share at the same time: as many bytes appended to a file and synced. Two versions are compared commit against commit, in turns, on one host with a quiet disk"
+semantics = "none"
+data = "churn people=200000 changes=2000"
+fresh_scratch = true
+args = ["--commits", "{data}.commits.ru", "--disk-proof"]
+sweep = [[], ["--store", "{scratch}/store"]]
+queries = ""
+metric = "commits.p50_ms"
+check = { "commits.commits" = "expect.commits", "commits.checkpoints" = 0, "disk.proof" = "held" }
+pinned = "commits.checkpoints: the commits log far less than the 256 MiB that ask for one"
+route = {}
+cap_gb = 6
+systems = []
+est_min = 2
+
+[[case]]
+name = "commits-disk-rdfs"
+area = "maintenance"
+what = "commits-disk with an RDFS closure that each commit maintains. Beside it, a small file replaced durably (disk.marker_write_ms, and disk.marker_write_many_ms in a directory of 10,000 files): what the product's own write of such a file, as it stands, costs the disk, the syncs of the directories above included. It moves with the disk, so only a range over several runs says something"
+semantics = "rdfs"
+data = "churn people=200000 changes=2000"
+fresh_scratch = true
+args = ["--reason", "rdfs", "--commits", "{data}.commits.ru", "--disk-proof"]
+sweep = [[], ["--store", "{scratch}/store"]]
+queries = ""
+metric = "commits.p50_ms"
+check = { "commits.commits" = "expect.commits", "commits.checkpoints" = 0, "closure_after_commits.equal" = "true", "disk.proof" = "held" }
+pinned = "commits.checkpoints: as commits-disk"
+route = { "commits.incremental" = "== true" }
+cap_gb = 6
+systems = []
+est_min = 2
 
 [[case]]
 name = "commits-large-schema"
@@ -385,6 +507,7 @@ args = ["--reason", "owl2-rl", "--commits", "{data}.commits.ru"]
 queries = "churn"
 metric = "commits.p50_ms"
 check = { "closure_after_commits.equal" = "true", "commits.commits" = 5000 }
+pinned = "commits.commits: the generator adds its `changes` one by one (delete=0)"
 route = { "commits.incremental" = "== true" }
 cap_gb = 4
 systems = []
@@ -1097,7 +1220,7 @@ guards = ["DL: ∃R.D ⊑ C over a non-simple R read as D ⊑ ∀R⁻.C (Horn), 
 name = "dl-transitive-400"
 absent = { main = "OWL 2 DL tableau (tableau_consistency)" }
 area = "dl"
-what = "the same shape with 400 definitions: Konclude decides it in 0.6 s; NRESE gives up (the frontier)"
+what = "the same shape with 400 definitions, asked of the tableau's search alone, without the parts of the server that decide before it: the search's frontier. What a user gets is dl-transitive-400-consistency"
 semantics = "dl"
 data = "dl-transitive definitions=400"
 tool = "tableau"
@@ -1109,9 +1232,68 @@ route = {}
 cap_gb = 4
 outcome = "gave-up"
 frontier = { timeout_s = 300 }
-known = "gives up from 50 definitions on 6 Oct 2026 (25: 27 s); Konclude 0.6 s, Openllet and HermiT time out at 120 s"
-systems = ["konclude:dl", "openllet:dl", "hermit:dl"]
+known = "the search alone gives up on this shape"
+systems = []
+
+[[case]]
+name = "dl-transitive-200-consistency"
+area = "dl"
+what = "dl-transitive's shape with 200 definitions, asked as a user asks: loaded into a fresh server under OWL 2 DL as one write, in which it decides the ontology's consistency; then its word. The time is that write"
+semantics = "dl"
+data = "dl-transitive definitions=200"
+tool = "endpoint-consistency"
+metric = "whole_ms"
+phases = ["request"]
+check = { "answer" = "expect.answer" }
+cap_gb = 6
+systems = ["konclude:dl"]
 home_turf = "konclude"
+
+[[case]]
+name = "dl-transitive-400-consistency"
+area = "dl"
+what = "dl-transitive's shape with 400 definitions, asked as a user asks: loaded into a fresh server under OWL 2 DL as one write, in which it decides the ontology's consistency; then its word. The time is that write"
+semantics = "dl"
+data = "dl-transitive definitions=400"
+tool = "endpoint-consistency"
+metric = "whole_ms"
+phases = ["request"]
+check = { "answer" = "expect.answer" }
+cap_gb = 6
+systems = ["konclude:dl"]
+home_turf = "konclude"
+
+[[case]]
+name = "dl-transitive-200-classify"
+area = "dl"
+what = "dl-transitive's shape with 200 definitions, classified as a user asks for it: loaded into a fresh server, then GET /dataset/classification. The time is that request alone; the memory holds the load"
+semantics = "dl"
+data = "dl-transitive definitions=200"
+tool = "endpoint-classify"
+metric = "whole_ms"
+phases = ["request"]
+check = { "subsumptions" = "expect.subsumptions" }
+cap_gb = 6
+systems = ["konclude:dl"]
+home_turf = "konclude"
+
+[[case]]
+name = "dl-transitive-400-classify"
+area = "dl"
+what = "dl-transitive's shape with 400 definitions, classified as a user asks for it: loaded into a fresh server, then GET /dataset/classification. The time is that request alone; the memory holds the load"
+semantics = "dl"
+data = "dl-transitive definitions=400"
+tool = "endpoint-classify"
+metric = "whole_ms"
+phases = ["request"]
+check = { "subsumptions" = "expect.subsumptions" }
+timeout_s = 60
+outcome = "timeout"
+known = "the classification of 400 such definitions doesn't end within the case's limit"
+cap_gb = 6
+systems = ["konclude:dl"]
+home_turf = "konclude"
+
 [[case]]
 name = "dl-number"
 absent = { main = "OWL 2 DL tableau (tableau_consistency)" }
@@ -1146,7 +1328,7 @@ systems = ["hermit:dl", "openllet:dl", "konclude:dl"]
 name = "dl-datatypes"
 absent = { main = "OWL 2 DL tableau (tableau_consistency)" }
 area = "dl"
-what = "at least 256 values of xsd:byte (consistent) and 257 (inconsistent): the datatype theory's clique check"
+what = "at least 256 values of xsd:byte (consistent) and 257 (inconsistent): the datatype theory's clique check; a comparison with another system times the first file alone"
 semantics = "dl"
 data = "dl-datatypes n=256"
 data_alt = "dl-datatypes n=257"
@@ -1372,7 +1554,8 @@ data = "horn classes=1500"
 tool = "classify-horn"
 repeat = 3
 metric = "whole_ms"
-check = {}
+pinned = "worked out from the data without a reasoner (benches/probes/horn-oracle.py)"
+check = { "subsumptions" = 284399 }
 route = {}
 cap_gb = 6
 systems = ["hermit:dl", "konclude:dl", "openllet:dl"]
@@ -1406,6 +1589,7 @@ env = { NRESE_BULK_LOAD_MEMORY = "268435456" }
 queries = ""
 metric = "load_s"
 check = { "loaded" = 10000000 }
+pinned = "loaded: four statements for each of the generator's entities"
 route = { "peak_mib" = "<= 1700" }
 cap_gb = 2
 systems = []
@@ -1414,18 +1598,16 @@ repeat = 4
 [[case]]
 name = "mem-load-20m-2g"
 area = "memory"
-what = "a 20 M-statement load into memory in 2 GiB (the frontier): its 512 MiB budget has no effect without a store on disk, so nothing spills (mem-load-20m-2g-spill spills)"
+what = "a 20 M-statement load into memory in 2 GiB: its 512 MiB budget has no effect without a store on disk, so nothing spills (mem-load-20m-2g-spill spills)"
 semantics = "none"
 data = "entities entities=5000000"
 env = { NRESE_BULK_LOAD_MEMORY = "536870912" }
 queries = ""
 metric = "load_s"
 check = { "loaded" = 20000000 }
+pinned = "loaded: four statements for each of the generator's entities"
 route = {}
 cap_gb = 2
-outcome = "memory-limit"
-frontier = { cap_gb = 8 }
-known = "peaks at 2.5 GB resident (4.7 GB with the page cache) on 6 Oct 2026: an in-memory load holds every quad and term; the budget applies only with a store on disk"
 systems = []
 
 # The two loads above into a new store on disk, where the budget applies: past it the load's quads
@@ -1447,6 +1629,7 @@ env = { NRESE_BULK_LOAD_MEMORY = "268435456" }
 queries = ""
 metric = "load_s"
 check = { "loaded" = 10000000 }
+pinned = "loaded: four statements for each of the generator's entities"
 route = { "peak_mib" = "<= 925" }
 cap_gb = 2
 systems = []
@@ -1464,6 +1647,7 @@ env = { NRESE_BULK_LOAD_MEMORY = "536870912" }
 queries = ""
 metric = "load_s"
 check = { "loaded" = 20000000 }
+pinned = "loaded: four statements for each of the generator's entities"
 route = { "peak_mib" = "<= 1700" }
 cap_gb = 2
 systems = []
@@ -1477,7 +1661,9 @@ extra = ["volume:univ-bench.nt"]
 args = ["--reason", "owl2-rl", "--reason-runs", "30", "--runs", "10"]
 queries = "lubm"
 metric = "reason.p50_ms"
-check = {}
+check = { "reason.inferred" = 830018 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 830003 }, why = "15 fewer: the statements without a premise (benches/reasoning/nemo/README.md)" } }
+pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out (benches/reasoning/nemo/README.md)"
 route = { "peak_mib" = "<= 2048" }
 cap_gb = 2
 systems = []
@@ -1511,6 +1697,7 @@ args = []
 queries = ""
 metric = "load_s"
 check = { "loaded" = 20000000 }
+pinned = "loaded: four statements for each of the generator's entities"
 route = {}
 cap_gb = 8
 systems = ["jena:plain", "qlever:plain", "oxigraph:plain", "virtuoso:plain"]
@@ -1529,6 +1716,7 @@ args = ["--upload", "{data}", "--upload-format", "ntriples"]
 queries = ""
 metric = "upload.p50_ms"
 check = { "upload.statements" = 1000000 }
+pinned = "four statements for each of the generator's 250,000 entities"
 route = {}
 cap_gb = 4
 systems = []
@@ -1545,6 +1733,7 @@ args = ["--upload", "{data}", "--upload-format", "turtle"]
 queries = ""
 metric = "upload.p50_ms"
 check = { "upload.statements" = 1000000 }
+pinned = "four statements for each of the generator's 250,000 entities"
 route = {}
 cap_gb = 4
 systems = []
@@ -1561,6 +1750,7 @@ args = ["--upload", "{data}", "--upload-format", "ntriples", "--upload-as", "sta
 queries = ""
 metric = "upload.p50_ms"
 check = { "upload.statements" = 3000000 }
+pinned = "four statements for each of the generator's 250,000 entities, in three graphs"
 route = {}
 cap_gb = 4
 systems = []
@@ -1577,6 +1767,7 @@ args = ["--upload", "{data}", "--upload-format", "ntriples", "--upload-as", "del
 queries = ""
 metric = "upload.p50_ms"
 check = { "upload.statements" = 0 }
+pinned = "every statement of the graph is deleted"
 route = {}
 cap_gb = 4
 systems = []
@@ -1594,10 +1785,49 @@ repeat = 20
 page_cache = ["warm", "cold", "store-cold"]
 metric = "cold_ms"
 check = { "q.name.rows" = 1 }
+pinned = "the person's one name"
 route = {}
 cap_gb = 2
 systems = ["oxigraph:plain"]
 home_turf = "oxigraph"
+
+# Reopening a store whose process was killed after 20,000 commits, by `SIGKILL`, with all of them in its log. Every process replays the
+# same log, as an open writes nothing. `reopen.proof`: perf_lab crash.rs.
+[[case]]
+name = "reopen-killed"
+area = "load"
+what = "a store of 600,000 statements whose process was killed after 20,000 commits of three: open it in a fresh process, which replays the log, and answer for the last person committed. The log ends whole: a crash in the middle of a write, which leaves a torn end, isn't in it. The machine kept running: cold_ms is a new process's open and first answer, but the files are read from memory, so a restart after a crash of the machine isn't what is timed"
+semantics = "none"
+data = "churn people=200000 changes=20000 delete=0"
+setup = ["--store", "{scratch}/store", "--load", "{data}", "--commits", "{data}.commits.ru", "--killed"]
+args = ["--store", "{scratch}/store", "--reopened", "--warmup", "0", "--runs", "1"]
+queries = "reopen-killed"
+repeat = 20
+metric = "cold_ms"
+check = { "reopen.proof" = "held", "reopen.replayed" = "expect.commits", "q.last.rows" = 1, "q.last.value" = "has dept49" }
+pinned = "q.last: the last person the generator commits, new19999, is in department 19,999 modulo 50"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 3
+
+[[case]]
+name = "reopen-killed-rdfs"
+area = "load"
+what = "reopen-killed with an RDFS closure that each commit maintained, whose changes the log holds too: the answer needs an inferred type and an inferred link. Whether the inferences are current is asked after the open, as the server does, and timed apart (reopen.settle_ms); a rebuild fails the case. The machine kept running: cold_ms is a new process's open and first answer, but the files are read from memory, so a restart after a crash of the machine isn't what is timed"
+semantics = "rdfs"
+data = "churn people=200000 changes=20000 delete=0"
+setup = ["--store", "{scratch}/store", "--load", "{data}", "--reason", "rdfs", "--commits", "{data}.commits.ru", "--killed"]
+args = ["--store", "{scratch}/store", "--reason", "rdfs", "--reopened", "--warmup", "0", "--runs", "1"]
+queries = "reopen-killed-rdfs"
+repeat = 20
+metric = "cold_ms"
+check = { "reopen.proof" = "held", "reopen.replayed" = "expect.commits", "q.last.rows" = 1, "q.last.value" = "has dept49" }
+pinned = "q.last: the last person the generator commits, new19999, is in department 19,999 modulo 50"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 3
 
 # --- query shapes and operators (one social network, 8 M statements) --------------------------
 
@@ -1627,7 +1857,7 @@ route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
 args = ["--runs", "4000"]
-pinned = "NRESE 5 Oct 2026; cross-checked in fast.py compete"
+pinned = "chain-4: everybody follows eight, so 8 to the fourth; chain-posts: Oxigraph 0.5.2 (plan-estimates, the same query and data)"
 [[case]]
 name = "q-cycles"
 area = "query"
@@ -1642,7 +1872,7 @@ cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
 guards = ["worst-case-optimal joins for cyclic patterns"]
 args = ["--runs", "2"]
-pinned = "NRESE 5 Oct 2026; cross-checked in fast.py compete"
+pinned = "NRESE's own; no second source yet (5 Oct 2026)"
 [[case]]
 name = "q-snowflake"
 area = "query"
@@ -1656,7 +1886,7 @@ route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
 args = ["--runs", "6000"]
-pinned = "NRESE 5 Oct 2026; cross-checked in fast.py compete"
+pinned = "Oxigraph 0.5.2 (plan-estimates, the same query and data)"
 [[case]]
 name = "q-paths"
 area = "query"
@@ -1666,11 +1896,118 @@ data = "social people=300000"
 queries = "q-paths"
 metric = "sum_p50_ms"
 check = { "q.follows-reach.value" = "expect.people", "q.follows-closure-count.value" = "90000000000", "q.tag-descendants.value" = "1000", "q.broader-closure.rows" = 4 }
+pinned = "worked out from the generator: the people follow each other in a ring, so all 300,000 reach all; of its 2,000 tags, each under the one of a tenth its number, 1,000 lie at or under t1, and four above t1999"
 route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
 guards = ["closures by components: COUNT of a closure from component sizes"]
 args = ["--runs", "10"]
+
+[[case]]
+name = "q-path-ends"
+area = "query"
+what = "is there a path from one person to another, asked among 300 k people who all reach each other: to a direct neighbour, to the one a breadth-first search finds last, and to one that others follow but this person never reaches; beside them the whole search from the same person, counted. The time is the four medians' sum"
+semantics = "none"
+data = "social people=300000 paths=1"
+queries = "path-ends"
+metric = "sum_p50_ms"
+# Yes, yes, no (the digests of the two JSON answers); the whole search finds everyone and the far
+# end, and none of those apart. The one apart ends no search from u0 early. From its
+# own end a search stops after the ring's 1,000: a fast `apart` doesn't prove that failed searches
+# got cheap.
+check = { "bag.near" = "4f2d9aecdf335b07", "bag.far" = "4f2d9aecdf335b07", "bag.apart" = "626f8812eeff6e9a", "q.whole-search.value" = "expect.reached" }
+route = {}
+cap_gb = 6
+systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
+args = ["--runs", "10"]
+est_min = 1
+pinned = "the generator's own search (perf_lab generate, path_ends), and Oxigraph's answers on the same file"
+
+[[case]]
+name = "q-path-teams"
+area = "query"
+what = "everyone whom each member of a team reaches, counted: from 100, 4,000 and 4,500 of 5,000 people who all reach each other. Today the product searches from each alone up to 4,096 starting values, and above that it reads the edges once: 4,000 and 4,500 ask nearly the same in the two ways. The time is the three medians' sum"
+semantics = "none"
+data = "social people=5000 paths=1"
+queries = "path-teams"
+metric = "sum_p50_ms"
+check = { "q.team100.value" = "expect.reached_by_team100", "q.team4000.value" = "expect.reached_by_team4000", "q.team4500.value" = "expect.reached_by_team4500" }
+route = {}
+cap_gb = 6
+systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
+args = ["--runs", "3"]
+est_min = 3
+pinned = "the generator's own search, and Oxigraph's answers on the same file"
+
+[[case]]
+name = "q-construct"
+area = "query"
+what = "a CONSTRUCT over a million rows, written whole as N-Triples: once every row gives a triple of its own, once eight rows on average give the same one (125,000 triples); beside them the same million rows as a SELECT. The time is the three medians' sum; the time to the first byte is not in it, it needs a server"
+semantics = "none"
+data = "social people=125000 moves=1"
+queries = "construct"
+metric = "sum_p50_ms"
+check = { "q.pairs.rows" = "expect.follows", "q.each-once.rows" = "expect.follows", "bag.each-once" = "9dc3b19602045abc", "q.repeated.rows" = "expect.people", "bag.repeated" = "dac60a0c869ff984" }
+route = {}
+cap_gb = 6
+systems = []
+args = ["--runs", "5"]
+est_min = 1
+pinned = "the rows from the generator; the digests from Oxigraph's own answers on the same file"
+
+[[case]]
+name = "update-where-1"
+area = "maintenance"
+what = "one `DELETE/INSERT ... WHERE` that matches one person, without reasoning, in memory: 20,000 updates, one commit each, move the person from stage to stage, never back. The time is the median commit, its WHERE included; the commits' own peak is phase_peaks.commits"
+semantics = "none"
+data = "social people=125000 moves=1"
+args = ["--commits", "{data}.move1.ru"]
+queries = "moves"
+metric = "commits.p50_ms"
+# An update that moves nobody leaves the group short of the last stage.
+check = { "commits.commits" = "expect.move1_updates", "q.last.value" = 1, "q.before-last.value" = 0 }
+pinned = "every update moves the same person on"
+route = {}
+cap_gb = 6
+systems = []
+est_min = 1
+
+[[case]]
+name = "update-where-1k"
+area = "maintenance"
+what = "one `DELETE/INSERT ... WHERE` that matches 1,000 people, without reasoning, in memory: 200 updates, one commit each, move the same people from stage to stage, never back. The time is the median commit, its WHERE included; the commits' own peak is phase_peaks.commits"
+semantics = "none"
+data = "social people=125000 moves=1"
+args = ["--commits", "{data}.move1000.ru"]
+queries = "moves"
+metric = "commits.p50_ms"
+# An update that moves nobody leaves the group short of the last stage.
+check = { "commits.commits" = "expect.move1000_updates", "q.last.value" = 1000, "q.before-last.value" = 0 }
+pinned = "every update moves the same 1,000 people on"
+route = {}
+cap_gb = 6
+systems = []
+est_min = 1
+
+[[case]]
+name = "update-where-100k"
+area = "maintenance"
+what = "one `DELETE/INSERT ... WHERE` that matches 100,000 people, without reasoning, in memory: 20 updates in each of five processes, one commit each, move the same people from stage to stage, never back. A commit this large leaves its merge to the background, where it can overlap the next commit, for longer or shorter. The time is the median commit, its WHERE included; the commits' own peak is phase_peaks.commits"
+semantics = "none"
+data = "social people=125000 moves=1"
+args = ["--commits", "{data}.move100000.ru"]
+# One process's median lies up to a third from another's.
+repeat = 5
+queries = "moves"
+metric = "commits.p50_ms"
+# An update that moves nobody leaves the group short of the last stage.
+check = { "commits.commits" = "expect.move100000_updates", "q.last.value" = 100000, "q.before-last.value" = 0 }
+pinned = "every update moves the same 100,000 people on"
+route = {}
+cap_gb = 6
+systems = []
+est_min = 1
+
 [[case]]
 name = "q-sideways"
 area = "query"
@@ -1685,7 +2022,7 @@ cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
 guards = ["sideways information passing", "LIMIT pushdown", "a VALUES always seeds", "EXISTS as sets"]
 args = ["--runs", "700"]
-pinned = "NRESE 5 Oct 2026; cross-checked in fast.py compete"
+pinned = "limit-join and values-star: Oxigraph 0.5.2 (plan-estimates, the same queries and data); exists: NRESE's own; no second source yet (5 Oct 2026)"
 [[case]]
 name = "q-large-result"
 area = "query"
@@ -1698,6 +2035,7 @@ check = { "q.follows-all.rows" = "expect.follows", "q.posts-dated.rows" = "expec
 route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
+not_run = { "virtuoso:plain" = "as JSON, which every store here is asked for, its endpoint (7.2.17) returns at most 2,097,151 rows, and follows-all has 2.4 million; its XML, written row by row, holds them all, but the client can't read that yet" }
 home_turf = "qlever"
 guards = ["results serialised on every core"]
 args = ["--runs", "50"]
@@ -1710,10 +2048,108 @@ data = "social people=300000"
 queries = "q-topk"
 metric = "sum_p50_ms"
 check = { "q.top-scores.rows" = 100 }
+pinned = "the query's LIMIT, among 600,000 posts"
 route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
 args = ["--runs", "300"]
+
+[[case]]
+name = "q-topk-shapes"
+area = "query"
+what = "what a top-k's shape costs, over q-topk's data: OFFSET, heavy ties, k = 1, the top 20 of 259 k groups by count (counting them included), a LIMIT above the input; and k = 100 over 7 k, 55 k and 600 k rows (n1 to n3)"
+semantics = "none"
+data = "social people=300000"
+queries = "q-topk-shapes"
+metric = "sum_p50_ms"
+check = { "answers.c-offset" = "13fa944d1e0b527a", "answers.d-ties" = "5366bdb1b8e884d5", "answers.f-first" = "860c8d643a8c4f26", "answers.i-groups" = "0c2a97bbbc9c94c5", "answers.j-groups-tiebreak" = "376d7165e5f718b3", "answers.k-short-input" = "ea8581e6d0aba1a3", "answers.n1-small" = "c55bce04a2868565", "answers.n2-medium" = "0e80e4b185abe45b", "answers.n3-large" = "c24cb0a04df6d598" }
+route = {}
+cap_gb = 6
+systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
+args = ["--runs", "20"]
+est_min = 1
+pinned = "NRESE's answers, each equal term for term, in order, to Oxigraph 0.4.11's on the same file"
+
+[[case]]
+name = "q-topk-computed-key"
+area = "query"
+what = "ORDER BY with LIMIT 100 on a key computed for every row, over q-topk's data: a key of mixed terms, one of integers and decimals, and a number cut from an IRI, up and down. The time is the key's computation with its ordering, and nearly all of it the computation: q-topk-shapes times the ordering"
+semantics = "none"
+data = "social people=300000"
+queries = "q-topk-computed-key"
+metric = "sum_p50_ms"
+check = { "answers.e-mixed" = "edc5b6c837aa7824", "answers.e-numbers" = "9101956e17b945c4", "answers.g-ascending" = "08810ed28ad9a6b6", "answers.h-descending" = "b26623862131c240" }
+route = {}
+cap_gb = 6
+systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
+args = ["--runs", "20"]
+est_min = 1
+pinned = "NRESE's answers, each equal term for term, in order, to Oxigraph 0.4.11's on the same file"
+
+[[case]]
+name = "q-after-commits"
+area = "query"
+what = "ordinary queries on a store as loaded (1 index run) and again after 1 small commit (@one: 2 runs), 100 (@hundred: only 4 runs today, since small commits merge among themselves), and 2 more that replace a loaded title (@edited: 5 runs today, a deletion among them). No commit changes an answer, so a query's time against its own on the loaded store is the state's cost. Two groups, by name: untouched-* read only predicates that no commit writes, touched-* read some that each of the first 100 writes, a new post's. The edit writes titles alone: only touched-untitled reads the range with the deletion, the others meet one more run"
+semantics = "none"
+data = "social people=300000"
+queries = "q-after-commits"
+args = ["--runs", "40", "--then-commits", "/src/benches/fast/updates/after-load/one.ru", "--then-commits", "/src/benches/fast/updates/after-load/hundred.ru", "--then-commits", "/src/benches/fast/updates/after-load/edited.ru"]
+metric = "sum_p50_ms"
+check = { "states.loaded.runs" = 1, "states.one.runs" = 2, "states.hundred.runs" = ">= 3", "states.edited.runs" = ">= 3", "states.one.commits" = 1, "states.hundred.commits" = 99, "states.edited.commits" = 2, "states.one.removed" = 0, "states.hundred.removed" = 0, "states.edited.removed" = 1, "bag.touched-exists-best" = "23666567a48620ca", "bag.touched-exists-best@one" = "23666567a48620ca", "bag.touched-exists-best@hundred" = "23666567a48620ca", "bag.touched-exists-best@edited" = "23666567a48620ca", "q.touched-limit-join.rows" = 1000, "q.touched-limit-join@one.rows" = 1000, "q.touched-limit-join@hundred.rows" = 1000, "q.touched-limit-join@edited.rows" = 1000, "bag.touched-posts-of-15" = "aaf103c5bd94451e", "bag.touched-posts-of-15@one" = "aaf103c5bd94451e", "bag.touched-posts-of-15@hundred" = "aaf103c5bd94451e", "bag.touched-posts-of-15@edited" = "aaf103c5bd94451e", "bag.touched-tags-used" = "7013081b8e209308", "bag.touched-tags-used@one" = "7013081b8e209308", "bag.touched-tags-used@hundred" = "7013081b8e209308", "bag.touched-tags-used@edited" = "7013081b8e209308", "bag.touched-untitled" = "36cbab8f1213f358", "bag.touched-untitled@one" = "36cbab8f1213f358", "bag.touched-untitled@hundred" = "36cbab8f1213f358", "bag.touched-untitled@edited" = "36cbab8f1213f358", "bag.untouched-city-all" = "19ae63da93b2079f", "bag.untouched-city-all@one" = "19ae63da93b2079f", "bag.untouched-city-all@hundred" = "19ae63da93b2079f", "bag.untouched-city-all@edited" = "19ae63da93b2079f", "bag.untouched-star-city" = "5856de02e3eaed97", "bag.untouched-star-city@one" = "5856de02e3eaed97", "bag.untouched-star-city@hundred" = "5856de02e3eaed97", "bag.untouched-star-city@edited" = "5856de02e3eaed97", "bag.untouched-star-count" = "2cb9a03d63c929ea", "bag.untouched-star-count@one" = "2cb9a03d63c929ea", "bag.untouched-star-count@hundred" = "2cb9a03d63c929ea", "bag.untouched-star-count@edited" = "2cb9a03d63c929ea" }
+route = {}
+cap_gb = 6
+systems = []
+est_min = 1
+pinned = "NRESE's answers in every state, each the same rows as Oxigraph 0.4.11's on the same file after the same updates (touched-limit-join: its rows are among those without the LIMIT)"
+
+[[case]]
+name = "q-exists-few-rows"
+area = "query"
+what = "does EXISTS, NOT EXISTS or MINUS cost by its few outer rows or by the store? From 1 and 15 people, over one pattern (600 k posts) and, from 15, over a join of two; beside each the same question as an OPTIONAL (*-as-optional), which starts from the rows. The control-heavy-* queries are the control: one outer row whose key has very many matches (a tag on 55 k posts, the class of 300 k people), where starting from the row and reading them all is the dear way"
+semantics = "none"
+data = "social people=300000"
+queries = "q-exists-few-rows"
+args = ["--runs", "300"]
+metric = "sum_p50_ms"
+check = { "bag.control-heavy-class-exists" = "90bcf469ef74e4b9", "bag.control-heavy-class-minus" = "388928a5ba591d21", "bag.control-heavy-tag-exists" = "d68043757537119c", "bag.control-heavy-tag-minus" = "388928a5ba591d21", "bag.from1-exists" = "211d46092b24a4e1", "bag.from1-exists-as-optional" = "211d46092b24a4e1", "bag.from1-minus" = "5dd6ae31acda9e3e", "bag.from1-none-as-optional" = "5dd6ae31acda9e3e", "bag.from1-not-exists" = "5dd6ae31acda9e3e", "bag.from15-exists" = "df6ec7e8f6c60cf0", "bag.from15-exists-as-optional" = "df6ec7e8f6c60cf0", "bag.from15-join-exists" = "c79201b2c0af7950", "bag.from15-join-exists-as-optional" = "c79201b2c0af7950", "bag.from15-join-minus" = "57b5d6443e4a0eee", "bag.from15-join-none-as-optional" = "57b5d6443e4a0eee", "bag.from15-join-not-exists" = "57b5d6443e4a0eee", "bag.from15-minus" = "a02a0ef331fa6641", "bag.from15-none-as-optional" = "a02a0ef331fa6641", "bag.from15-not-exists" = "a02a0ef331fa6641" }
+route = {}
+cap_gb = 6
+systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
+est_min = 1
+pinned = "NRESE's answers, each the same rows as Oxigraph 0.4.11's on the same file; the forms of one question have one digest"
+
+[[case]]
+name = "q-limit-shapes"
+area = "query"
+what = "do LIMIT 10 and ASK stop once they have their rows? LIMIT 10 over an expression in the SELECT, a UNION of 600 k and 1.2 M rows, an OPTIONAL and a join of three patterns, and ASK over the UNION; limit-pattern and ask-pattern, the first pattern alone, are the forms that do stop"
+semantics = "none"
+data = "social people=300000"
+queries = "q-limit-shapes"
+args = ["--runs", "30"]
+metric = "sum_p50_ms"
+check = { "bag.ask-pattern" = "4f2d9aecdf335b07", "bag.ask-union" = "4f2d9aecdf335b07", "q.limit-expression.rows" = 10, "q.limit-join.rows" = 10, "q.limit-optional.rows" = 10, "q.limit-pattern.rows" = 10, "q.limit-union.rows" = 10 }
+route = {}
+cap_gb = 6
+systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
+est_min = 1
+pinned = "ask-*: Oxigraph 0.4.11's answer. A LIMIT without an order has many right answers, so the case checks only how many rows come; NRESE's were each among Oxigraph's rows without the LIMIT on the same file"
+
+[[case]]
+name = "q-distinct-selective"
+area = "query"
+what = "does DISTINCT make a query with a selective start read more? A person's follows with an OPTIONAL, the posts of 15 people over two patterns, and posts counted per followed person over an OPTIONAL, each without DISTINCT and with it (*-distinct). No row repeats, so both forms have one answer and the difference is the way there"
+semantics = "none"
+data = "social people=300000"
+queries = "q-distinct-selective"
+args = ["--runs", "300"]
+metric = "sum_p50_ms"
+check = { "bag.constant-optional-distinct" = "05665a394a2f17bc", "bag.constant-optional" = "05665a394a2f17bc", "bag.grouped-count-distinct" = "b69e20876005abf4", "bag.grouped-count" = "b69e20876005abf4", "bag.values-two-patterns-distinct" = "aaf103c5bd94451e", "bag.values-two-patterns" = "aaf103c5bd94451e" }
+route = {}
+cap_gb = 6
+systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
+est_min = 1
+pinned = "NRESE's answers, each the same rows as Oxigraph 0.4.11's on the same file; both forms of a question have one digest"
+
 [[case]]
 name = "op-group"
 area = "operator"
@@ -1723,6 +2159,7 @@ data = "social people=300000"
 queries = "op-group"
 metric = "sum_p50_ms"
 check = { "q.tag-counts.rows" = "expect.tags_used", "q.untitled.value" = "400000" }
+pinned = "q.untitled.value: two of every three of the generator's 600,000 posts"
 route = { "q.tag-counts.operators" = "has group count", "q.untitled.operators" = "has group walk" }
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
@@ -1741,7 +2178,7 @@ route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
 args = ["--runs", "300"]
-pinned = "NRESE 5 Oct 2026; cross-checked in fast.py compete"
+pinned = "Oxigraph 0.5.2 (plan-estimates, the same queries and data)"
 [[case]]
 name = "op-group-concat"
 area = "operator"
@@ -1786,7 +2223,7 @@ route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
 args = ["--runs", "1000"]
-pinned = "NRESE 5 Oct 2026; cross-checked in fast.py compete"
+pinned = "minus: Oxigraph 0.5.2 (plan-estimates, the same query and data); not-exists: NRESE's own; no second source yet (5 Oct 2026)"
 [[case]]
 name = "op-strings"
 area = "operator"
@@ -1839,12 +2276,120 @@ queries = "lookups"
 args = ["--clients", "32", "--duration-s", "20"]
 metric = "clients.p99_ms"
 check = { "q.name.rows" = 1 }
+pinned = "the person's one name"
 route = {}
 cap_gb = 6
 systems = ["virtuoso:plain", "qlever:plain", "oxigraph:plain", "jena:plain"]
 home_turf = "virtuoso"
 
 # --- services ----------------------------------------------------------------------------------
+
+[[case]]
+name = "shacl-gate-commit"
+area = "maintenance"
+what = "a small commit with the SHACL commit gate off and on, on 20,000 people: 50 commits a process, each adding one string to a student, a note that no shape reads (unread.ru) or a nickname that one does (read.ru); with the gate on also under 150 shapes, 149 of them on classes without instances (the data's .active.ttl), and under 5 shapes on the same students (gate-5-people). The time is the median commit alone, its update's parsing included. On minus off is the whole gate, compiling the shapes at each commit included"
+semantics = "none"
+data = "churn people=20000 changes=0 active=150"
+args = ["--runs", "1", "--shapes", "/src/benches/fast/shapes/gate-1.ttl", "--gate-probe", "/src/benches/fast/updates/shacl-gate/violating.ru"]
+sweep = [["--shacl-gate", "off", "--commits", "/src/benches/fast/updates/shacl-gate/unread.ru"], ["--shacl-gate", "off", "--commits", "/src/benches/fast/updates/shacl-gate/read.ru"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/unread.ru"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/read.ru"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/read.ru", "--shapes", "{data}.active.ttl"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/read.ru", "--shapes", "/src/benches/fast/shapes/gate-5-people.ttl"]]
+repeat = 3
+metric = "commits.p50_ms"
+# The proof: the gate on or off as the row says, really asked, and the data conforming still (README.md, `gate.proof`).
+check = { "gate.proof" = "held", "commits.commits" = 50, "shacl.results" = 0 }
+pinned = "gate.proof: Jena 6.3.0's validator, given each row's data, shapes and commits, finds the same: conforming after the commits, and after the violating update not, at the same student"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "shacl-gate-commit-10x"
+area = "maintenance"
+what = "shacl-gate-commit's six rows on ten times the people, 200,000: whether the gate's cost follows the commit or the store, by each row against the same one there"
+semantics = "none"
+data = "churn people=200000 changes=0 active=150"
+args = ["--runs", "1", "--shapes", "/src/benches/fast/shapes/gate-1.ttl", "--gate-probe", "/src/benches/fast/updates/shacl-gate/violating.ru"]
+sweep = [["--shacl-gate", "off", "--commits", "/src/benches/fast/updates/shacl-gate/unread.ru"], ["--shacl-gate", "off", "--commits", "/src/benches/fast/updates/shacl-gate/read.ru"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/unread.ru"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/read.ru"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/read.ru", "--shapes", "{data}.active.ttl"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/read.ru", "--shapes", "/src/benches/fast/shapes/gate-5-people.ttl"]]
+repeat = 3
+metric = "commits.p50_ms"
+# The proof: the gate on or off as the row says, really asked, and the data conforming still (README.md, `gate.proof`).
+check = { "gate.proof" = "held", "commits.commits" = 50, "shacl.results" = 0 }
+pinned = "gate.proof: Jena 6.3.0's validator, given each row's data, shapes and commits, finds the same: conforming after the commits, and after the violating update not, at the same student"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "shacl-gate-shapes-change"
+area = "maintenance"
+what = "one commit that changes the shapes, with the SHACL commit gate off and on, on 20,000 people: a constraint added to the one of 1,000 active shapes that has instances (add-constraint), and the last active shape switched off beside 10,000 inactive ones on the same students (switch-off). A process makes one commit, its first, so the time is that commit alone, its update's parsing included. With the gate off the store still compiles the changed shapes once, so on minus off is the rest: compiling the shapes before the commit too, and validating; after switch-off no shape is active and nothing is validated, so there it is nearly the second compilation alone. The gate must use the new shapes afterwards: it refuses two notes on a student, which only the new constraint forbids, and lets a second advisor through, which only the shape switched off forbade"
+semantics = "none"
+data = "churn people=20000 changes=0 active=1000 inactive=10000"
+args = ["--runs", "1", "--shapes", "{data}.active.ttl"]
+sweep = [["--shacl-gate", "off", "--commits", "/src/benches/fast/updates/shacl-gate/add-constraint.ru", "--gate-probe", "/src/benches/fast/updates/shacl-gate/two-notes.ru"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/add-constraint.ru", "--gate-probe", "/src/benches/fast/updates/shacl-gate/two-notes.ru"], ["--shacl-gate", "off", "--commits", "/src/benches/fast/updates/shacl-gate/switch-off.ru", "--gate-passes", "/src/benches/fast/updates/shacl-gate/violating.ru", "--shapes", "{data}.inactive.ttl"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/switch-off.ru", "--gate-passes", "/src/benches/fast/updates/shacl-gate/violating.ru", "--shapes", "{data}.inactive.ttl"]]
+repeat = 10
+metric = "commits.p50_ms"
+# The proof: the gate on or off as the row says, really asked, its new shapes in force, and the data conforming still.
+check = { "gate.proof" = "held", "commits.commits" = 1, "shacl.results" = 0 }
+pinned = "gate.proof: Jena 6.3.0's validator, given each row's data, shapes and commit, finds the same: conforming before and after; the two notes a violation at that student under the new shapes only, the second advisor under the old ones only"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "shacl-gate-refused"
+area = "maintenance"
+what = "a commit that the SHACL commit gate refuses, timed, on 200,000 people: after 20 commits that it accepts, each a nickname, one gives a student a second advisor, whom nobody else has (refused.ru). One refusal a process; the commits before it are shacl-gate-commit-10x's row with the gate on, read.ru and one shape"
+semantics = "none"
+data = "churn people=200000 changes=0"
+args = ["--runs", "1", "--shapes", "/src/benches/fast/shapes/gate-1.ttl", "--gate-probe", "/src/benches/fast/updates/shacl-gate/violating.ru", "--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/refused.ru"]
+repeat = 10
+metric = "commits.refused_ms"
+# Refused at the student it is about, after the 20 accepted; the store then holds what it held, by a validation of the whole of it.
+check = { "commits.error" = "has the gate rejects; first: focus node <http://example.org/fast/s7>", "gate.proof" = "held", "commits.commits" = 20, "shacl.results" = 0 }
+pinned = "gate.proof: Jena 6.3.0's validator, given the data and the commits, finds the store violating after the last one, at the same student, and conforming without it"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "shacl-gate-old-violation"
+area = "maintenance"
+what = "a small commit with the SHACL commit gate off and on, on 200,000 people of whom one violated the shape before (a second advisor, loaded with the data): 20 commits a process, each a new membership of that student (touch-violator) or of another (touch-another), in a department that nobody else is in. All are accepted, since they introduce nothing. The two rows with the gate on differ by what the old violation costs a commit that touches it"
+semantics = "none"
+data = "churn people=200000 changes=0"
+args = ["--runs", "1", "--shapes", "/src/benches/fast/shapes/gate-1.ttl", "--gate-probe", "/src/benches/fast/updates/shacl-gate/second-advisor.ru", "--load", "/src/benches/fast/updates/shacl-gate/old-violation.nt"]
+sweep = [["--shacl-gate", "off", "--commits", "/src/benches/fast/updates/shacl-gate/touch-violator.ru"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/touch-another.ru"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/touch-violator.ru"]]
+repeat = 3
+metric = "commits.p50_ms"
+# The whole store has the one old violation before the commits and, by gate.proof, the same after them.
+check = { "gate.proof" = "held", "commits.commits" = 20, "shacl.results" = 1 }
+pinned = "gate.proof: Jena 6.3.0's validator, given each row's data and commits, finds the one old violation before and after them, and after the violating update that student too"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "shacl-gate-hard-shapes"
+area = "maintenance"
+what = "commits whose reach the SHACL commit gate finds hard to bound, the gate on, on 200,000 people, 20 commits a process: a new student with an advisor and a department of their own (new-student), a student joining a group of 100, 10,000 or 150,000 (hub-100, hub-10000, hub-150000; the last is past the gate's limit of 100,000 affected nodes), a new subclass of the students' class (new-subclass), and a note that the shape ignores, under a closed shape (unread-20, gate-closed). The base of them all is the first row, that note under the open shape on the same data (unread-20 alone)"
+semantics = "none"
+data = "churn people=200000 changes=0 hubs=1"
+args = ["--runs", "1", "--shapes", "/src/benches/fast/shapes/gate-1.ttl", "--gate-probe", "/src/benches/fast/updates/shacl-gate/violating.ru", "--shacl-gate", "enforce"]
+sweep = [["--commits", "/src/benches/fast/updates/shacl-gate/unread-20.ru"], ["--commits", "/src/benches/fast/updates/shacl-gate/new-student.ru"], ["--commits", "/src/benches/fast/updates/shacl-gate/hub-100.ru"], ["--commits", "/src/benches/fast/updates/shacl-gate/hub-10000.ru"], ["--commits", "/src/benches/fast/updates/shacl-gate/hub-150000.ru"], ["--commits", "/src/benches/fast/updates/shacl-gate/new-subclass.ru"], ["--commits", "/src/benches/fast/updates/shacl-gate/unread-20.ru", "--shapes", "/src/benches/fast/shapes/gate-closed.ttl"]]
+repeat = 3
+metric = "commits.p50_ms"
+# The proof: every commit checked, the violating update refused at its student, and the data conforming still (README.md, `gate.proof`).
+check = { "gate.proof" = "held", "commits.commits" = 20, "shacl.results" = 0 }
+pinned = "gate.proof: Jena 6.3.0's validator, given the data, shapes and commits, finds the same: conforming after the commits, and after the violating update not, at the same student"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 2
 
 [[case]]
 name = "shacl-lubm"
@@ -1860,7 +2405,7 @@ check = { "shacl.results" = 24343 }
 route = {}
 cap_gb = 4
 systems = ["jena:shacl", "rdf4j:shacl"]
-pinned = "NRESE 5 Oct 2026; to cross-check with Jena's and RDF4J's SHACL"
+pinned = "NRESE's own; no second source yet (5 Oct 2026)"
 [[case]]
 name = "geo-within"
 area = "service"
@@ -1900,8 +2445,7 @@ route = {}
 cap_gb = 4
 systems = []
 args = ["--runs", "40"]
-outcome = "wrong"
-known = "the spatial index answers a relation pattern from every graph, GRAPH and FROM ignored (the GeoSPARQL audit's item 1; fix/geo-access-scope, 58e9952e, not merged): on efcb78b9, 19 Oct 2026, graph-tp 5,043 for 1,213, from-tp 96,923 for 48,167"
+pinned = "the generator (perf_lab generate geo4): it counts the points inside each square by their coordinates while it writes them, no store asked"
 [[case]]
 name = "graphs4"
 area = "query"
@@ -1944,6 +2488,55 @@ cap_gb = 6
 systems = ["qlever:text", "jena:text", "virtuoso:text"]
 home_turf = "qlever"
 args = ["--runs", "45"]
+[[case]]
+name = "search-in-transaction"
+area = "text"
+what = "what a user waits for at the first full-text search inside an open transaction that changed a few of 200,000 short documents, or 10,000: the search, and before it the changes, which this first read parses and applies and whose texts it indexes. One search is for a word, one for a phrase, and the time is their sum; so is transaction.again_p50_ms, for the next searches in the unchanged transaction. transaction.word and transaction.phrase have each alone, beside q.word and q.phrase on the published data. Every answer is checked document by document: the ones added are found, the ones removed aren't, and the rollback leaves the published answer as it was"
+semantics = "none"
+data = "text docs=200000 vocabulary=20000 transaction=1"
+args = ["--runs", "20"]
+sweep = [["--transaction", "{data}.small.ru"], ["--transaction", "{data}.large.ru"]]
+queries = "search-in-transaction"
+metric = "transaction.first_p50_ms"
+check = { "transaction.proof" = "held", "q.word.rows" = "expect.docs_with_w77" }
+route = { "transaction.lists_first" = ">= 1", "transaction.lists_again" = "== 0" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "listed-graphs"
+area = "query"
+what = "two of 512 named graphs listed by FROM: a join of two patterns over them, 200 rows, and the first ten rows of a pattern that has 51,000 in the other graphs, of which only the number is checked. What the graphs that aren't listed cost"
+semantics = "none"
+data = "listed graphs=512 things=100"
+args = ["--runs", "50", "--batch", "5"]
+queries = "listed-graphs"
+metric = "sum_p50_ms"
+check = { "q.join.rows" = "expect.in_two", "q.limit.rows" = 10, "loaded" = "expect.statements" }
+pinned = "q.limit.rows: the query's LIMIT; the two listed graphs hold 200 such things"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "vector-first"
+absent = { main = "vector search" }
+area = "service"
+what = "the ten nearest of 1,000 embeddings, searched one by one, and the kind of each: a vector search joined with two patterns"
+semantics = "none"
+data = "vectors items=1000 dim=4 kinds=10"
+args = ["--runs", "50", "--batch", "20"]
+queries = "vector-first"
+metric = "sum_p50_ms"
+check = { "bag.nearest" = "8c86a6d4e6419faf" }
+pinned = "the ten nearest by the cosine, calculated from the generator without the store; the eleventh is clearly further"
+route = { "q.nearest.operators" = "has vector search first" }
+cap_gb = 4
+systems = []
+est_min = 1
+
 [[case]]
 name = "vector-knn-exact"
 absent = { main = "vector search" }
@@ -2012,7 +2605,7 @@ data = "vectors items=200000 dim=64 kinds=10"
 queries = "@vectors"
 args = ["--runs", "300", "--prepare-vector-graph", "64:cosine"]
 metric = "sum_p50_ms"
-check = { "recall" = ">= 0.9" }
+check = { "recall" = ">= 0.9", "recall_worst" = ">= 0.7" }
 route = {}
 cap_gb = 6
 systems = []
@@ -2041,7 +2634,8 @@ data = "rdf12 statements=1000000 sources=100"
 queries = "rdf12-join"
 args = ["--runs", "1", "--warmup", "0"]
 metric = "sum_p50_ms"
-check = {}
+pinned = "Oxigraph 0.5.2's answers on the same file; the statements' lines, counted without a store, give the same"
+check = { "q.asserted-and-sourced.value" = "10000" }
 route = {}
 cap_gb = 2
 outcome = "ok"
@@ -2138,6 +2732,7 @@ args = ["--reason", "owl2-rl", "--commits", "{data}.commits.ru", "--reason-runs"
 queries = "churn"
 metric = "commits.whole_s"
 check = { "closure_after_commits.equal" = "true", "commits.commits" = 12 }
+pinned = "commits.commits: the generator's six batches, added and removed again"
 route = { "commits.incremental" = "== true" }
 cap_gb = 6
 systems = []
@@ -2153,7 +2748,9 @@ extra = ["volume:univ-bench.nt"]
 args = ["--reason", "owl2-rl", "--reason-runs", "30", "--runs", "30", "--count-allocations"]
 queries = "lubm"
 metric = "reason.p50_ms"
-check = {}
+check = { "reason.inferred" = 830018 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 830003 }, why = "15 fewer: the statements without a premise (benches/reasoning/nemo/README.md)" } }
+pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out (benches/reasoning/nemo/README.md)"
 route = {}
 cap_gb = 4
 systems = []
@@ -2169,6 +2766,7 @@ repeat = 6
 queries = ""
 metric = "load_s"
 check = { "loaded" = 10000000 }
+pinned = "loaded: four statements for each of the generator's entities"
 route = {}
 cap_gb = 6
 systems = []
@@ -2224,6 +2822,7 @@ args = ["--reason", "owl2-rl", "--commits", "{data}.commits.ru"]
 queries = "churn"
 metric = "commits.p99_ms"
 check = { "closure_after_commits.equal" = "true", "commits.commits" = 3000 }
+pinned = "commits.commits: 3,000 of the data's people, one deleted per commit"
 route = { "commits.incremental" = "== true" }
 cap_gb = 6
 systems = ["graphdb:owl2-rl"]
@@ -2254,10 +2853,364 @@ data = "social people=40000"
 queries = "@parse"
 args = ["--parse-only", "--runs", "100"]
 metric = "sum_p50_ms"
-check = {}
+timed_only = "it parses and plans and runs no query; a text that is refused fails the run"
 route = {}
 cap_gb = 4
 systems = []
+
+[[case]]
+name = "read-brf"
+area = "parse"
+what = "the Binary RDF reader alone, one thread, as a bulk load reads it (recovering, from a reader, each statement its own copy), nothing stored: 20,000 typed literals"
+semantics = "none"
+data = "documents literals=20000 nodes=5000"
+tool_loads = false
+args = ["--read", "{data}.brf", "--runs", "50"]
+queries = ""
+metric = "read.p50_ms"
+check = { "read.quads" = "expect.statements" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "read-rdfxml"
+area = "parse"
+what = "the RDF/XML reader alone, as read-brf: 5,000 nodes of ten statements each, with languages, an entity, relative IRIs and nested nodes. A watch: no other case reads RDF/XML"
+semantics = "none"
+data = "documents literals=20000 nodes=5000"
+tool_loads = false
+args = ["--read", "{data}.rdf", "--runs", "50"]
+queries = ""
+metric = "read.p50_ms"
+check = { "read.quads" = "expect.node_statements" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "load-brf"
+area = "load"
+what = "150,000 typed literals loaded from Binary RDF, which a bulk load reads on one thread and interns on the pool; read-brf is the reader's part"
+semantics = "none"
+data = "documents literals=150000 nodes=0"
+tool_loads = false
+args = ["--load", "{data}.brf"]
+queries = ""
+metric = "load_s"
+check = { "loaded" = "expect.statements" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "limit-join-deep"
+area = "query"
+what = "a page of ten rows behind OFFSET 110 over a join of two patterns of 100,000 and 106,000 rows, where every third row has a partner: the page ends at row 120 and is filled from the first rows of the first pattern, whose scan is most of the cost"
+semantics = "none"
+data = "pages rows=100000 partners=3 inferred=2000"
+args = ["--runs", "100"]
+queries = "limit-join-deep"
+metric = "sum_p50_ms"
+check = { "q.page.rows" = 10, "loaded" = "expect.statements" }
+pinned = "q.page.rows: the query's own LIMIT"
+route = { "q.page.operators" = "has index join" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "lookup-limit"
+area = "query"
+what = "one subject's name with a LIMIT: so short that a query's set-up shows, its rewriting and planning, which longer queries hide. lookup-ask shows the set-up more clearly"
+semantics = "none"
+data = "social people=5000"
+args = ["--runs", "50", "--batch", "1000"]
+queries = "lookup-limit"
+metric = "sum_p50_ms"
+check = { "q.limit.rows" = 1, "q.limit.value" = "has user 1234 " }
+pinned = "q.limit.rows: a person has one name, and the generator writes the person's number into it"
+route = { "q.limit.operators" = "has limit pushdown" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "lookup-ask"
+area = "query"
+what = "lookup-limit's question as an ASK, the shortest query there is"
+semantics = "none"
+data = "social people=5000"
+args = ["--runs", "50", "--batch", "1000"]
+queries = "lookup-ask"
+metric = "sum_p50_ms"
+check = { "bag.ask" = "4f2d9aecdf335b07" }
+pinned = "the digest of true: the generator gives every person a name"
+route = { "q.ask.operators" = "has limit pushdown" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "inferred-whole"
+area = "query"
+what = "every row of one pattern read, filtered and counted, 100,000 stated and 2,000 inferred. It holds three things: the scan, the merge of both kinds and the filter, which compares the row's two terms so that no index knows the count, and keeps every row. The filter is most of it; what stands above stated-whole is the merge and its 2,000 more rows"
+semantics = "rdfs"
+data = "pages rows=100000 partners=3 inferred=2000"
+args = ["--reason", "rdfs", "--runs", "100"]
+queries = "inferred-whole"
+metric = "sum_p50_ms"
+check = { "q.whole.value" = "expect.own_with_inferred" }
+route = { "q.whole.operators" = "has scan" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "stated-whole"
+area = "query"
+what = "inferred-whole's query without reasoning, over its 100,000 stated rows: the scan and the filter alone, with nothing to merge"
+semantics = "none"
+data = "pages rows=100000 partners=3 inferred=2000"
+args = ["--runs", "100"]
+queries = "inferred-whole"
+metric = "sum_p50_ms"
+check = { "q.whole.value" = "expect.own" }
+route = { "q.whole.operators" = "has scan" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "filter-regex"
+area = "operator"
+what = "a FILTER of ten regular expressions, negated, over 5,000 short texts, of which 50 match, five each expression: the cost of a search that finds nothing"
+semantics = "none"
+data = "labels rows=5000 bare=50"
+args = ["--runs", "20"]
+queries = "filter-regex"
+metric = "sum_p50_ms"
+check = { "q.ten.value" = "expect.with_address", "loaded" = "expect.statements" }
+route = { "q.ten.operators" = "has key count" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "replace-short"
+area = "operator"
+what = "REPLACE with a short pattern over 5,000 short texts. It guards a large gain over v1.5.0"
+semantics = "none"
+data = "labels rows=5000"
+args = ["--runs", "20"]
+queries = "replace-short"
+metric = "sum_p50_ms"
+check = { "q.replace.value" = "expect.length_cut" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "fits"
+area = "memory"
+what = "131,072 rows of one pattern, half stated and half inferred, read after a commit elsewhere under a memory limit of 2.76 MB: the least that v1.5.0 answers under, and 5 %. The case passes where the query is answered; its time says little. The loaded store isn't asked, as it needs 4.2 MB"
+semantics = "rdfs"
+data = "pages rows=0 both=131072"
+args = ["--reason", "rdfs", "--runs", "5", "--threads", "1", "--then-commits", "/src/benches/fast/updates/after-load/one.ru", "--after-only"]
+env = { NRESE_MAX_QUERY_MEMORY_BYTES = "2760000" }
+queries = "fits"
+metric = "sum_p50_ms"
+check = { "q.both@one.rows" = "expect.both", "states.one.runs" = ">= 2" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "ten-patterns"
+area = "query"
+what = "one query of ten triple patterns around one subject, one row, repeated with the result cache on. What is timed is the key of a query of ten patterns and its lookup, without parsing and planning. A watch"
+semantics = "none"
+data = "pages rows=100000 partners=1"
+args = ["--runs", "50", "--batch", "1000", "--cache-bytes", "default", "--cache-hits"]
+queries = "ten-patterns"
+metric = "sum_p50_ms"
+check = { "q.ten.rows" = 1, "q.ten.cache_hits" = ">= 50000" }
+pinned = "q.ten.rows: the subject has one row in each pattern; the hits: every timed run is one, 50 of 1,000"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "filter-ids"
+area = "operator"
+what = "a FILTER with an OR that is decided on ids, without a term's text, over 100,000 rows of which it keeps one in a hundred: its cost a row"
+semantics = "none"
+data = "kinds rows=100000 keep=100"
+args = ["--runs", "100"]
+queries = "filter-ids"
+metric = "sum_p50_ms"
+check = { "q.or.value" = "expect.kept" }
+route = { "q.or.operators" = "has filter" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "filter-arithmetic"
+area = "operator"
+what = "a FILTER that computes with each of 5,000 numbers before it compares: the cost of reading an integer and of the arithmetic, a row"
+semantics = "none"
+data = "social people=5000"
+args = ["--runs", "50", "--batch", "10"]
+queries = "filter-arithmetic"
+metric = "sum_p50_ms"
+check = { "q.older.value" = "expect.older_than_60" }
+route = { "q.older.operators" = "has filter" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "exists-tiny"
+area = "query"
+what = "FILTER EXISTS over 20 outer rows, of which ten have what it asks for, beside 200,000 statements that it doesn't touch, without reasoning: what preparing a tiny one costs in a store like a user's"
+semantics = "none"
+data = "outer rows=20 values=20 matches=20 foreign=200000"
+args = ["--runs", "50", "--batch", "100"]
+queries = "exists-tiny"
+metric = "sum_p50_ms"
+check = { "q.exists.rows" = 10 }
+pinned = "the generator gives every other outer row a value"
+route = { "q.exists.operators" = "has semi join" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "exists-ql"
+area = "query"
+what = "FILTER EXISTS over 20 outer rows, half of them without a value, and 20 rows inside, under OWL 2 QL, beside 200,000 statements that it doesn't touch: what preparing a tiny one costs in a store like a user's. Five rows have a value that isn't inside, and fail"
+semantics = "owl2-ql"
+data = "outer rows=20 values=20 matches=20 foreign=200000"
+args = ["--reason", "owl2-ql", "--runs", "50", "--batch", "100"]
+queries = "exists-ql"
+metric = "sum_p50_ms"
+check = { "q.exists.rows" = "expect.in_p" }
+route = { "q.exists.operators" = "has semi join" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "exists-ql-large"
+area = "query"
+what = "FILTER NOT EXISTS over 300 outer rows and two patterns of 100,000 rows each, of which three join, under OWL 2 QL: the walk over the inner patterns' groups. The rows without a value and three others fail"
+semantics = "owl2-ql"
+data = "outer rows=300 values=100 matches=100000 apart=1"
+args = ["--reason", "owl2-ql", "--runs", "50"]
+queries = "exists-ql-large"
+metric = "sum_p50_ms"
+check = { "q.not-exists.rows" = "expect.not_in_both" }
+route = { "q.not-exists.operators" = "has group walk" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "tiny-ql"
+area = "query"
+what = "three questions of 2 to 20 rows under OWL 2 QL over a property that an axiom generates: a join, a join with a text search, and a FILTER EXISTS with a text search inside. So short that preparing one shows, which longer queries hide. In each some rows fail"
+semantics = "owl2-ql"
+data = "tiny things=2000"
+args = ["--reason", "owl2-ql", "--runs", "50", "--batch", "100"]
+queries = "tiny-ql"
+metric = "sum_p50_ms"
+check = { "q.join.rows" = "expect.few", "q.search.rows" = "expect.rare", "q.search-exists.rows" = "expect.found" }
+route = { "q.join.operators" = "has union", "q.search.operators" = "has text search", "q.search-exists.operators" = "has semi join" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "search-forms-ql"
+area = "query"
+what = "a text search in five forms under OWL 2 QL, over a property that an axiom generates: alone; joined with that property, written as a list with one output and with three; beside a join that shares nothing with it; and with three outputs beside every statement of the property. 2 to 60 rows, and 3,060 for the last"
+semantics = "owl2-ql"
+data = "tiny things=2000 scarce=1"
+args = ["--reason", "owl2-ql", "--runs", "50", "--batch", "20"]
+queries = "search-forms-ql"
+metric = "sum_p50_ms"
+check = { "q.alone.rows" = "expect.hits", "q.beside.rows" = "expect.beside", "q.list.rows" = "expect.scarce", "q.outputs.rows" = "expect.outputs", "q.scores.rows" = "expect.scarce" }
+route = { "q.alone.operators" = "has text search", "q.beside.operators" = "has text search", "q.list.operators" = "has text search", "q.outputs.operators" = "has text search", "q.scores.operators" = "has text search" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "tiny-ql-axioms"
+area = "query"
+what = "tiny-ql's three questions beside 900 more axioms that none of them asks about: whether preparing a tiny one costs by the size of the ontology"
+semantics = "owl2-ql"
+data = "tiny things=2000 axioms=300"
+args = ["--reason", "owl2-ql", "--runs", "50", "--batch", "100"]
+queries = "tiny-ql"
+metric = "sum_p50_ms"
+check = { "q.join.rows" = "expect.few", "q.search.rows" = "expect.rare", "q.search-exists.rows" = "expect.found" }
+route = { "q.join.operators" = "has union", "q.search.operators" = "has text search", "q.search-exists.operators" = "has semi join" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "filter-pattern"
+area = "operator"
+what = "a FILTER with one regular expression, a word in ing and a word in small letters after it, over 65,536 short texts, one thread. Read by time, not by count: what a search costs here lies in memory and shared tables, which instructions don't show"
+semantics = "none"
+data = "labels rows=65536"
+args = ["--threads", "1", "--runs", "50"]
+queries = "filter-pattern"
+metric = "sum_p50_ms"
+check = { "q.ing.value" = "expect.ing_then_small" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "shacl-pattern"
+area = "service"
+what = "the validation of sh:pattern \"@\" on 65,536 short texts, of which one has no @ and is the one result, one thread, the shape compiled each time. Read by time, not by count: what a search costs here lies in memory and shared tables, which instructions don't show"
+semantics = "none"
+data = "labels rows=65536 bare=1"
+args = ["--threads", "1", "--runs", "30", "--shapes", "/src/benches/fast/shapes/pattern.ttl"]
+queries = ""
+metric = "shacl.p50_ms"
+check = { "shacl.results" = "expect.bare", "loaded" = "expect.statements" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "load-turtle"
+area = "load"
+what = "a bulk load of Turtle, 200,000 statements with prefixed names, into memory. A watch: no other case loads Turtle in bulk (they upload, parse or split it)"
+semantics = "none"
+data = "entities-turtle entities=50000"
+args = []
+queries = ""
+metric = "load_s"
+check = { "loaded" = "expect.statements" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
 
 [[case]]
 name = "parse-turtle-flat"
@@ -2330,7 +3283,8 @@ data = "social people=300000"
 queries = "plan-mix"
 args = ["--qerror", "--runs", "200"]
 metric = "sum_p50_ms"
-check = {}
+pinned = "Oxigraph 0.5.2's answers on the same file"
+check = { "q.chain-posts.rows" = 62, "q.likes-per-city.rows" = 10, "q.limit-join.rows" = 1000, "q.minus.value" = "40520", "q.optional-chain.rows" = 638, "q.score-by-tag.rows" = 797, "q.snowflake.value" = "90", "q.star-city.rows" = 300, "q.values-star.rows" = 35 }
 route = {}
 cap_gb = 6
 counters = ["qerror.all.median", "qerror.all.p90", "qerror.all.within_2x"]
@@ -2349,7 +3303,9 @@ extra = ["volume:univ-bench.nt"]
 args = ["--reason", "owl2-rl", "--reason-runs", "30"]
 queries = ""
 metric = "reason.p50_ms"
-check = {}
+check = { "reason.inferred" = 830018 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 830003 }, why = "15 fewer: the statements without a premise (benches/reasoning/nemo/README.md)" } }
+pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out (benches/reasoning/nemo/README.md)"
 route = {}
 cap_gb = 4
 systems = []
@@ -2364,12 +3320,31 @@ data = "volume:owl2bench-rl-1.nt"
 args = ["--reason", "owl2-rl", "--reason-runs", "15"]
 queries = ""
 metric = "reason.p50_ms"
-check = {}
+check = { "reason.inferred" = 1399575 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 1399563 }, why = "12 fewer: it doesn't derive the statements that need no premise (prp-ap, cls-thing, cls-nothing1)" } }
+pinned = "rl-owl2bench's: the same data, rules and count"
 route = {}
 cap_gb = 4
 systems = []
 guards = ["investigation #1, #2, B2"]
 
+# What the three equality cases infer, derived from the OWL 2 RL rules (Profiles, section 4.3), not read
+# from a run: LUBM 10's 830,018 statements (../reasoning/nemo/README.md) and what the equality
+# adds. An equality adds, by eq-sym and eq-trans, four sameAs
+# statements for a class of two (both directions, and each member to itself), and by eq-rep-s and
+# eq-rep-o every statement of one member to the other.
+# - eq-lubm10-one, GraduateStudent1 and 2 of Department0: 31. sameAs: 3, the fourth is asserted.
+#   Statements about them: 17, GraduateStudent1's 9 the other lacks (advisor, e-mail address, name,
+#   three courses taken, one assisted, undergraduateDegreeFrom and, by prp-spo1, degreeFrom) and
+#   GraduateStudent2's 8 (two courses taken); type, memberOf and telephone are the same for both.
+#   Statements to them: 11, the 4 and 5 publications they wrote and the hasAlumnus of either's
+#   university (prp-inv1); the department has both as members already.
+# - eq-cascade-D: 6 D - 2 for each of 1,000 chains. prp-fp equates b_i and c_i at each depth: 4 D
+#   sameAs statements. Between two depths b_i and c_i each have one value and get the other's:
+#   2 (D - 1). The chain's head has both values asserted. No other rule reads these terms.
+# eq-ref is left out, by NRESE and by Nemo's rule file alike: `x sameAs x` for every term of the data
+# would double the store and says nothing (docs/spec/reasoning-semantics.md). So a member is stated the
+# same as itself only where eq-sym and eq-trans give it, in a class of two.
 [[case]]
 name = "eq-lubm10-one"
 area = "reasoning"
@@ -2380,7 +3355,9 @@ extra = ["volume:univ-bench.nt", "eq-addon one=1"]
 args = ["--reason", "owl2-rl", "--reason-runs", "20"]
 queries = ""
 metric = "reason.p50_ms"
-check = {}
+check = { "reason.inferred" = 830049 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 830034 }, why = "15 fewer: it doesn't derive the statements that need no premise (prp-ap, cls-thing, cls-nothing1)" } }
+pinned = "LUBM 10's closure, 830,018 (Nemo's 829,971 by the W3C rules and 47 premise-free statements), and 31 statements, derived above"
 route = {}
 cap_gb = 4
 systems = []
@@ -2396,7 +3373,9 @@ extra = ["volume:univ-bench.nt", "eq-addon depth=4 chains=1000"]
 args = ["--reason", "owl2-rl", "--reason-runs", "8"]
 queries = "eq-cascade"
 metric = "reason.p50_ms"
-check = {}
+check = { "reason.inferred" = 852018 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 852003 }, why = "15 fewer: it doesn't derive the statements that need no premise (prp-ap, cls-thing, cls-nothing1)" } }
+pinned = "LUBM 10's closure, 830,018 (Nemo's 829,971 by the W3C rules and 47 premise-free statements), and 1,000 x 22, derived above"
 route = {}
 cap_gb = 4
 systems = ["nemo:owl2-rl", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
@@ -2412,7 +3391,9 @@ extra = ["volume:univ-bench.nt", "eq-addon depth=16 chains=1000"]
 args = ["--reason", "owl2-rl", "--reason-runs", "3"]
 queries = "eq-cascade"
 metric = "reason.p50_ms"
-check = {}
+check = { "reason.inferred" = 924018 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 924003 }, why = "15 fewer: it doesn't derive the statements that need no premise (prp-ap, cls-thing, cls-nothing1)" } }
+pinned = "LUBM 10's closure, 830,018 (Nemo's 829,971 by the W3C rules and 47 premise-free statements), and 1,000 x 94, derived above"
 route = {}
 cap_gb = 4
 systems = ["nemo:owl2-rl", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
@@ -2461,7 +3442,8 @@ data = "entities entities=2500000"
 queries = "index-join"
 args = ["--runs", "120", "--count-allocations"]
 metric = "sum_p50_ms"
-check = {}
+pinned = "Oxigraph 0.5.2's answers on the same file; the entities' lines, counted without a store, give the same"
+check = { "q.keys-25k.value" = "25000", "q.keys-2m.value" = "24872" }
 route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain"]
@@ -2479,8 +3461,9 @@ queries = "@dbpedia-core"
 repeat = 3
 page_cache = ["warm", "cold", "store-cold"]
 metric = "cold_ms"
-check = {}
+check = { "q.q01-point-lookup.rows" = 31, "q.q02-born-in-berlin.rows" = 2126, "q.q03-top-birthplaces.rows" = 20, "q.q04-date-range.value" = "3326", "q.q05-population.rows" = 50, "q.q06-film-cast.rows" = 1587, "q.q07-subdivision-path.rows" = 21, "q.q08-label-text.rows" = 445, "q.q09-optional-death.rows" = 100000, "q.q10-types-count.rows" = 25, "q.q11-count-all.value" = "67046098", "q.q12-goals-per-team.rows" = 20, "q.q13-no-death.value" = "183189" }
 route = {}
+pinned = "Oxigraph 0.4.11 on the same file: these rows and counts, and every query's whole answer from the reopened store equal to its own by value"
 cap_gb = 10
 systems = []
 guards = ["investigation #7: prefetch the index directory when a store opens; the mmap restart win"]
@@ -2496,6 +3479,7 @@ sweep = [["--threads", "1"], ["--threads", "2"], ["--threads", "4"], ["--threads
 queries = ""
 metric = "load_s"
 check = { "loaded" = 10000000 }
+pinned = "loaded: four statements for each of the generator's entities"
 route = {}
 cap_gb = 6
 systems = []
@@ -2598,10 +3582,11 @@ queries = "lookups"
 args = ["--clients", "1,2,4,8,16,32,64", "--duration-s", "4", "--runs", "3"]
 metric = "clients.p99_ms"
 check = { "q.name.rows" = 1 }
+pinned = "the person's one name"
 route = {}
 cap_gb = 6
 systems = ["qlever:plain", "virtuoso:plain", "oxigraph:plain", "jena:plain"]
-tracks = { defaults = { QLEVER_SIMULTANEOUS_QUERIES = "1", VIRTUOSO_SERVER_THREADS = "10" }, best = { QLEVER_SIMULTANEOUS_QUERIES = "16", VIRTUOSO_SERVER_THREADS = "16" } }
+tracks = { defaults = { QLEVER_SIMULTANEOUS_QUERIES = "1", VIRTUOSO_SERVER_THREADS = "10" }, best = { QLEVER_SIMULTANEOUS_QUERIES = "16" } }
 home_turf = "qlever"
 
 [[case]]
@@ -2615,6 +3600,7 @@ sweep = [["--readers", "0"], ["--readers", "8"], ["--readers", "32"]]
 queries = "churn"
 metric = "commits.p99_ms"
 check = { "commits.commits" = 10000 }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn)"
 route = {}
 cap_gb = 6
 systems = []
@@ -2637,6 +3623,7 @@ queries = ""
 repeat = 3
 metric = "views.private_read_p50_ms"
 check = { "view_checks.answers_ok" = "true", "view_checks.levels" = 3, "staggered_views.views" = 8 }
+pinned = "the arguments: three levels of held views, eight staggered ones"
 route = {}
 cap_gb = 4
 systems = []
@@ -2657,6 +3644,7 @@ repeat = 5
 page_cache = ["warm", "cold"]
 metric = "recovery.restore_ms"
 check = { "recovery.answers_ok" = "true", "recovery.records" = 100 }
+pinned = "the arguments: 100 commits"
 route = {}
 cap_gb = 4
 systems = []
@@ -2681,6 +3669,7 @@ args = ["--store", "{scratch}/store", "--commits", "{data}.commits.ru", "--reade
 queries = "churn"
 metric = "commits.read_p99_ms"
 check = { "commits.commits" = 5000, "commits.checkpoints" = ">= 4" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn)"
 route = {}
 cap_gb = 6
 systems = []
@@ -2696,6 +3685,7 @@ args = ["--store", "{scratch}/store", "--commits", "{data}.commits.ru", "--reade
 queries = "churn"
 metric = "commits.p99_ms"
 check = { "commits.commits" = 5000, "commits.checkpoints" = ">= 4" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn)"
 route = {}
 cap_gb = 6
 systems = []
@@ -2711,6 +3701,7 @@ args = ["--store", "{scratch}/store", "--commits", "{data}.commits.ru", "--reade
 queries = "churn"
 metric = "commits.read_p99_ms"
 check = { "commits.commits" = 5000, "commits.checkpoints" = ">= 4" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn)"
 route = {}
 cap_gb = 6
 systems = []
@@ -2725,13 +3716,49 @@ queries = "@cache-log"
 args = ["--warmup", "0", "--runs", "1"]
 sweep = [["--cache-bytes", "0"], ["--cache-bytes", "268435456"]]
 metric = "sum_p50_ms"
-check = {}
+check = { "log.answers" = "c3e2c661d1f71079" }
 route = {}
+pinned = "log.answers: the digest of Oxigraph 0.4.11's rows and values for the 1,000 entries; every entry's whole answer, the cache off and on, equalled Oxigraph's or was another legal choice among ties or under a LIMIT"
 cap_gb = 6
 counters = ["cache.hits"]
 systems = ["qlever:plain"]
 home_turf = "qlever"
 guards = ["the caching work package: QLever caches every plan subtree, NRESE whole results"]
+[[case]]
+name = "cache-never-repeated"
+area = "cache"
+what = "what the result cache costs queries that never repeat: two stars, an OPTIONAL chain and two aggregates, each timed once per process, with the cache off and at the size a store has by default. The time is the sum of the five first runs; a run's observations name each query's own. No timed run is answered from the cache (cache_hits). A difference is what filling it costs, and with it the effect of the untimed runs between the queries: each query runs again once its time is taken, for its answer and its plan, in full with the cache off and mostly from the cache with it on"
+semantics = "none"
+data = "social people=300000"
+queries = "cache-never-repeated"
+args = ["--warmup", "0", "--runs", "1", "--cache-hits"]
+sweep = [["--cache-bytes", "0"], ["--cache-bytes", "default"]]
+repeat = 5
+metric = "sum_p50_ms"
+check = { "answers.likes-per-city" = "8b6c06ce64d43ac0", "q.likes-per-city.cache_hits" = 0, "bag.optional-chain" = "8cb86044311eaf87", "q.optional-chain.cache_hits" = 0, "bag.score-by-tag" = "ad39d550caa27e96", "q.score-by-tag.cache_hits" = 0, "bag.star-city" = "5856de02e3eaed97", "q.star-city.cache_hits" = 0, "bag.star-count" = "2cb9a03d63c929ea", "q.star-count.cache_hits" = 0 }
+route = {}
+# 3 GB: a server under this cap takes the store's default too (2 % of its memory, at least that).
+cap_gb = 3
+systems = []
+est_min = 2
+pinned = "NRESE's answers, each the same rows as Oxigraph 0.4.11's on the same file"
+
+[[case]]
+name = "kept-answers"
+area = "cache"
+what = "a query that hasn't been asked, computed and its answer kept: 2,000 rows with a computed text in each, the same rows without it, and 10,000 points in time. The cache has the size a store has by default and is emptied before each execution"
+semantics = "none"
+data = "social people=5000"
+queries = "kept-answers"
+args = ["--runs", "50", "--batch", "20", "--cache-bytes", "default", "--cache-hits", "--empty-cache"]
+metric = "sum_p50_ms"
+check = { "q.computed.rows" = 2000, "q.computed.cache_hits" = 0, "q.computed.cache_entries" = ">= 1", "q.plain.rows" = 2000, "q.plain.cache_hits" = 0, "q.plain.cache_entries" = ">= 1", "q.times.rows" = 10000 }
+pinned = "the generator's 2,000 tags with one label each and its 10,000 posts; cache_hits: the cache is emptied before each run"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
 [[case]]
 name = "cache-replay-cached"
 area = "cache"
@@ -2741,7 +3768,8 @@ data = "social people=300000"
 queries = "@cache-log"
 args = ["--warmup", "0", "--runs", "1", "--cache-bytes", "268435456"]
 metric = "sum_p50_ms"
-check = { "cache.hits" = ">= 1" }
+check = { "cache.hits" = ">= 1", "log.answers" = "c3e2c661d1f71079" }
+pinned = "log.answers: as cache-replay"
 route = {}
 cap_gb = 6
 counters = ["cache.hits"]
@@ -2800,6 +3828,7 @@ args = ["--reason", "owl2-dl", "--commits", "{data}.commits.ru"]
 queries = "churn"
 metric = "commits.p50_ms"
 check = { "commits.commits" = 4000, "closure_after_commits.equal" = "true" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn)"
 route = { "commits.incremental" = "== true" }
 cap_gb = 4
 # No comparator: the others maintain OWL 2 RL, not a DL consistency check per commit.
@@ -2821,11 +3850,52 @@ queries = "churn"
 # read's stall), where one commit's p50 doesn't.
 metric = "commits.whole_s"
 check = { "commits.commits" = 4000, "commits.error" = "has inconsistent under OWL 2 DL" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the refused one isn't counted"
 # Only the DL gate rejects the last commit: the ontology took the U1 route, not the RL one.
 route = { "commits.error" = "has touched-islands" }
 cap_gb = 4
 systems = []
 guards = ["U1's locks are leaves: no read waits for a commit's change of U1, no install for a read's build (SYN-22, P2-C6b)"]
+
+[[case]]
+name = "dlmode-commits-first-read"
+absent = { main = "OWL 2 DL reasoning mode" }
+area = "maintenance"
+what = "commits-first-read-rl's reads under owl2-dl, over a schema outside OWL 2 RL (a union on the right): a first read that finds rows, timed whole, its answer from the bounds' view of the revision just committed"
+semantics = "owl2-dl"
+data = "churn people=200000 changes=1000 links=1 violate=2"
+args = ["--reason", "owl2-dl", "--commits", "{data}.commits.ru", "--first-read"]
+queries = "churn-first-read"
+repeat = 3
+metric = "first_reads.p99_ms"
+# The last commit is refused (inconsistent only under OWL 2 DL), as in dlmode-commits-readers; no read follows it.
+check = { "commits.commits" = 2000, "first_reads.rows_after_adding" = "expect.club7_read_after_adding", "first_reads.rows_after_removing" = "expect.club7_read_after_removing", "commits.error" = "has inconsistent under OWL 2 DL" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the refused one isn't counted"
+route = { "commits.error" = "has touched-islands" }
+cap_gb = 4
+est_min = 1
+systems = []
+
+[[case]]
+name = "dlmode-commits-first-read-unknown"
+absent = { main = "OWL 2 DL reasoning mode" }
+area = "maintenance"
+what = "a first read under owl2-dl that finds nothing because it asks for a term no statement has: dlmode-commits-first-read's schema and people, 40 one-statement commits, and after each a query for the members of a club mentioned nowhere, timed whole"
+semantics = "owl2-dl"
+data = "churn people=200000 changes=20 links=1 violate=2"
+args = ["--reason", "owl2-dl", "--commits", "{data}.commits.ru", "--first-read"]
+queries = "churn-first-read-unknown"
+metric = "first_reads.p50_ms"
+# In a run each of the 40 waited about 0.4 s and the same query again 1 ms, while a club without members that
+# a statement does mention answered in 0.03 ms: the term makes the wait, not the empty answer.
+# Nothing is the right answer after every commit, so this check sees rows that shouldn't be there, but not a
+# read that lags: dlmode-commits-first-read does.
+check = { "commits.commits" = 40, "first_reads.reads" = 40, "first_reads.rows_after_adding" = 0, "first_reads.rows_after_removing" = 0, "commits.error" = "has inconsistent under OWL 2 DL" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the refused one isn't counted, a read after each; no statement names the club it asks for"
+route = { "commits.error" = "has touched-islands" }
+cap_gb = 4
+est_min = 1
+systems = []
 
 [[case]]
 name = "dlmode-commits-small"
@@ -2838,6 +3908,7 @@ args = ["--reason", "owl2-dl", "--commits", "{data}.commits.ru"]
 queries = "churn"
 metric = "commits.p50_ms"
 check = { "commits.commits" = 400, "closure_after_commits.equal" = "true" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn)"
 route = { "commits.incremental" = "== true" }
 cap_gb = 4
 systems = []
@@ -2853,9 +3924,82 @@ args = ["--reason", "owl2-dl", "--commits", "{data}.commits.ru"]
 queries = ""
 metric = "commits.p50_ms"
 check = { "commits.commits" = 200, "commits.error" = "has violates 1 consistency check" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the refused one isn't counted"
 # Decided by the RL check, before any DL engine.
 route = { "commits.error" = "lacks OWL 2 DL" }
 cap_gb = 4
+systems = []
+
+[[case]]
+name = "dlmode-refused-20k"
+absent = { main = "OWL 2 DL reasoning mode" }
+area = "maintenance"
+what = "the refusal itself, timed: dlmode-reject's last commit, which the OWL 2 RL gate rejects, over 20,000 people. One refusal a process, and the store afterwards holds what it held before"
+semantics = "owl2-dl"
+data = "churn people=20000 changes=100 violate=1"
+args = ["--reason", "owl2-dl", "--commits", "{data}.commits.ru"]
+queries = ""
+repeat = 5
+metric = "commits.refused_ms"
+check = { "commits.commits" = 200, "commits.error" = "has violates 1 consistency check", "held.quads" = "expect.statements", "closure_after_commits.equal" = "true" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the refused one isn't counted"
+route = { "commits.error" = "lacks OWL 2 DL" }
+cap_gb = 2
+est_min = 1
+systems = []
+
+[[case]]
+name = "dlmode-refused-200k"
+absent = { main = "OWL 2 DL reasoning mode" }
+area = "maintenance"
+what = "dlmode-refused-20k's refusal over ten times the people: whether a refused write's cost follows the write or the store"
+semantics = "owl2-dl"
+data = "churn people=200000 changes=100 violate=1"
+args = ["--reason", "owl2-dl", "--commits", "{data}.commits.ru"]
+queries = ""
+repeat = 5
+metric = "commits.refused_ms"
+check = { "commits.commits" = 200, "commits.error" = "has violates 1 consistency check", "held.quads" = "expect.statements", "closure_after_commits.equal" = "true" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the refused one isn't counted"
+route = { "commits.error" = "lacks OWL 2 DL" }
+cap_gb = 2
+est_min = 1
+systems = []
+
+[[case]]
+name = "dlmode-refused-dl-20k"
+absent = { main = "OWL 2 DL reasoning mode" }
+area = "maintenance"
+what = "the refusal itself, timed: dlmode-reject-dl's last commit, which only the OWL 2 DL gate can reject, over 20,000 people. One refusal a process, and the store afterwards holds what it held before"
+semantics = "owl2-dl"
+data = "churn people=20000 changes=100 violate=2"
+args = ["--reason", "owl2-dl", "--commits", "{data}.commits.ru"]
+queries = ""
+repeat = 5
+metric = "commits.refused_ms"
+check = { "commits.commits" = 200, "commits.error" = "has inconsistent under OWL 2 DL", "held.quads" = "expect.statements", "closure_after_commits.equal" = "true" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the refused one isn't counted"
+route = { "commits.error" = "has touched-islands" }
+cap_gb = 2
+est_min = 1
+systems = []
+
+[[case]]
+name = "dlmode-refused-dl-200k"
+absent = { main = "OWL 2 DL reasoning mode" }
+area = "maintenance"
+what = "dlmode-refused-dl-20k's refusal over ten times the people: whether a refused write's cost follows the write or the store"
+semantics = "owl2-dl"
+data = "churn people=200000 changes=100 violate=2"
+args = ["--reason", "owl2-dl", "--commits", "{data}.commits.ru"]
+queries = ""
+repeat = 5
+metric = "commits.refused_ms"
+check = { "commits.commits" = 200, "commits.error" = "has inconsistent under OWL 2 DL", "held.quads" = "expect.statements", "closure_after_commits.equal" = "true" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the refused one isn't counted"
+route = { "commits.error" = "has touched-islands" }
+cap_gb = 4
+est_min = 2
 systems = []
 
 [[case]]
@@ -2868,12 +4012,12 @@ data = "horn classes=3000"
 args = ["--classify", "--runs", "1"]
 queries = ""
 metric = "classification.max_ms"
+pinned = "subsumptions: worked out from the data without a reasoner (benches/probes/horn-oracle.py)"
 check = { "classification.consistency" = "consistent", "classification.subsumptions" = 1161634 }
 route = { "classification.engine" = "== context-core" }
 cap_gb = 6
 systems = ["hermit:dl", "konclude:dl"]
 repeat = 5
-pinned = "subsumptions: NRESE 6 Oct 2026, after the declared Horn generator"
 [[case]]
 name = "classify-store-tableau"
 absent = { main = "Horn or tableau store classification" }
@@ -2885,6 +4029,7 @@ args = ["--classify", "--runs", "1"]
 queries = ""
 metric = "classification.max_ms"
 check = { "classification.consistency" = "consistent", "classification.subsumptions" = 2 }
+pinned = "classification.subsumptions: B is the union of B1 and B2, so both are below it, and nothing else is"
 route = { "classification.engine" = "== tableau" }
 cap_gb = 6
 systems = ["hermit:dl", "konclude:dl"]
@@ -2900,6 +4045,7 @@ args = ["--reason", "owl2-dl", "--commits", "{data}.commits.ru"]
 queries = ""
 metric = "commits.p50_ms"
 check = { "commits.commits" = 200, "commits.error" = "has inconsistent under OWL 2 DL" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the refused one isn't counted"
 route = { "commits.error" = "has touched-islands" }
 cap_gb = 4
 systems = []
@@ -2918,6 +4064,7 @@ data = "volume:olympics.nt"
 queries = "@olympics"
 metric = "sum_p50_ms"
 check = { "q.q01-point-lookup.rows" = 5, "q.q02-star-team.rows" = 7155, "q.q03-gold-by-team.rows" = 20, "q.q04-top-medallists.rows" = 10, "q.q05-numeric-range.rows" = 1527, "q.q06-text-filter.rows" = 1033, "q.q07-games-by-year.rows" = 51, "q.q08-event-hierarchy.rows" = 765, "q.q09-no-medal.rows" = 1, "q.q10-ask.rows" = 1, "q.q11-count-all.rows" = 1, "q.q12-all-labels.rows" = 137026, "q.q13-avg-age-by-games.rows" = 51 }
+pinned = "NRESE's own; no second source yet"
 route = {}
 cap_gb = 4
 systems = []
@@ -2931,6 +4078,7 @@ data = "volume:yago-tiny.nt"
 queries = "@yago-tiny"
 metric = "sum_p50_ms"
 check = { "q.q01-label-lookup.rows" = 0, "q.q02-persons-born.rows" = 21, "q.q03-taxon-path.rows" = 1, "q.q04-movie-actors.rows" = 203, "q.q05-population.rows" = 20, "q.q06-alt-names.rows" = 564, "q.q07-class-count.rows" = 20, "q.q08-subclass-path.rows" = 1, "q.q09-count-all.rows" = 1, "q.q10-labels-en.rows" = 407456 }
+pinned = "NRESE's own; no second source yet"
 route = {}
 cap_gb = 12
 systems = []
@@ -2944,6 +4092,7 @@ data = "volume:dbpedia-core.nt"
 queries = "@dbpedia-core"
 metric = "sum_p50_ms"
 check = { "q.q01-point-lookup.rows" = 31, "q.q02-born-in-berlin.rows" = 2126, "q.q03-top-birthplaces.rows" = 20, "q.q04-date-range.rows" = 1, "q.q05-population.rows" = 50, "q.q06-film-cast.rows" = 1587, "q.q07-subdivision-path.rows" = 21, "q.q08-label-text.rows" = 445, "q.q09-optional-death.rows" = 100000, "q.q10-types-count.rows" = 25, "q.q11-count-all.rows" = 1, "q.q12-goals-per-team.rows" = 20, "q.q13-no-death.rows" = 1 }
+pinned = "Oxigraph 0.4.11 on the same file: reopen-dbpedia, the same queries"
 route = {}
 cap_gb = 20
 systems = []
@@ -2957,6 +4106,7 @@ data = "volume:entities-10000000.nt"
 queries = "@entities"
 metric = "sum_p50_ms"
 check = { "q.q01-point-lookup.rows" = 4, "q.q02-two-hop.rows" = 1, "q.q03-count-type.rows" = 1, "q.q04-date-range.rows" = 1, "q.q05-group-born.rows" = 10, "q.q06-label-prefix.rows" = 11, "q.q07-inbound.rows" = 1, "q.q08-count-all.rows" = 1, "q.q09-labels-limit.rows" = 100000 }
+pinned = "NRESE's own; no second source yet"
 route = {}
 cap_gb = 6
 systems = []

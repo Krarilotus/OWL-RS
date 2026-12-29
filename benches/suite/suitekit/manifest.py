@@ -18,6 +18,7 @@ appends one entry to `invocations`:
 | datasets | /data path -> size in bytes, for every input the run read |
 | sources | the downloads behind the datasets: URL and the server's Last-Modified (a "latest" dump changes) |
 | cells | `workload/tier/system` -> its receipt once it ran it all (receipts.py); its attempt, before its work, is in attempts.jsonl beside it (append_attempts) |
+| plans | the same cells -> what each was to do: queries, timed executions of each, client views, how answers are checked; versus.py judges by it |
 | data_hash_s | the seconds the receipts' data hashes took |
 | exit | the run's exit code |
 
@@ -61,7 +62,7 @@ SETTINGS = ["JAVA_HEAP", "DOCKER_MEMORY", "DOCKER_CPUS", "SKIP_COUNT", "QUERY_ME
 # Of these, where a run keeps its files and data, which changes no measurement (P2 design review F8):
 # a cell's receipt leaves them out of its settings (its data is in its own hashes).
 OPERATIONAL_SETTINGS = {"NRESE_BENCH_SCRATCH", "NRESE_BENCH_KEEP", "CARGO_TARGET_DIR", "SPARQL_DATA"}
-SECRET_SETTINGS = ["NRESE_LICENSES", "GRAPHDB_LICENSE", "RDFOX_LICENSE", "RGGS_REPO"]
+SECRET_SETTINGS = ["NRESE_LICENSES", "GRAPHDB_LICENSE", "RGGS_REPO"]
 
 
 def _out(command: list[str], cwd: Path | None = None, timeout: float = 30) -> str | None:
@@ -161,7 +162,6 @@ def machine(runtime: str, root: Path | None = None) -> dict:
         out["fleet_host"] = os.environ["FLEET_HOST"]
     # The private overlay the host's entry came from (hosts.py): part of a run's identity, so that
     # compare never sets side by side runs whose hosts two overlays described.
-    from . import hosts
     overlay = hosts.resolve_overlay()
     out["overlay"] = overlay.identity if overlay else None
     registry = hosts.load()  # the run snapshot, when recording an invocation

@@ -223,6 +223,220 @@ fn unused_structures_equated_as_individuals_leave_the_rules_route() {
     true_never_sound(&dl, ":y a :D");
 }
 
+/// Blank nodes that describe a class or an inverse property, in axioms, and are individuals
+/// too: under the Direct Semantics an equality of the two individuals says nothing of what
+/// their nodes describe. The rules copy a node's description along it (eq-rep-s, eq-rep-o) and
+/// derive `ASK`'s answer, which isn't entailed. Unequal, the two are read right.
+#[test]
+fn descriptions_equated_as_individuals_are_never_told_sound() {
+    let classes = ":A a owl:Class . :B a owl:Class . \
+         _:u a owl:Class ; owl:intersectionOf ( :A ) ; rdfs:subClassOf _:v . \
+         _:v a owl:Class ; owl:intersectionOf ( :B ) . :x a :B .";
+    let inverses = ":p a owl:ObjectProperty . :q a owl:ObjectProperty . \
+         _:u owl:inverseOf :p ; rdfs:subPropertyOf _:v . _:v owl:inverseOf :q . :x :q :x .";
+    for (data, pattern) in [(classes, ":x a :A"), (inverses, ":x :p :x")] {
+        let data = format!("{data} :f a owl:ObjectProperty . :x :f _:u , _:v .");
+        let (unequal, _, _) = committed(&data);
+        exact(&unequal, pattern, false);
+        let (equal, route, _) = committed(&format!("{data} :f a owl:FunctionalProperty ."));
+        true_never_sound(&equal, pattern);
+        assert_ne!(route, "rules", "{pattern}");
+    }
+}
+
+/// The same where no axiom names the two nodes as individuals: the rules type the members of
+/// every enumeration (cls-oo), give both the value `:x` and equate them by the
+/// inverse-functional property. Each case's data have a model without the pattern: with the
+/// descriptions used by an axiom, with none used, with the enumeration on a node that annotates
+/// another statement, with the value from that node's own second form (which leaves the rules
+/// alone to answer), and with two lists' first cells for the descriptions.
+#[test]
+fn descriptions_only_the_rules_equate_are_never_told_sound() {
+    let inverses = ":p a owl:ObjectProperty . _:u owl:inverseOf :p . _:v owl:inverseOf :q .";
+    let used = "_:u rdfs:subPropertyOf _:v .";
+    let members = "a owl:Class ; owl:oneOf ( _:u _:v )";
+    let annotates = "a owl:Axiom ; owl:annotatedSource :x ; owl:annotatedProperty :q ; \
+                     owl:annotatedTarget :x";
+    let value = "owl:onProperty :q ; owl:hasValue :x";
+    let all = format!("owl:Thing rdfs:subClassOf [ a owl:Restriction ; {value} ] .");
+    let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+    let cell =
+        |node: &str, first: &str| format!("{node} <{rdf}first> {first} ; <{rdf}rest> <{rdf}nil> .");
+    let lists = format!(
+        "{} {} [] owl:intersectionOf _:u . :A a owl:Class . :B a owl:Class . :x a :A .",
+        cell("_:u", ":A"),
+        cell("_:v", ":B")
+    );
+    let mut wrong = Vec::new();
+    for (what, data, pattern) in [
+        (
+            "used",
+            format!("{inverses} {used} [] {members} . {all}"),
+            ":x :p :x",
+        ),
+        (
+            "unused",
+            format!("{inverses} [] {members} . {all}"),
+            ":x :p :x",
+        ),
+        (
+            "annotating",
+            format!("{inverses} {used} [] {members} ; {annotates} . {all}"),
+            ":x :p :x",
+        ),
+        (
+            "annotating, two forms",
+            format!("{inverses} [] {members} ; {annotates} ; {value} ."),
+            ":x :p :x",
+        ),
+        (
+            "list cells",
+            format!("{lists} [] {members} . {all}"),
+            ":x a :B",
+        ),
+    ] {
+        let (dl, _, _) = committed(&format!(
+            ":q a owl:ObjectProperty , owl:InverseFunctionalProperty . :x :q :x . {data}"
+        ));
+        let (answers, status) = query(&dl, &format!("ASK {{ {pattern} }}"));
+        if answers != ["true"] || status.shared.sound {
+            wrong.push(format!("{what}: {answers:?} {:?}", status.reasons()));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same for the names of two classes, of two properties, and of an undeclared name and a
+/// built-in annotation property, an ontology header's property, its `owl:versionIRI`,
+/// `rdf:type` or `owl:Thing`, which an enumeration no axiom uses lists: the reader calls
+/// neither an individual, the rules equate them. The data have a model without the pattern,
+/// and without the enumeration the answer is `false` and complete.
+#[test]
+fn names_only_the_rules_equate_are_never_told_sound() {
+    let all = ":f a owl:ObjectProperty , owl:InverseFunctionalProperty . owl:Thing \
+               rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :f ; owl:hasValue :o ] .";
+    let mut wrong = Vec::new();
+    for (data, names, pattern) in [
+        (
+            ":A a owl:Class . :B a owl:Class . :x a :B .",
+            ":A :B",
+            ":x a :A",
+        ),
+        (
+            ":p a owl:ObjectProperty . :q a owl:ObjectProperty . :x :q :y .",
+            ":p :q",
+            ":x :p :y",
+        ),
+        (":x rdfs:label \"v\" .", "rdfs:label :p", ":x :p \"v\""),
+        (":h a owl:Ontology ; :q \"v\" .", ":q :p", ":h :p \"v\""),
+        (
+            ":h a owl:Ontology ; owl:versionIRI :v .",
+            "owl:versionIRI :p",
+            ":h :p :v",
+        ),
+        (
+            ":A a owl:Class . :x a :A .",
+            "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type> :p",
+            ":x :p :A",
+        ),
+        (":A a owl:Class . :x a :A .", "owl:Thing :C", ":x a :C"),
+    ] {
+        exact(&committed(&format!("{data} {all}")).0, pattern, false);
+        let listed = format!("{data} {all} [] a owl:Class ; owl:oneOf ( {names} ) .");
+        let (answers, status) = query(&committed(&listed).0, &format!("ASK {{ {pattern} }}"));
+        if answers != ["true"] || status.shared.sound {
+            wrong.push(format!("{names}: {answers:?} {:?}", status.reasons()));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same for what the schema says: of a datatype declared, built in, or used and never
+/// declared, and of a built-in annotation property no statement uses, whose typing the rules
+/// state themselves.
+#[test]
+fn schema_statements_only_the_rules_copy_are_never_told_sound() {
+    let all = ":f a owl:ObjectProperty , owl:InverseFunctionalProperty . owl:Thing \
+               rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :f ; owl:hasValue :o ] .";
+    let range = ":d a owl:DatatypeProperty ; rdfs:range";
+    let mut wrong = Vec::new();
+    for (data, names, pattern) in [
+        (":D a rdfs:Datatype .", ":D :E", ":E a rdfs:Datatype"),
+        ("", "xsd:integer :E", ":E a rdfs:Datatype"),
+        (
+            &*format!("{range} xsd:date ."),
+            "xsd:date :E",
+            ":d rdfs:range :E",
+        ),
+        (&*format!("{range} :D ."), ":D :E", ":d rdfs:range :E"),
+        ("", "rdfs:comment :p", ":p a owl:AnnotationProperty"),
+    ] {
+        let ask = format!("ASK {{ {pattern} }}");
+        let (answers, status) = query(&committed(&format!("{data} {all}")).0, &ask);
+        assert_eq!(answers, ["false"], "{names}");
+        assert!(status.shared.sound, "{names}: {:?}", status.reasons());
+        let listed = format!("{data} {all} [] a owl:Class ; owl:oneOf ( {names} ) .");
+        let (answers, status) = query(&committed(&listed).0, &ask);
+        if answers != ["true"] || status.shared.sound {
+            wrong.push(format!("{names}: {answers:?} {:?}", status.reasons()));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same where the data equate the header's undeclared property themselves, in one commit
+/// or in a later one: a property of an annotation is a name, so its equality leaves the rules
+/// route.
+#[test]
+fn an_equated_property_of_the_header_is_never_told_sound() {
+    let (header, equality) = (":h a owl:Ontology ; :q \"v\" .", ":q owl:sameAs :p .");
+    let (one, route, _) = committed(&format!("{header} {equality}"));
+    assert_ne!(route, "rules");
+    true_never_sound(&one, ":h :p \"v\"");
+    let (two, _, _) = committed(header);
+    exact(&two, ":h :p \"v\"", false);
+    insert(&two, equality).expect("the commit is admitted");
+    true_never_sound(&two, ":h :p \"v\"");
+}
+
+/// The same for data ranges: the rules type `:d`'s value by the range of `:e` and clash
+/// (dt-not-type), where the data have a model (`:e` empty). The clash is the rules' alone: the
+/// commit is refused as undecided, never as inconsistent.
+#[test]
+fn a_clash_through_data_ranges_equated_as_individuals_is_undecided() {
+    let data = ":d a owl:DatatypeProperty ; rdfs:range _:u . \
+         :e a owl:DatatypeProperty ; rdfs:range _:v . \
+         _:u a rdfs:Datatype ; owl:intersectionOf ( xsd:integer xsd:decimal ) . \
+         _:v a rdfs:Datatype ; owl:intersectionOf ( xsd:string xsd:token ) . \
+         :f a owl:ObjectProperty . :x :f _:u , _:v ; :d 1 .";
+    committed(data);
+    match insert(
+        &pipeline(),
+        &format!("{data} :f a owl:FunctionalProperty ."),
+    ) {
+        Err(MutationError::Rejected(reject)) => assert_eq!(
+            reject.kind,
+            RejectKind::Undecided(nrese_store::UndecidedCause::ReadsDifferently),
+            "{}",
+            reject.detail
+        ),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// Anonymous individuals beside anonymous descriptions, each node one of the two, as files are
+/// written: the ontology stays on the rules route, sound and complete.
+#[test]
+fn anonymous_individuals_beside_descriptions_keep_the_rules_route() {
+    let (dl, route, _) = committed(
+        ":f a owl:ObjectProperty , owl:FunctionalProperty . :A a owl:Class . :B a owl:Class . \
+         :x :f _:i , _:j . _:i a [ a owl:Class ; owl:intersectionOf ( :A :B ) ] . \
+         :C rdfs:subClassOf [ a owl:Class ; owl:intersectionOf ( :A :B ) ] .",
+    );
+    assert_eq!(route, "rules");
+    exact(&dl, "_:j a :A", true);
+}
+
 /// An off-route property used as two kinds makes U1 inconclusive. An assertion with a
 /// known kind uses the delta, so the exact gate's read supplies the new revision's record.
 #[test]

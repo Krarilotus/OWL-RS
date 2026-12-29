@@ -12,7 +12,7 @@ use nrese_store::DRAFT_CHECK_PROTOCOL_EARLIER;
 use serde_json::{Value, json};
 use tower::util::ServiceExt;
 
-use crate::support::{body_text, test_app, test_app_with_policy};
+use crate::support::{body_text, test_app, test_app_with_policy, test_app_with_store_config};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -37,6 +37,36 @@ async fn call(
     let response = app.clone().oneshot(request).await?;
     let status = response.status();
     Ok((status, body_text(response).await?))
+}
+
+/// Spec: a draft is no repository. That its data clash is its check's answer, and nothing in
+/// the server's log, which tells a repository in quarantine.
+#[test]
+fn a_draft_that_clashes_is_told_to_its_client_alone() -> Result<(), Box<dyn std::error::Error>> {
+    let log = crate::fault_log_tests::Log::default();
+    let dispatch = log.dispatch();
+    // The check runs on a blocking thread: each of the runtime's threads writes to the log.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .on_thread_start(move || {
+            std::mem::forget(tracing::dispatcher::set_default(&dispatch));
+        })
+        .build()?;
+    let reply = runtime.block_on(async {
+        let told = tokio::task::spawn_blocking(|| tracing::error!("a blocking thread's"));
+        told.await?;
+        assert_eq!(log.lines().len(), 1, "setup: a blocking thread's line");
+        let app = test_app()?;
+        let mut asked = request(&capabilities(&app).await?);
+        asked["operation"] = json!("reasoning");
+        let clash = "<urn:a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> \
+                     <http://www.w3.org/2002/07/owl#Nothing> .\n";
+        asked["inputs"] = json!({"data": clash, "schema": ""});
+        check(&app, asked).await
+    })?;
+    assert_eq!(reply["logical_consistent"], json!(false), "{reply}");
+    assert_eq!(log.lines(), Vec::<String>::new());
+    Ok(())
 }
 
 async fn capabilities(app: &axum::Router) -> Result<Value, Box<dyn std::error::Error>> {
@@ -95,6 +125,48 @@ async fn the_capabilities_name_the_protocol_operations_and_build() -> TestResult
             .as_f64()
             .is_some_and(|seconds| seconds > 0.0)
     );
+    Ok(())
+}
+
+/// Spec (`budgets.pattern_text`): a draft's query and its shapes are held to the server's limit on
+/// a regular expression, one at the limit accepted; a client can't set it.
+#[tokio::test]
+async fn a_draft_follows_the_servers_limit_on_patterns() -> TestResult {
+    for (limit, completes) in [(1, false), (2, true)] {
+        let app = test_app_with_store_config(
+            nrese_store::StoreConfig {
+                pattern_limits: nrese_sparql::value::PatternLimits {
+                    text: limit,
+                    ..Default::default()
+                },
+                ..nrese_store::StoreConfig::in_memory()
+            },
+            PolicyConfig::default(),
+            nrese_reasoner::ReasonerConfig::default(),
+        )?;
+        let mut asked = request(&capabilities(&app).await?);
+        asked["inputs"]["shapes"] = json!(format!(
+            "{SHAPES}_:p <http://www.w3.org/ns/shacl#pattern> \"ab\" .\n"
+        ));
+        let mut query = asked.clone();
+        query["operation"] = json!("query");
+        query["inputs"] = json!({"data": DATA, "query": "ASK { FILTER REGEX(\"ab\", \"ab\") }"});
+        for body in [&asked, &query] {
+            let reply = check(&app, body.clone()).await?;
+            let completed = reply["terminal_status"] == "completed";
+            assert_eq!(completed, completes, "{limit}: {reply}");
+            let detail = reply["detail"].to_string();
+            assert_eq!(
+                detail.contains("budgets.pattern_text"),
+                !completes,
+                "{reply}"
+            );
+        }
+        asked["limits"]["pattern_text"] = json!(100);
+        let uri = "/api/v1/draft-check";
+        let (status, _) = call(&app, Method::POST, uri, Some(asked)).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
     Ok(())
 }
 

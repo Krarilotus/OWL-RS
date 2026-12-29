@@ -1,5 +1,5 @@
-"""Removes the stale artifacts of a build directory: in each profile's `deps`, cargo keeps
-every build of a crate target it ever made (`libfoo-<hash>.rlib`, `it-<hash>.exe`, ...),
+"""Removes the stale artifacts of a build directory: in each profile's `deps` and `examples`,
+cargo keeps every build of a crate target it ever made (`libfoo-<hash>.rlib`, `it-<hash>.exe`, ...),
 one per hash, and never removes the old ones. This keeps the newest build of each target
 and deletes the rest, so a directory over its budget shrinks without losing what the next
 build reuses. Prints the bytes it freed.
@@ -64,9 +64,9 @@ def main() -> None:
     freed = 0
     if target.is_dir():
         for profile in target.iterdir():
-            deps = profile / 'deps'
-            if deps.is_dir():
-                freed += prune(deps)
+            for deps in (profile / 'deps', profile / 'examples'):
+                if deps.is_dir():
+                    freed += prune(deps)
     print(freed)
 
 

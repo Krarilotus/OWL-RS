@@ -67,15 +67,20 @@ impl Budget {
 }
 
 /// Why a model of `ontology` says nothing for the source: parts of the source weren't
-/// read (fatal diagnostics), so they may have no model. An inconsistency found stands.
-/// Names nothing ([`nameless`]).
+/// read (`Diagnostic::denies_model`), so they may have no model. An inconsistency found stands.
+/// Names nothing (`nameless`).
 pub fn left_out(ontology: &Ontology) -> Option<String> {
     left_out_within(ontology, &mut Poll::unstopped()).expect("never stops")
 }
 
 /// [`left_out`], each diagnostic a unit of `poll`'s.
 pub fn left_out_within(ontology: &Ontology, poll: &mut Poll<'_>) -> Result<Option<String>, Stop> {
-    left_out_by(ontology, nrese_owl::Diagnostic::is_fatal, &nameless, poll)
+    left_out_by(
+        ontology,
+        nrese_owl::Diagnostic::denies_model,
+        &nameless,
+        poll,
+    )
 }
 
 /// [`left_out`]'s sentence, of the diagnostics `which` picks, its terms as `name` writes them;
@@ -151,7 +156,7 @@ pub(crate) fn named(tx: &impl PendingView, term: u64) -> String {
 /// Whether `ontology` is consistent: the context core's Horn stage where it takes the
 /// ontology, else the hypertableau within `budget`. `Consistent` only if nothing of the
 /// source was left out ([`left_out`]), else `Unknown` says so; an inconsistency stands. Where
-/// an axiom reads a name as two kinds, which the engines read as one name ([`joined_kinds`]),
+/// an axiom reads a name as two kinds, which the engines read as one name (`joined_kinds`),
 /// every verdict is `Unknown`, saying so.
 pub fn check(ontology: &Ontology, budget: &Budget) -> Checked {
     check_naming(ontology, budget, &nameless)
@@ -191,7 +196,7 @@ fn naming_before(
             let mut unpolled = Poll::unstopped();
             left_out_by(
                 ontology,
-                nrese_owl::Diagnostic::is_fatal,
+                nrese_owl::Diagnostic::denies_model,
                 name,
                 &mut unpolled,
             )
@@ -202,6 +207,34 @@ fn naming_before(
         checked.verdict = Verdict::Unknown(why);
     }
     checked
+}
+
+/// Whether `d` is a restriction of OWL 2 DL the source breaks where the engines reason from a
+/// part of the source still, so that what they prove holds: of two definitions of a datatype
+/// they read one, and an axiom over a misplaced `owl:topDataProperty` not at all.
+pub(crate) fn aside(d: &nrese_owl::Diagnostic) -> bool {
+    d.denies_model() && matches!(d, nrese_owl::Diagnostic::GlobalRestriction { .. })
+}
+
+/// Takes the findings [`aside`] out of `ontology`, so that the engines start. That they find a
+/// model says nothing for the source then, for the reason returned, its terms as `at` has them.
+pub(crate) fn set_aside(ontology: &mut Ontology, at: &nrese_engine::Snapshot) -> Option<String> {
+    let mut unpolled = Poll::unstopped();
+    let why = left_out_by(ontology, aside, &naming(at), &mut unpolled).expect("never stops");
+    ontology.diagnostics.retain(|d| !aside(d));
+    why
+}
+
+/// [`set_aside`] for names of two kinds, which the engines then read as one: what they find may
+/// not hold for the source, for the reason returned.
+pub(crate) fn join_kinds(ontology: &mut Ontology, at: &nrese_engine::Snapshot) -> Option<String> {
+    let why = joined_kinds(ontology, &naming(at));
+    ontology.diagnostics.retain(|d| !d.joins_kinds());
+    why
+}
+
+fn naming(at: &nrese_engine::Snapshot) -> impl Fn(u64) -> String + '_ {
+    move |t| (at.decode(TermId::from_raw(t)).and_then(as_written)).unwrap_or_else(|| nameless(t))
 }
 
 /// Why no verdict of the engines on `ontology` speaks of the source, whatever the

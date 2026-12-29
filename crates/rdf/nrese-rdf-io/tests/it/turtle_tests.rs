@@ -7,6 +7,8 @@ use std::io::Read;
 use nrese_rdf::{Dataset, Quad};
 use nrese_rdf_io::{RdfFormat, RdfParseError, RdfParser, RdfSerializer};
 
+use super::api_tests::TempFile;
+
 fn parse(format: RdfFormat, text: &str) -> Result<Vec<Quad>, RdfParseError> {
     RdfParser::from_format(format)
         .for_slice(text.as_bytes())
@@ -14,7 +16,7 @@ fn parse(format: RdfFormat, text: &str) -> Result<Vec<Quad>, RdfParseError> {
 }
 
 /// A reader that gives one byte per call.
-struct Trickle<'a>(&'a [u8]);
+pub struct Trickle<'a>(pub &'a [u8]);
 
 impl Read for Trickle<'_> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
@@ -27,17 +29,6 @@ impl Read for Trickle<'_> {
             _ => Ok(0),
         }
     }
-}
-
-#[test]
-fn a_byte_order_mark_is_skipped_from_any_input() {
-    let text = "\u{FEFF}<http://e/s> <http://e/p> <http://e/o> .";
-    assert_eq!(parse(RdfFormat::Turtle, text).unwrap().len(), 1);
-    let read: Vec<Quad> = RdfParser::from_format(RdfFormat::Turtle)
-        .for_reader(Trickle(text.as_bytes()))
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(read.len(), 1);
 }
 
 #[test]
@@ -296,20 +287,15 @@ fn parallel_parsing_is_exact() {
             assert_eq!(canonical(quads), expected, "{format} in {parts} parts");
         }
         // The same through a file.
-        let path = std::env::temp_dir().join(format!(
-            "nrese-rdf-io-split-{}.{}",
-            std::process::id(),
-            format.file_extension()
-        ));
-        std::fs::write(&path, text).unwrap();
+        let file = TempFile::new(&format!("split.{}", format.file_extension()));
+        std::fs::write(&file.0, text).unwrap();
         for parts in [2, 5, 17] {
             let parsers = RdfParser::from_format(format)
-                .split_file_for_parallel_parsing(&path, parts)
+                .split_file_for_parallel_parsing(&file.0, parts)
                 .unwrap();
             let quads: BTreeSet<Quad> = parsers.into_iter().flatten().map(|q| q.unwrap()).collect();
             assert_eq!(canonical(quads), expected, "{format} file in {parts} parts");
         }
-        std::fs::remove_file(&path).unwrap();
     }
 }
 
@@ -503,6 +489,39 @@ fn an_error_inside_a_multi_line_token_has_a_position() {
         "<http://example.com/a> <http://example.com/p> <oops . }\n<http://example.com/c> .\n";
     let error = parse(RdfFormat::Turtle, text).unwrap_err();
     assert!(error.to_string().contains("line"), "{error}");
+}
+
+/// Recovering, a read error behind a refused term comes after the term's error, which tells what was
+/// read until there, and ends the document: in Turtle inside the statement, in RDF/XML inside the
+/// element.
+#[test]
+fn a_read_error_behind_a_refused_term_is_the_next_error() {
+    struct Breaks;
+    impl Read for Breaks {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("the disk is gone"))
+        }
+    }
+    let xml = r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:"><e:C r:about="bad iri"><e:p>1</e:p>"#;
+    for (format, text) in [
+        (RdfFormat::Turtle, "<urn:s> <urn:p> 1, <bad iri> ;"),
+        (RdfFormat::RdfXml, xml),
+    ] {
+        let mut read = RdfParser::from_format(format)
+            .recovering()
+            .for_reader(text.as_bytes().chain(Breaks));
+        match read.next() {
+            Some(Err(RdfParseError::Syntax(error))) => {
+                assert_eq!(error.statement().unwrap().lost, (2, true), "{format:?}");
+            }
+            other => panic!("{format:?}: {other:?}"),
+        }
+        assert!(
+            matches!(read.next(), Some(Err(RdfParseError::Io(_)))),
+            "{format:?}"
+        );
+        assert!(read.next().is_none(), "{format:?}");
+    }
 }
 
 /// A reader that gives at most `.1` bytes per call.

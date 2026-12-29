@@ -25,14 +25,6 @@ blocks on identical binaries.
         round the share of hypotheses at p <= 0.05 and <= 0.045 (the pending threshold), and over
         the joint splits the share of gates with a false loss: the family-wise error the design
         holds at 0.05.
-    gate-power.py designs SCREEN_DIR CONFIRM_DIR [--host NAME=DIR]... [--blocks1 3] [--splits 300]
-        the current rounds against a prespecified screen-then-confirm (stage 1: every case, few
-        blocks, one-sided at alpha1 0.1 or 0.2 uncorrected; stage 2: fresh blocks of the flagged
-        cases, Holm or BH at 0.05 over the flagged), with the primary family (a case's headline
-        time and its memory) gating or everything gating: per design the share of primary
-        hypotheses at 90 % power against 1, 2 and 5 % losses, the false blocks on the A/A splits
-        (SCREEN_DIR's splits the screen, CONFIRM_DIR's the confirmation) and the hours a gate
-        takes on each host.
     gate-power.py layout PASS.json... [--out layout.json]
         passes of one revision built in several layouts (release-gate.sh GATE_LAYOUTS, each pass's
         `binaries.layout`): per series, a one-way analysis of variance of the log pass medians by
@@ -239,7 +231,7 @@ def aa_splits(rounds: list[list[Path]], splits: int,
         readings: dict = {"resolution": {}, "blocking": set()}
         for case in planned:
             cand, base = rg.evidence(sides["cand"], case), rg.evidence(sides["base"], case)
-            row = rg.compare_case(cand, base, "base", checks.get(case, set()))
+            row = rg.compare_case(cand, base, "base", checks.get(case, set()), names=frozenset({"base"}))
             mine = [rg.hypothesis("base", case, dim) for dim in row.get("dimensions", {})]
             for dim, r in row.get("dimensions", {}).items():
                 h = rg.hypothesis("base", case, dim)
@@ -301,129 +293,6 @@ def aa(rounds: list[list[Path]], splits: int, seed: int) -> dict:
     return out
 
 
-# --- designs: the current rounds against a prespecified screen-then-confirm ------------------------
-
-def bh(pvalues: dict, alpha: float = 0.05) -> set:
-    """Benjamini-Hochberg's step-up set at false-discovery rate alpha."""
-    ordered = sorted(pvalues.items(), key=lambda kv: kv[1])
-    k = max((i + 1 for i, (_, p) in enumerate(ordered) if p <= alpha * (i + 1) / len(ordered)), default=0)
-    return {h for h, _ in ordered[:k]}
-
-
-def case_noise(paths: list[Path]) -> dict[str, dict]:
-    """Per case, from one binary's passes: the sd of the log headline metric and of the log process
-    peak between passes, the time a run takes, and its series' count."""
-    reports = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(paths)]
-    out: dict[str, dict] = {}
-    for rep in reports:
-        for r in rep.get("records", []):
-            e = out.setdefault(r["case"], {"metric": [], "peak": [], "seconds": [], "series": 0, "ok": True})
-            e["ok"] &= r.get("status") == "ok"
-            e["seconds"].append(r.get("case_s") or 0.0)
-            if isinstance(r.get("metric"), (int, float)) and r["metric"] > 0:
-                e["metric"].append(r["metric"])
-            if r.get("peak_mib"):
-                e["peak"].append(r["peak_mib"])
-            e["series"] = max(e["series"], len(r.get("samples") or {}))
-
-    def sd(values):
-        return st.stdev(math.log(v) for v in values) if len(values) >= 2 else None
-    return {c: {"time_sd": sd(e["metric"]), "memory_sd": sd(e["peak"]), "seconds": st.mean(e["seconds"]),
-                "series": e["series"], "ok": e["ok"]} for c, e in out.items()}
-
-
-def designs(rounds: list[list[Path]], splits: int, seed: int, hosts: dict[str, list[Path]],
-            big: dict[str, float], blocks1: int = 3, cap: int = 30, baselines: int = 2) -> dict:
-    """Each design's power (analytic, the primary hypotheses at the case's noise), its false blocks
-    (the A/A splits: round 1 the screen, round 2 the confirmation) and its host-hours.
-
-    current: rounds 1 and 2 (and 3), a loss when both show it and Holm over the whole family
-    (p = max(p1, p2) / 0.9 against alpha / m at Holm's first step). screen-then-confirm: stage 1
-    `blocks1` blocks of every case, one-sided at alpha1 with no correction; stage 2 fresh blocks of
-    the flagged cases only, Holm (or BH) at 0.05 over the flagged hypotheses of the gating family.
-    A case's stage-2 blocks: the fewest (at most `cap`) that give 90 % against a 2 % loss over both
-    stages, else a 5 % one, else none (unpowered); a case is rerun when a gating hypothesis of it is flagged (its other series ride along,
-    reported)."""
-    gs = gatestats_module()
-    from scipy import stats
-    noise = case_noise(rounds[-1])
-    timed = {c: e for c, e in noise.items() if e["ok"] and e["time_sd"] is not None}
-    m_primary = baselines * 2 * len(timed)
-    m_all = m_primary + baselines * sum(max(1, e["series"]) for e in timed.values())
-
-    def power1(n, sigma, loss, alpha):
-        if sigma is None or n < 2:
-            return 0.0
-        if sigma <= 0:
-            return 1.0
-        return float(stats.nct.sf(stats.t.ppf(1 - alpha, n - 1), n - 1, math.log1p(loss) * math.sqrt(n) / sigma))
-
-    def design(kind, alpha1=None, gate_all=False):
-        m = m_all if gate_all else m_primary
-        k_flag = max(1, round((alpha1 or 0) * m))  # hypotheses flagged under the null
-        rows, stage2 = [], {}
-        for c, e in timed.items():
-            # A case reruns when a gating hypothesis of it is flagged; with the primary family
-            # gating, a flag on another series opens an investigation, off the gate's clock.
-            h_case = baselines * (2 + max(1, e["series"])) if gate_all else baselines * 2
-            for sigma in (e["time_sd"], e["memory_sd"]):
-                if kind == "current":
-                    a = 0.05 * 0.9 / m
-                    p1 = lambda loss, s=sigma: power1(2, s, loss, a)  # noqa: E731
-                    p2 = lambda n, loss, s=sigma: power1(n, s, loss, a)  # noqa: E731
-                else:
-                    p1 = lambda loss, s=sigma: power1(blocks1, s, loss, alpha1)  # noqa: E731
-                    p2 = lambda n, loss, s=sigma: power1(n, s, loss, 0.05 / k_flag)  # noqa: E731
-                # Blocks only where they buy power: the fewest for 90 % at 2 %, else at 5 %, else
-                # none (the case unpowered: its noise is NOISY.md's to fix, not blocks' to buy).
-                n = next((n for loss in (0.02, 0.05) for n in range(2, cap + 1)
-                          if p1(loss) * p2(n, loss) >= 0.9), 0)
-                stage2[c] = max(stage2.get(c, 0), n)
-                rows.append({loss: p1(loss) * p2(stage2[c], loss) for loss in (0.01, 0.02, 0.05)})
-            screen = 0.045 if kind == "current" else alpha1
-            stage2[c] = (stage2[c], 1 - (1 - screen) ** h_case)
-        out = {"power >= 90 %": {f"{loss:.0%}": round(sum(r[loss] >= 0.9 for r in rows) / len(rows), 3)
-                                 for loss in (0.01, 0.02, 0.05)}, "hours": {}}
-        first = 2 if kind == "current" else blocks1
-        for host, paths in hosts.items():
-            seconds = {c: e["seconds"] for c, e in case_noise(paths).items()}
-            total = sum(6 * (first * seconds.get(c, 0) + p * n * seconds.get(c, 0)) for c, (n, p) in stage2.items())
-            declared = sum(6 * s for c, s in seconds.items() if c not in timed)  # status-only: block 1
-            out["hours"][host] = round((total + declared) / 3600, 1)
-        out["unpowered cases"] = sum(n == 0 for n, _ in stage2.values())
-        n_big = st.median(n for n, _ in stage2.values())
-        p_big = st.median(p for _, p in stage2.values())
-        out["hours"]["the big-memory host (est.)"] = round(sum(6 * s * (first + p_big * n_big) for s in big.values()) / 3600, 1)
-        return out
-
-    # Statistical rejections only: a series the readings block on blocks alike under every design
-    # (aa counts it, "family-wise false blocks").
-    per_round, primary, _ = aa_splits(rounds, splits, seed)
-    series = sorted(set.intersection(*(set(s) for s in per_round[0])))
-    prim = sorted(set.intersection(*(set(s) for s in primary[0])))
-
-    def false_blocks(alpha1, correct, gate_all):
-        hits = 0
-        for i in range(splits):
-            p1 = {**{h: per_round[0][i].get(h, 1.0) for h in series}, **{h: primary[0][i].get(h, 1.0) for h in prim}}
-            p2 = {**{h: per_round[1][i].get(h, 1.0) for h in series}, **{h: primary[1][i].get(h, 1.0) for h in prim}}
-            gating = set(series) | set(prim) if gate_all else set(prim)
-            flagged = {h: p2[h] for h in gating if p1[h] <= alpha1}
-            hits += bool(flagged and correct(flagged))
-        return round(hits / splits, 4)
-
-    out = {"m": {"primary": m_primary, "all": m_all}, "blocks1": blocks1, "cap": cap, "designs": {}}
-    out["designs"]["current (rounds, Holm over all)"] = {**design("current", gate_all=True),
-                                                         "false blocks (A/A)": "aa: family-wise false losses"}
-    for alpha1 in (0.1, 0.2):
-        for gate_all, label in ((False, "primary gates"), (True, "everything gates")):
-            d = design("two-stage", alpha1, gate_all)
-            d["false blocks (A/A)"] = {"Holm": false_blocks(alpha1, gs.holm, gate_all),
-                                       "BH": false_blocks(alpha1, bh, gate_all)}
-            out["designs"][f"screen alpha1 {alpha1}, {label}"] = d
-    return out
-
-
 def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -442,14 +311,6 @@ def main() -> int:
     s.add_argument("--blocks", type=int, default=2, help="blocks a round, a case without --measure's")
     s.add_argument("--measure", type=Path, help="blocks per case (benches/fast/measure.toml)")
     s.add_argument("--out", type=Path)
-    s = sub.add_parser("designs")
-    s.add_argument("rounds", type=Path, nargs=2, help="A/A passes: the screen's, then the confirmation's")
-    s.add_argument("--host", action="append", default=[], metavar="NAME=DIR", help="a host's passes, for its hours")
-    s.add_argument("--big-seconds", type=float, default=60.0, help="a run of each big case on the big-memory host (est.)")
-    s.add_argument("--blocks1", type=int, default=3)
-    s.add_argument("--splits", type=int, default=300)
-    s.add_argument("--seed", type=int, default=1)
-    s.add_argument("--out", type=Path)
     s = sub.add_parser("aa")
     s.add_argument("rounds", type=Path, nargs="+", help="one directory of A/A passes per round, in order")
     s.add_argument("--splits", type=int, default=300)
@@ -467,15 +328,6 @@ def main() -> int:
         print(json.dumps(layout_summary(rows), indent=1))
         if args.out:
             args.out.write_text(json.dumps(rows, indent=0), encoding="utf-8")
-        return 0
-    if args.command == "designs":
-        hosts = {k: sorted(Path(v).glob("pass-*.json")) for k, v in (h.split("=", 1) for h in args.host)}
-        big = {c: args.big_seconds for c in ("sparqloscope-dblp", "bsbm-explore-100m", "bsbm-bi-100m")}
-        out = designs([sorted(d.glob("pass-*.json")) for d in args.rounds], args.splits, args.seed, hosts, big,
-                      args.blocks1)
-        print(json.dumps(out, indent=1))
-        if args.out:
-            args.out.write_text(json.dumps(out, indent=1), encoding="utf-8")
         return 0
     if args.command == "aa":
         out = aa([sorted(d.glob("pass-*.json")) for d in args.rounds], args.splits, args.seed)

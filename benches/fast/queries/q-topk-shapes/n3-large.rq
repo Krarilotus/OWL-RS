@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT ?p WHERE { ?p e:tag ?t } ORDER BY DESC(?p) LIMIT 100

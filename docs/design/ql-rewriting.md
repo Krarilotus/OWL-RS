@@ -101,7 +101,8 @@ retry it. One view keeps at most 4 MiB of probe answers, each counted as its key
 and 48 bytes; an answer counted over 4 MiB on its own is not kept, any other that would
 pass the cap drops all of the view's answers first, and an answer not kept is asked again
 when a query needs it. Preparation, reporting and execution share the lifecycle in §1. Cancellation
-is checked at evaluator boundaries; schema scans and rewriting loops don't poll it.
+is checked at evaluator boundaries and at each step of the loops that rewrite a query; schema scans
+don't poll it.
 
 **The QL part of the TBox.** From every axiom, what OWL 2 QL can say (with three harmless
 generalisations):
@@ -118,6 +119,68 @@ generalisations):
   subset of the ontology, and the closure holds only entailed facts) but may miss answers
   that need an RL rule to fire on an anonymous individual. Such a miss is never silent:
   §7.
+
+**A blank node label on both sides of a path, a `VALUES` or a `BIND`** is one existential
+(SPARQL 1.1 Query's erratum query-17 lets a label be reused across property paths). The
+triples of the group connected with it are read as one basic graph pattern, before a triple
+term's parts are taken out; the others stay where they are, a text search and its options
+among them. A path from the label to itself, `*` or `?`, says nothing beside a triple that holds the
+label, and goes. In an `EXISTS` or on `MINUS`'s right side so do an alternative with such an arm,
+and one to an end nobody reads, whose copies nobody counts there: not under a `LIMIT`, an `OFFSET`
+or an aggregate, nor where anything in the `EXISTS` or on that side draws a value, for each copy
+does, nor in a query with a `SERVICE` that counts below. In three cases the label matches stored
+terms only, and the answer says so (§7): another path uses it, or a text search binds it, or could
+once values are put in; a `BIND` between draws a value that somebody reads, or the query has a
+`SERVICE` anywhere, whose call may be made for the solutions before a `BIND` (not one written as the
+vector search `nrv:search`; one whose variable only becomes that counts); or neither side can move
+across the `BIND`s between, which read a variable of the triples before them, and bind one of those
+after them or read it while it may be unbound. A `BIND` whose variable nobody reads, and whose
+expression holds no `EXISTS`, otherwise keeps nothing apart; it isn't left out, as an `EXISTS` that
+draws has values put into it. A variable is read where the query returns it or names it again, and
+by `COUNT(DISTINCT *)`, which names none; one that an expression with an `EXISTS` binds counts as
+read, for such an expression may call, search or fail by the values it is given. Passing over a
+`BIND` loses no call to an endpoint and no failure of one; a failure of the store's own vector
+search may go where its row isn't needed. Before a `BIND` that draws a value and counts as read, a
+path goes only beside a triple that stands before it too.
+
+**A text search in the pattern** stays in it, its options and lists with it. Whether a triple is part
+of one can change after the rewriting, when a `LATERAL` puts in what its left side binds, or an
+`EXISTS` that isn't joined what the solution outside binds. So where such a name stands in a triple
+of a search's vocabulary or of a list, nothing is concluded from the pattern's search: its triples
+and list cells stay, none of their variables counts as bound, and a blank node of theirs that
+another pattern uses matches stored terms only. In every other pattern what the search takes and
+binds is known. An option no search takes, a stored score say, is an ordinary triple in a pattern
+without a search, and read as a stored statement beside one, whatever a branch makes one with its
+subject. Where a branch makes a search's variable one with another term, that term is written into the
+search's triples too, and the variable gets its value after them, unless a name decides which triples are one
+search.
+
+**Which triples are one search** is what the query's text says, with the values put in: a call and the options
+written on its subject. A branch that makes two nodes one must not change that, and the values may not be known
+yet. So the triples of the searches keep the names they are written with, all in one pattern, and evaluation
+decides, as it does without the rewriting. What the branch makes one is held together beside the pattern by
+`sameTerm`, under a mark that no query can write (`search::hold`): a `sameTerm` of the query's own is asked as it
+stands. Once evaluation has read the searches, it writes one name for two that are held so, or the constant, in all
+they look up (`native/search.rs`), so nothing is compared pair by pair. All other triples get the branch's one name
+here. A constant is asked for in the search's own rows before they are joined to others.
+
+Beside a search, alternatives of a branch that share no name with the rest of it are asked for one solution: a
+branch's answers are taken once each, and as written they would be joined to all that the search finds.
+
+**A name that a search leaves empty** gets the value of the one it is held to, and the other way round
+(`Context::filled`, `native/search/names.rs`): an output it has no value for, what an option names, a list's node. Which
+place that is, only the evaluated search shows, since the call, the option and the word may all come from outside.
+
+**A value from outside an `EXISTS`** makes two names one node as well: where a branch holds a variable from outside to a
+constant, or to another such variable, the text has one node there with the value in it. An `EXISTS` is evaluated once
+and joined, so that text is never seen, and the query's text doesn't always show which solutions have a value. The
+solutions do, so evaluation decides (`Context::by_names`, `native/exists.rs`): where all of them have one, it writes the
+one name into the pattern, in a further `EXISTS` too, and joins the value, under each name that `owl:sameAs` gives the
+node. Where only some have one, those are tested apart. Testing apart evaluates what is inside twice, so it is done ten
+times in one another, for each such name of an `EXISTS` and in those inside it; further in a row may be missing, which
+the status says already (§7), since such a variable may be unbound.
+
+A score with a blank node is no search's anywhere, but a stored statement.
 
 **Tree witnesses** (Kikot et al.), per basic graph pattern: a connected set `tᵢ` of the
 pattern's existential variables (blank nodes, and variables nothing outside the pattern
@@ -162,8 +225,10 @@ their multiplicities, plus **one row per answer that only the rewriting finds**:
 `P ∪ (DISTINCT π_V(rewriting) FILTER NOT EXISTS P)`, `V` its non-existential variables.
 So queries without witnesses keep their bags exactly, and no answer is counted twice.
 `COUNT(*)` reads every variable of the solutions it counts, so none of them is existential
-for it; `COUNT(?x)` reads only `?x`. The union of the bag form leaves out the branch that is
-`P` as written: its rows are `P`'s, all filtered out again. A group none of whose
+for it; `COUNT(DISTINCT *)` reads the query's own, not a path's inner node; `COUNT(?x)` reads only
+`?x`. A `COUNT(*)` in the same group keeps its reading for the others too. The union of the bag
+form leaves out the branch that is `P` as written: its rows are `P`'s, all filtered out again. A
+group none of whose
 aggregates depends on how often a row comes (`MIN`, `MAX`, `SAMPLE`, the `DISTINCT` ones,
 none) reads a set: the plain union.
 
@@ -188,8 +253,9 @@ are neither counted nor asked again; both are sound. A question runs under the q
 options (cancellation, memory budget). The printer doesn't ask: its queries hold for any
 data. On NPD's data 9 of the 12 rewritten queries have their witness in the data and run
 as written (`benches/reasoning/queries/npd-stress/README.md`); the random cases of the
-differential test leave out 47 witnesses in 600 queries with every answer still the chase's
-(`rewritten_answers_are_the_certain_answers_of_random_ql_cases`; guard
+differential test leave out such witnesses too, with every answer still the chase's
+(`rewritten_answers_are_the_certain_answers_of_random_ql_cases`, 24 fixed cases of four
+queries by default and 150 in the nightly form; guard
 `witnesses_the_data_has_are_not_folded`).
 
 ## 4. Switching it on
@@ -238,8 +304,8 @@ Tree witnesses can be exponential in the query: k independent ones give 2^k bran
 - **One budget per query** (7 October). The 50,000 steps bound one pattern; a query of
   many patterns (unions, `EXISTS`, `MINUS`, each rewritten on its own) shares 200,000:
   each pattern takes at most what the query has left, and past it the rest run as
-  written, flagged (`the query's work`). Planning isn't cancellable, so without it a
-  query's rewriting time grew with its number of patterns (tests
+  written, flagged (`the query's work`). Without it a query's rewriting time grew with
+  its number of patterns (tests
   `a_query_has_one_work_budget_for_its_patterns`,
   `the_rewriting_paths_end_in_a_status_at_their_budgets`).
 - **Every path ends in a status.** Under a negation a bound reached makes the answers
@@ -262,9 +328,9 @@ Tree witnesses can be exponential in the query: k independent ones give 2^k bran
 - A differential test: random small QL ontologies, data and conjunctive queries; the
   store's answers (`owl2-ql` or `owl2-rl` closure plus rewriting, sets and bags) against
   certain answers computed by a separate bounded chase
-  (`nrese-store/tests/it/ql_rewriting_tests.rs`; 600 queries in the gate, 24,000 on two
-  more seeds on 5 October with 571 answers found only through the rewriting: no
-  difference).
+  (`nrese-store/tests/it/ql_rewriting_tests.rs`; 24 fixed cases of four queries by
+  default, 150 random ones in the nightly form, 24,000 queries on two more seeds on
+  5 October with 571 answers found only through the rewriting: no difference).
 - The W3C OWL 2 test cases of the QL profile under the Direct Semantics, query-shaped
   conclusions as `ASK` (`nrese-store/tests/w3c_owl2_ql`). With assessment off by
   default, 53 pass and 7 fail. With assessment on, 55 pass and 5 fail.
@@ -344,7 +410,9 @@ conservatively:
 **Per query:** `sound-only` when an atom reads an affected term, when a pattern reached a
 bound (§5), when a predicate or class is a variable, or when a pattern the rewriting doesn't
 enter (`SERVICE`, a property path, an aggregate's `EXISTS`) reads a term the rewriting
-would change or an affected term. Under a negation each of these is `unsound` instead
+would change or an affected term. So does an `EXISTS` with such a term over a variable that the
+solution outside may leave unbound (an `OPTIONAL`'s, a search's): it takes only stored terms for
+it. Under a negation each of these is `unsound` instead
 (§1). Each reason names the term and the hazard. Where several hazards or terms could be
 named, the reason takes the least by the text a reader is told of the term, then by the
 hazard's kind, never the first by the store's ids, so it is the same whatever order the
@@ -444,7 +512,7 @@ functional and inverse functional properties, keys, maximum cardinalities, same
 individuals), `allValuesFrom`, `hasValue` and `hasSelf` on the right, reflexive
 properties, recursive chains and class definitions (an RL rule through its own conclusion
 at another individual), a variable predicate or class, the schema vocabulary in a query,
-property paths over inferred properties, complex class assertions. NRESE's own status goes
+property paths over inferred properties, complex class assertions, a text search. NRESE's own status goes
 with a printed query (`# NRESE completeness: …` on the command line): where NRESE says
 `sound-only` (§7), the printed query gives the same answers and says the same. DL answers
 (the `owl2-dl` bounds) aren't printed.

@@ -63,7 +63,9 @@ impl StatementPattern {
         };
         let mut graphs: Vec<TermId> = match (access, self.contexts.is_empty()) {
             (None, true) => return vec![pattern(GraphSelector::Any)],
-            (Some(_), true) => view.named_graphs().chain([TermId::DEFAULT_GRAPH]).collect(),
+            (Some(access), true) => (view.allowed_named_graphs(access).into_iter())
+                .chain((access.patterns.default_graph).then_some(TermId::DEFAULT_GRAPH))
+                .collect(),
             (_, false) => self
                 .contexts
                 .iter()
@@ -75,11 +77,9 @@ impl StatementPattern {
                         GraphName::BlankNode(b) => view.lookup(b.as_ref().into()),
                     },
                 )
+                .filter(|&graph| access.is_none_or(|access| access.patterns.allows_id(view, graph)))
                 .collect(),
         };
-        if let Some(access) = access {
-            graphs.retain(|&graph| access.allows_id(view, graph));
-        }
         graphs.sort_unstable();
         graphs.dedup();
         graphs
@@ -151,6 +151,15 @@ impl RdfPayload {
 }
 
 impl StatementOp {
+    /// An add of `data` into `contexts`: [`StatementOp::Add`], or with `preserve_blank_nodes`
+    /// (`preserveNodeId`) [`StatementOp::AddAsWritten`].
+    pub fn add(data: RdfPayload, contexts: Vec<GraphName>, preserve_blank_nodes: bool) -> Self {
+        match preserve_blank_nodes {
+            true => Self::AddAsWritten { data, contexts },
+            false => Self::Add { data, contexts },
+        }
+    }
+
     /// An RDF4J transaction's `DELETE` of `data` ([`StatementOp::RemovePatterns`]): the
     /// payload is read once now, so one that isn't RDF is refused when it is sent (as
     /// RDF4J's server refuses it), and kept as it came for when it is applied.
@@ -225,7 +234,7 @@ fn remove_matching<T: nrese_sparql::UpdateTarget>(
                 if allowed.contains(&quad.graph) {
                     continue;
                 }
-                if !writable.allows_id(&view, quad.graph) {
+                if !writable.patterns.allows_id(&view, quad.graph) {
                     let graph = crate::mutation::command::graph_name(&*tx, quad.graph);
                     return requester.write.check(&graph);
                 }
@@ -245,6 +254,12 @@ fn remove_matching<T: nrese_sparql::UpdateTarget>(
 pub enum StatementOp {
     /// Adds the payload's statements, into `contexts` if any are given.
     Add {
+        data: RdfPayload,
+        contexts: Vec<GraphName>,
+    },
+    /// `Add` with the payload's blank-node labels as written (`preserveNodeId`): a label
+    /// names the store's node with that label, in this payload and any other.
+    AddAsWritten {
         data: RdfPayload,
         contexts: Vec<GraphName>,
     },
@@ -279,6 +294,7 @@ impl StatementOp {
         match self {
             // The body's length: a holder keeps it as its own allocation ([`Self::kept`]).
             Self::Add { data, contexts }
+            | Self::AddAsWritten { data, contexts }
             | Self::RemoveData { data, contexts }
             | Self::RemovePatterns { data, contexts, .. } => {
                 data.payload.len()
@@ -299,6 +315,7 @@ impl StatementOp {
     /// length, not the request's receive buffer that the body may be a slice of.
     fn kept(mut self) -> Self {
         if let Self::Add { data, .. }
+        | Self::AddAsWritten { data, .. }
         | Self::RemoveData { data, .. }
         | Self::RemovePatterns { data, .. } = &mut self
         {
@@ -444,8 +461,9 @@ pub(crate) fn apply_statements<T: nrese_sparql::UpdateTarget>(
         // (a known limit of v1.5); a private transaction's are its own. The pending
         // changes' growth is charged before it happens (D16-039).
         match op {
-            StatementOp::Add { data, contexts } => {
-                data.each_quad(contexts, BlankNodes::Fresh, |quad| {
+            StatementOp::Add { data, contexts } | StatementOp::AddAsWritten { data, contexts } => {
+                let preserve = matches!(op, StatementOp::AddAsWritten { .. });
+                data.each_quad(contexts, blank_nodes(preserve), |quad| {
                     check_write(requester, quad.graph_name)?;
                     tx.try_insert(quad)?;
                     Ok(())

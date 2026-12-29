@@ -321,18 +321,7 @@ impl Template {
     pub(crate) fn fill<'t>(&self, value: &impl Fn(&str) -> Option<&'t Term>) -> Literal {
         let mut text = String::with_capacity(self.filled_len(value));
         let _ = self.write(value, &mut text);
-        let literal = &self.literal;
-        match (literal.language(), literal.direction()) {
-            (Some(language), Some(direction)) => {
-                Literal::new_directional_language_tagged_literal_unchecked(
-                    text, language, direction,
-                )
-            }
-            (Some(language), None) => {
-                Literal::new_language_tagged_literal_unchecked(text, language)
-            }
-            (None, _) => Literal::new_typed_literal(text, literal.datatype().into_owned()),
-        }
+        self.literal.with_value(text)
     }
 }
 
@@ -349,6 +338,8 @@ pub(crate) enum Problem {
     /// The validation's resources stopped the query: the cancellation fired, or the envelope
     /// refused a charge; or the query would build a triple term nested past the limit, a
     /// refusal as a memory limit is. No verdict on the data: the whole validation stops with it.
+    /// Also a pattern past the size limit, for a validation that answers with a report
+    /// ([`Validator::taken`](crate::validate::Validator::taken)).
     Stopped(QueryEvaluationError),
     /// The check couldn't be evaluated: a failure of this constraint.
     Failed(String),
@@ -365,7 +356,8 @@ impl From<QueryEvaluationError> for Problem {
         match error {
             QueryEvaluationError::Cancelled
             | QueryEvaluationError::MemoryLimit(_)
-            | QueryEvaluationError::TermTooDeep(_) => Self::Stopped(error),
+            | QueryEvaluationError::TermTooDeep(_)
+            | QueryEvaluationError::Pattern(_) => Self::Stopped(error),
             other => Self::Failed(other.to_string()),
         }
     }

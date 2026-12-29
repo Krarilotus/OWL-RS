@@ -689,10 +689,7 @@ fn literals_a_change_reads_by_value_are_kept_only_once_its_commit_happens() {
         nrese_rdf::Quad::new(
             nrese_rdf::NamedNode::new_unchecked(q),
             nrese_rdf::NamedNode::new_unchecked("urn:test:k"),
-            nrese_rdf::Literal::new_typed_literal(
-                "8",
-                nrese_rdf::NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#integer"),
-            ),
+            nrese_rdf::Literal::new_typed_literal("8", nrese_rdf::vocab::xsd::INTEGER),
             nrese_rdf::GraphName::DefaultGraph,
         )
     };
@@ -1891,8 +1888,8 @@ fn a_merge_prepared_for_a_displaced_compilation_is_not_spliced_into_the_next() {
         committed
             .upper
             .expect("the commit's U1")
-            .proves_consistency(),
-        fresh.version.proves_consistency(),
+            .proves_consistency(&snapshot),
+        fresh.version.proves_consistency(&snapshot),
         "the verdict of U1 after the commit against U1 afresh"
     );
 }

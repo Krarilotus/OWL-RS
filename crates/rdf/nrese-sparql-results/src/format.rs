@@ -93,6 +93,20 @@ impl fmt::Display for QueryResultsFormat {
 mod tests {
     use super::*;
 
+    /// Spec ([`QueryResultsFormat::ALL`]): every format there is, once. A new one doesn't
+    /// compile here without an arm, nor its arm, `PLACES[4]`, without its place in the list.
+    #[test]
+    fn all_holds_every_format() {
+        const PLACES: [usize; QueryResultsFormat::ALL.len()] = [0, 1, 2, 3];
+        let place = |format| match format {
+            QueryResultsFormat::Xml => PLACES[0],
+            QueryResultsFormat::Json => PLACES[1],
+            QueryResultsFormat::Csv => PLACES[2],
+            QueryResultsFormat::Tsv => PLACES[3],
+        };
+        assert_eq!(QueryResultsFormat::ALL.map(place), PLACES);
+    }
+
     #[test]
     fn names_round_trip() {
         for format in QueryResultsFormat::ALL {

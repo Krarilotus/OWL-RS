@@ -6,7 +6,6 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 
 use crate::error::ApiError;
 use crate::http::admin_dataset;
-use crate::http::ai;
 use crate::http::console;
 use crate::http::graph_store;
 use crate::http::guard;
@@ -56,21 +55,6 @@ pub async fn operator_ui(
 ) -> Result<Html<&'static str>, ApiError> {
     guard::enforce_operator_read(&state, &authenticated).await?;
     Ok(operator_ui::page())
-}
-
-pub async fn ai_status(
-    authenticated: crate::auth::Authenticated,
-    State(state): State<AppState>,
-) -> Result<Response, ApiError> {
-    ai::status(authenticated, State(state)).await
-}
-
-pub async fn ai_query_suggestions(
-    authenticated: crate::auth::Authenticated,
-    State(state): State<AppState>,
-    Json(request): Json<crate::ai::QuerySuggestionRequest>,
-) -> Result<Response, ApiError> {
-    ai::query_suggestions(authenticated, State(state), Json(request)).await
 }
 
 pub async fn operator_capabilities(

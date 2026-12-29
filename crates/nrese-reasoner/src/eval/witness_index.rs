@@ -2,7 +2,7 @@
 
 use nrese_exec::{Budget, ChargedMap, ChargedVec, Reservation, memory::MemoryStopCause};
 
-use crate::ir::{Rule, Triple};
+use crate::ir::{Rule, RuleId, Triple};
 
 use super::{
     GroundProgram, Grounded, OperationStop, Poller, Source, Stopped, bind, guards_hold, pattern,
@@ -21,7 +21,9 @@ enum PairRule {
 
 impl PairRule {
     fn of(rule: &Rule) -> Option<Self> {
+        // A list axiom's rules, never a program's rule of such a name.
         match (rule.name.as_str(), rule.body.len()) {
+            _ if rule.source.is_some() => None,
             ("prp-adp", 2) => Some(Self::Properties),
             ("cax-adc", 2) => Some(Self::Classes),
             ("eq-diff2" | "eq-diff3", 1) => Some(Self::Individuals),
@@ -84,14 +86,14 @@ impl PairRule {
     }
 }
 
-type PairPattern<'p> = (&'p str, [Option<u64>; 2]);
+type PairPattern<'p> = (RuleId<'p>, [Option<u64>; 2]);
 
-/// The distinct schema projections per rule name and witness width, plus the old instances
+/// The distinct schema projections per rule and witness width, plus the old instances
 /// under each full key. Several instances can share a key and differ in bodies or guards.
 pub(crate) struct WitnessIndex<'p, 'm> {
     program: &'p GroundProgram,
-    projections: ChargedMap<(&'p str, usize), Projections<'p, 'm>, Reservation<&'m Budget>>,
-    heads: ChargedMap<(&'p str, Substitution<'p>), usize, Reservation<&'m Budget>>,
+    projections: ChargedMap<(RuleId<'p>, usize), Projections<'p, 'm>, Reservation<&'m Budget>>,
+    heads: ChargedMap<(RuleId<'p>, Substitution<'p>), usize, Reservation<&'m Budget>>,
     pairs: ChargedMap<PairPattern<'p>, usize, Reservation<&'m Budget>>,
     next: ChargedVec<usize, &'m Budget>,
 }
@@ -120,13 +122,13 @@ impl<'p, 'm> WitnessIndex<'p, 'm> {
             }
             #[cfg(test)]
             crate::witness::add(crate::witness::Site::OldWitnessInstance, 1);
-            let name = rule.name.as_str();
+            let id = rule.id();
             let substitution = grounded.substitution.as_slice();
             if let Some(pair) = PairRule::of(rule) {
                 let members = pair.members(PairRule::premises(rule, substitution));
                 let (head, _) = index
                     .pairs
-                    .get_or_insert_with((name, members), || NO_INSTANCE)
+                    .get_or_insert_with((id, members), || NO_INSTANCE)
                     .map_err(refused)?;
                 index
                     .next
@@ -136,7 +138,7 @@ impl<'p, 'm> WitnessIndex<'p, 'm> {
             }
             let (head, new_key) = index
                 .heads
-                .get_or_insert_with((name, substitution), || NO_INSTANCE)
+                .get_or_insert_with((id, substitution), || NO_INSTANCE)
                 .map_err(refused)?;
             index
                 .next
@@ -145,7 +147,7 @@ impl<'p, 'm> WitnessIndex<'p, 'm> {
             if new_key {
                 let (layouts, _) = index
                     .projections
-                    .get_or_insert_with((name, substitution.len()), || ChargedVec::new(memory))
+                    .get_or_insert_with((id, substitution.len()), || ChargedVec::new(memory))
                     .map_err(refused)?;
                 let known = poll.counted(layouts.iter()).any(|layout| {
                     layout
@@ -171,15 +173,15 @@ impl<'p, 'm> WitnessIndex<'p, 'm> {
         bindings: &[Option<u64>],
         poll: &Poller<'_>,
     ) -> Result<bool, Stopped> {
-        let name = rule.name.as_str();
+        let id = rule.id();
         if let Some(pair) = PairRule::of(rule) {
             let [left, right] = PairRule::premises(rule, bindings);
             let ([Some(s), Some(p), Some(o)], [Some(t), Some(q), Some(u)]) = (left, right) else {
                 return Ok(false);
             };
-            return self.contains_pair(source, name, pair, [[s, p, o], [t, q, u]], poll);
+            return self.contains_pair(source, id, pair, [[s, p, o], [t, q, u]], poll);
         }
-        let Some(layouts) = self.projections.get(&(name, bindings.len())) else {
+        let Some(layouts) = self.projections.get(&(id, bindings.len())) else {
             return Ok(false);
         };
         let mut scratch = [None; u8::MAX as usize + 1];
@@ -190,7 +192,7 @@ impl<'p, 'm> WitnessIndex<'p, 'm> {
             }
             let mut candidate = self
                 .heads
-                .get(&(name, &*projected))
+                .get(&(id, &*projected))
                 .copied()
                 .unwrap_or(NO_INSTANCE);
             'instances: while candidate != NO_INSTANCE {
@@ -221,7 +223,7 @@ impl<'p, 'm> WitnessIndex<'p, 'm> {
     fn contains_pair<S: Source + ?Sized>(
         &self,
         source: &S,
-        kind: &str,
+        id: RuleId<'_>,
         pair: PairRule,
         premises: [Triple; 2],
         poll: &Poller<'_>,
@@ -230,7 +232,7 @@ impl<'p, 'm> WitnessIndex<'p, 'm> {
         for members in [[a, b], [None, a], [None, b], [None, None]] {
             let mut candidate = self
                 .pairs
-                .get(&(kind, members))
+                .get(&(id, members))
                 .copied()
                 .unwrap_or(NO_INSTANCE);
             while candidate != NO_INSTANCE {

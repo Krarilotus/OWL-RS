@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT ?u (COUNT(*) AS ?n) WHERE { ?p e:author ?u } GROUP BY ?u ORDER BY DESC(?n) ?u LIMIT 20

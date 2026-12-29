@@ -26,9 +26,15 @@ pub enum QueryEvaluationError {
     /// queries had left ([`BudgetExceeded::shared`](nrese_exec::BudgetExceeded)).
     #[error(transparent)]
     MemoryLimit(#[from] nrese_exec::BudgetExceeded),
-    /// A `SERVICE` call failed.
+    /// A `SERVICE` call failed at its endpoint: not reached, or no answer that can be used.
     #[error("SERVICE call failed: {0}")]
     Service(Box<dyn Error + Send + Sync>),
+    /// The endpoint of a `SERVICE` call didn't answer in the time a call may take.
+    #[error("SERVICE call failed: {0}")]
+    ServiceTimedOut(Box<dyn Error + Send + Sync>),
+    /// A `SERVICE` call this query can't or may not make, or with more rows than it may take.
+    #[error("SERVICE call failed: {0}")]
+    ServiceRefused(Box<dyn Error + Send + Sync>),
     /// The query uses something the evaluator doesn't implement.
     #[error("not supported: {0}")]
     Unsupported(String),
@@ -58,6 +64,18 @@ pub enum QueryEvaluationError {
     /// of an update applied.
     #[error(transparent)]
     TermTooDeep(#[from] nrese_rdf::TermTooDeep),
+    /// A regular expression the request needs is past a limit. The request is refused whole: no
+    /// answer, nothing of an update applied.
+    #[error("the pattern of a REGEX or REPLACE {0}")]
+    Pattern(crate::value::PatternLimit),
+}
+
+impl QueryEvaluationError {
+    /// Whether a `SERVICE` call failed, by whosever fault: what `SERVICE SILENT` ignores.
+    pub fn is_service_failure(&self) -> bool {
+        use QueryEvaluationError::{Service, ServiceRefused, ServiceTimedOut};
+        matches!(self, Service(_) | ServiceTimedOut(_) | ServiceRefused(_))
+    }
 }
 
 impl From<nrese_engine::SearchRefused> for QueryEvaluationError {
@@ -67,6 +85,36 @@ impl From<nrese_engine::SearchRefused> for QueryEvaluationError {
         match refused {
             nrese_engine::SearchRefused::Memory(exceeded) => Self::MemoryLimit(exceeded),
             nrese_engine::SearchRefused::Private => Self::Unexpected(refused.to_string()),
+        }
+    }
+}
+
+/// What a request would build past a limit of this engine.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Refused {
+    /// A triple term past the ceiling.
+    TermTooDeep(nrese_rdf::TermTooDeep),
+    /// A pattern past one of its limits.
+    Pattern(crate::value::PatternLimit),
+    /// The memory a pattern needs.
+    Memory(nrese_exec::BudgetExceeded),
+    /// Nothing: the request was stopped before a pattern it needs, so values are missing.
+    Stopped,
+}
+
+impl From<nrese_rdf::TermTooDeep> for Refused {
+    fn from(refused: nrese_rdf::TermTooDeep) -> Self {
+        Self::TermTooDeep(refused)
+    }
+}
+
+impl From<Refused> for QueryEvaluationError {
+    fn from(refused: Refused) -> Self {
+        match refused {
+            Refused::TermTooDeep(refused) => Self::TermTooDeep(refused),
+            Refused::Pattern(limit) => Self::Pattern(limit),
+            Refused::Memory(refused) => Self::MemoryLimit(refused),
+            Refused::Stopped => Self::Cancelled,
         }
     }
 }

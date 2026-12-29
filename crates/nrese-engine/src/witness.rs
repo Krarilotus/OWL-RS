@@ -33,10 +33,6 @@ pub enum Site {
     /// its sorts are [`Site::SortWork`], a union's moves the kernel's own counter,
     /// `nrese_exec::classes::witness`).
     ClassFinish,
-    /// Merge cursors read outside a merge step. The remaining-entries hint
-    /// (`SignedMerge::remaining`) read every cursor until REAS-3a; it now keeps
-    /// its count as the cursors advance and reads none, so nothing counts here.
-    CursorReads,
     /// A class build's sort work: each comparison of a run's sort and each identity a merge
     /// of sorted runs moves (`Classes::of_with`).
     SortWork,
@@ -51,6 +47,9 @@ pub enum Site {
     PointReads,
     /// Acquisitions of the dictionary's read lock in [`crate::Dictionary::components`].
     DictionaryComponents,
+    /// Rows a column read decodes, and rows its merge of two stacks writes
+    /// (`Snapshot::scan_columns_in`).
+    ColumnRows,
 }
 
 thread_local! {

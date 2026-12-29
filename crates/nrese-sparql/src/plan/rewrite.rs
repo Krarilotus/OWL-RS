@@ -34,16 +34,19 @@ pub fn rewrite_changes_at(node: &GraphPattern) -> bool {
     }
 }
 
-/// Whether [`eager_aggregation_where`] can change a pattern with this node in it: where
-/// [`rewrite_changes_at`] says so (it lowers the same way), or at a group with keys and
-/// aggregates over a basic graph pattern of two or more triples, the join
-/// [`Plan::eager_aggregation_where`] splits (a group over a join is already the former).
+/// Whether [`eager_aggregation_where`] can change a pattern with this node in it, one that
+/// [`rewrite`] has been over (what lowering changes is changed then): at a group with keys and
+/// aggregates over a join, or over a basic graph pattern of two or more triples, which
+/// [`Plan::eager_aggregation_where`] splits.
 pub fn eager_aggregation_changes_at(node: &GraphPattern) -> bool {
-    rewrite_changes_at(node)
-        || matches!(node, GraphPattern::Group { inner, variables, aggregates }
-            if !variables.is_empty()
-                && !aggregates.is_empty()
-                && matches!(&**inner, GraphPattern::Bgp { patterns } if patterns.len() > 1))
+    matches!(node, GraphPattern::Group { inner, variables, aggregates }
+    if !variables.is_empty()
+        && !aggregates.is_empty()
+        && match &**inner {
+            GraphPattern::Join { .. } => true,
+            GraphPattern::Bgp { patterns } => patterns.len() > 1,
+            _ => false,
+        })
 }
 
 impl Plan {

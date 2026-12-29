@@ -209,3 +209,27 @@ async fn a_stop_ends_at_its_deadline_when_the_store_does_not_close_in_time() -> 
     assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }
+
+/// Spec (`Catalog::open`; `docs/ops/server-setup.md`, data directories): a server whose folder of
+/// repositories can't be listed (here a file lies in its place) doesn't start, and says which
+/// folder and why.
+#[test]
+fn a_server_that_cant_list_its_repositories_doesnt_start_and_names_the_folder() -> Outcome {
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("repositories");
+    std::fs::write(&folder, b"not a folder")?;
+    let store = nrese_store::StoreService::new(nrese_store::StoreConfig::on_disk(dir.path()))?;
+    let started = nrese_server::AppState::try_new(
+        store,
+        nrese_reasoner::ReasonerService::new(nrese_reasoner::ReasonerConfig::default()),
+        nrese_server::policy::PolicyConfig::default(),
+        nrese_server::ai::AiSuggestionService::disabled(),
+        nrese_server::DeploymentPosture::OpenWorkbench,
+    );
+    let Err(error) = started else {
+        panic!("a server that can't list {} started", folder.display());
+    };
+    let told = format!("{error:#}");
+    assert!(told.contains(&folder.display().to_string()), "{told}");
+    Ok(())
+}

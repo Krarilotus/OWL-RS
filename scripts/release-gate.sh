@@ -180,6 +180,9 @@ worktree() {  # REV [DIR [built]]: a clean worktree of the revision, made once, 
 layout_bin() { bin_of "$1" "${2:-1}"; }
 verified() { build_verified "$1" "$2"; }
 LAYOUTS=${GATE_LAYOUTS:-1}
+# The link orders this gate builds: a paired look's, drawn at planning (GATE_ORDERS, release_gate.py paired), with
+# the plain one the others are copied from; else 1 to LAYOUTS.
+if [ -n "${GATE_ORDERS:-}" ]; then ORDERS="1 $GATE_ORDERS"; else ORDERS=$(seq 1 "$LAYOUTS"); fi
 
 # The environment of a fast.py run on HARNESS's tree: native, the gate's data, nothing
 # written into the tree (the compact records go to the gate).
@@ -286,14 +289,14 @@ build)
   unset CARGO_ENCODED_RUSTFLAGS  # it would take precedence over RUSTFLAGS
   # Each layout's build by its identity: one there from before counts, the others are built.
   todo=()
-  for L in $(seq 1 "$LAYOUTS"); do
+  for L in $ORDERS; do
     lbin=$(identity_dir "$at" "$L")
     if build_verified "$lbin" "$rev"; then point "$rev" "$lbin" "$L"; else todo+=("$L"); fi
   done
   bin=$(identity_dir "$at" 1)
   if [ ${#todo[@]} -eq 0 ]; then
     cp "$bin/BUILD.txt" "$OUT/build-$(short "$rev").txt"
-    log "build $rev: verified binaries of its identity there from before ($bin, $LAYOUTS layouts)"; exit 0
+    log "build $rev: verified binaries of its identity there from before ($bin, layouts $(echo $ORDERS))"; exit 0
   fi
   # The source and build trees are this gate's own; the build is published under its identity.
   mkdir -p "$SPACE/build" && src=$(worktree "$at" "$SPACE/build" built) || exit 2
@@ -679,6 +682,11 @@ print(v if v in ("quiet", "disturbed", "unwatched") else "")' "$OUT/passes/quiet
         # The attempt's run, whole: a new one, or one a crash interrupted (resumed, not counted
         # again): what an interrupted run left goes aside first.
         aside interrupted
+        # A paired look has one attempt, marked spent on this host before its first reading: a killed
+        # block isn't resumed, here or by another attempt of the job (suitekit/paired.py spend()).
+        if [ -n "${GATE_PAIRED:-}" ]; then
+          py benches/fast/release_gate.py paired-spend "$GATE" "$OUT" "$n" || { log "block $n: not run: the paired look is spent"; exit 1; }
+        fi
         set_state "$attempt" running
         attempt
         # The cases' failures are data, the report's to judge; a block without all its reports isn't.
@@ -694,6 +702,10 @@ p = sys.argv[1]; v = json.load(open(p)); v["repeat"] = True; json.dump(v, open(p
         ;;
       ran)
         found=$(verdict)
+        # Nor is a disturbed block run again: the slower tree runs longer, so it is likelier to be disturbed.
+        if [ -n "${GATE_PAIRED:-}" ] && [ "$found" != quiet ]; then
+          log "block $n: ${found:-no verdict}: the paired look is spent"; exit 1
+        fi
         if [ -z "$found" ] || [ "$(complete)" != "$per" ]; then
           log "block $n: attempt $attempt has no recorded verdict or not all its reports: run again (the same attempt)"
           stage=running
@@ -812,14 +824,8 @@ w3c)
     || { log "w3c: the earlier result $OUT/w3c.json can't be removed: no run"; exit 1; }
   mkdir -p "$OUT/w3c"
   bash scripts/fetch-w3c-tests.sh > "$OUT/w3c/fetch.log" 2>&1 || { tail -20 "$OUT/w3c/fetch.log"; exit 1; }
-  # The OWL 2 test cases (the DL suites' data), pinned.
-  f=.cache/owl-test/all.rdf sum=5383f1ddf4cf2f03703a2f886f41d4e5bc375633a1cfa94a03254fd89330f8bb
-  mkdir -p .cache/owl-test
-  if ! echo "$sum  $f" | sha256sum -c --quiet - 2>/dev/null; then
-    curl -sSfL -o "$f.partial" https://www.w3.org/2009/11/owl-test/all.rdf && echo "$sum  $f.partial" | sha256sum -c --quiet - \
-      && mv "$f.partial" "$f" || { log "the OWL 2 test cases don't match their pin"; exit 1; }
-  fi
-  export NRESE_W3C_OWL_TESTS=$PWD/$f
+  # The OWL 2 test cases (the DL suites' data), which the fetch checks against their pin.
+  export NRESE_W3C_OWL_TESTS=$PWD/.cache/owl-test/all.rdf
   # The kits w3c-expected.toml declares, each launched and its outcome recorded by the checker
   # (release_gate.py w3c --run), with the receipt that binds them to this checkout's tree and build
   # identity (scripts/lib/gate-key.sh). A kit that didn't run whole, or a count short of its
@@ -858,8 +864,8 @@ verdict)
   # candidate's tree's (release_gate.py verdict); a directory without its result, or a checks'
   # directory with more than one of a kind (a rerun beside the first), is refused, never one taken.
   # The earlier verdict goes first: a step stopped at any point leaves none, never an earlier PASSED.
-  { rm -f "$OUT/verdict.md" && [ ! -e "$OUT/verdict.md" ]; } \
-    || { echo "release-gate.sh verdict: the earlier $OUT/verdict.md can't be removed: no verdict" >&2; exit 2; }
+  { rm -f "$OUT/verdict.md" "$OUT/verdict.json" && [ ! -e "$OUT/verdict.md" ] && [ ! -e "$OUT/verdict.json" ]; } \
+    || { echo "release-gate.sh verdict: the earlier $OUT/verdict.md or .json can't be removed: no verdict" >&2; exit 2; }
   shift
   cd "$launch" || exit 2
   [ $# -ge 3 ] || { echo "usage: release-gate.sh verdict CAND TIMED_DIR... CHECKS_DIR" >&2; exit 2; }
@@ -880,7 +886,7 @@ verdict)
   }
   w3c=$(one w3c.json "$1") && guards=$(one guards.json "$1") || exit 2
   py "$CODE/benches/fast/release_gate.py" verdict --checkout "$launch" --candidate "$candidate" "${args[@]}" \
-    --w3c "$w3c" --guards "$guards" ${GATE_FULL_CORRECTNESS:+--full-correctness} --out "$OUT/verdict.md"
+    --w3c "$w3c" --guards "$guards" ${GATE_FULL_CORRECTNESS:+--full-correctness} --out "$OUT/verdict.md" --json "$OUT/verdict.json"
   ;;
 
 pack)
@@ -945,10 +951,40 @@ plan-blocks)
   ;;
 
 begin)
+  # A paired look that was spent on this host stops here, before anything is written: what its own run left in $OUT
+  # stands. One interrupted before its first reading starts again, on the orders it was planned with.
+  if [ -n "${GATE_PAIRED:-}" ]; then
+    py benches/fast/release_gate.py paired-spend "$GATE" "$OUT" 0 || { log "begin: not run: the paired look is spent"; exit 1; }
+  fi
   # A timed part's run (its first step; release_gate.py jobs): its attempt, recorded in $OUT before
   # anything else. Its report carries it and the verdict takes only the newest attempt's report, so a
   # report an earlier run of the part left in $OUT is refused, never taken for this run's (D16-490).
   py benches/fast/release_gate.py attempt timed "$OUT" > /dev/null || { log "begin: no attempt record: no run"; exit 1; }
+  if [ -n "${GATE_PAIRED:-}" ]; then
+    printf '%s\n' "$GATE_PAIRED" > "$OUT/paired.json" || exit 2
+    echo "$(date '+%F %T') ${FLEET_JOB:-by hand}" >> "$GATE/paired-starts.txt" && cp "$GATE/paired-starts.txt" "$OUT/"
+  fi
+  ;;
+
+paired-ready)
+  # A paired look's trees print the settings they run with, each case's own arguments given, before
+  # anything is read or timed; trees that differ are refused here, and the look isn't spent. A tree
+  # that prints none runs, its settings said to be not checked.
+  harness=$(git rev-parse "$2") || exit 2
+  shift 2
+  tree=$(worktree "$harness") || exit 2
+  sides=()
+  for spec in "$@"; do
+    rev=$(git rev-parse "${spec#*=}") || exit 2
+    bin=$(bin_of "$rev")
+    build_verified "$bin" "$rev" || { log "paired-ready: no verified build of $rev"; exit 2; }
+    sides+=(--side "${spec%%=*}:$bin:$rev")
+  done
+  fast_env
+  (cd "$tree" && py benches/fast/fast.py settings --cases "$(planned)" "${sides[@]}" --out "$OUT/settings.json") \
+    > "$OUT/settings.log" 2>&1 || { log "paired-ready: the settings weren't read ($OUT/settings.log)"; exit 2; }
+  said=$(cd "$tree" && py benches/fast/release_gate.py paired-ready "$OUT" 2>&1) || { log "paired-ready: $said"; exit 1; }
+  log "paired-ready: $said"
   ;;
 
 plan-cases)

@@ -575,7 +575,7 @@ fn shape_bytes(shape: &Shape) -> usize {
             }
         }
     }
-    2 * size_of::<usize>() + size_of::<Shape>() + shape.crs.capacity() + geometry(&shape.geometry)
+    2 * size_of::<usize>() + size_of::<Shape>() + shape.names() + geometry(&shape.geometry)
 }
 
 /// What parsing a literal of `text` bytes may allocate, reserved before it parses: its
@@ -1881,7 +1881,10 @@ mod tests {
         let mut tx = engine.transaction();
         for (i, graph) in graphs.iter().enumerate() {
             let (property, datatype, text) = literal(i);
-            let text = Literal::new_typed_literal(text, node(format!("{GEO}{datatype}")));
+            let text = Literal::new_typed_literal(
+                text,
+                nrese_rdf::Datatype::new(node(format!("{GEO}{datatype}"))).unwrap(),
+            );
             let geometry = node(format!("urn:g{i}"));
             let quads = [
                 Quad::new(
@@ -1925,7 +1928,7 @@ mod tests {
                 Expression::Variable(Variable::new_unchecked("w")),
                 Expression::Literal(Literal::new_typed_literal(
                     box_,
-                    node(format!("{GEO}wktLiteral")),
+                    nrese_rdf::vocab::geosparql::WKT_LITERAL,
                 )),
             ],
         )
@@ -2496,7 +2499,8 @@ mod tests {
         };
         let engine = Engine::new(config).unwrap();
         let mut tx = engine.transaction();
-        let wkt = |text: &str| Literal::new_typed_literal(text, node(format!("{GEO}wktLiteral")));
+        let wkt =
+            |text: &str| Literal::new_typed_literal(text, nrese_rdf::vocab::geosparql::WKT_LITERAL);
         let region = "POLYGON((-1 -1, 1 -1, 1 1, -1 1, -1 -1))";
         for (subject, text) in [("urn:g", "POINT(0 0)"), ("urn:region", region)] {
             let quad = Quad::new(

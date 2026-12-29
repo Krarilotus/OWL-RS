@@ -4,10 +4,10 @@
 //! an id (regular expressions, bounds, language ranges) are prepared here, once.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use nrese_engine::TermId;
-use nrese_sparql::value::Value;
-use regex::Regex;
+use nrese_sparql::value::{Matcher, Patterns, Value};
 
 /// The namespace of the SHACL vocabulary.
 pub const SH: &str = "http://www.w3.org/ns/shacl#";
@@ -22,8 +22,12 @@ pub struct Shapes {
     /// The `sh:entailment` values of the shapes graph (SHACL §1.5): regimes the data must be
     /// validated under. None is supported, so each is a failure of every validation.
     pub(crate) entailments: Vec<TermId>,
+    /// [`Self::has_active_obligations`], found while the shapes are compiled.
+    pub(crate) active_obligations: bool,
     /// A cycle reachable from an active target through active shape references.
     pub(crate) has_cycles: bool,
+    /// What its patterns are of: other shapes of the request share them.
+    pub(crate) patterns: Arc<Patterns>,
 }
 
 impl Shapes {
@@ -36,10 +40,12 @@ impl Shapes {
         self.shapes.is_empty()
     }
 
-    /// Whether validating against these shapes can report nothing at all: no shape, and no
-    /// `sh:entailment`, which is a failure of every validation even without shapes.
-    pub fn is_vacuous(&self) -> bool {
-        self.shapes.is_empty() && self.entailments.is_empty()
+    /// Whether validating against these shapes checks anything: an active shape with a
+    /// target, where every validation starts (SHACL §2.1), or an `sh:entailment`, a failure
+    /// of every validation. Deactivated shapes and shapes without a target don't count: they
+    /// are reached only from these.
+    pub fn has_active_obligations(&self) -> bool {
+        self.active_obligations
     }
 
     /// Whether any shape, nested ones included, has a SHACL-SPARQL constraint (`sh:sparql`
@@ -58,9 +64,7 @@ impl Shapes {
 
     /// The shapes validation starts from: active ones with a target.
     pub(crate) fn targeted(&self) -> impl Iterator<Item = ShapeRef> + '_ {
-        (0..self.shapes.len()).filter(|&shape| {
-            !self.shapes[shape].deactivated && !self.shapes[shape].targets.is_empty()
-        })
+        (0..self.shapes.len()).filter(|&shape| self.shapes[shape].is_targeted())
     }
 
     /// The shape compiled from `node`, if it is one.
@@ -84,6 +88,13 @@ pub(crate) struct Shape {
     /// The `sh:message` literals.
     pub(crate) messages: Vec<TermId>,
     pub(crate) deactivated: bool,
+}
+
+impl Shape {
+    /// Whether validation starts from it: active, with a target.
+    pub(crate) fn is_targeted(&self) -> bool {
+        !self.deactivated && !self.targets.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -144,15 +155,15 @@ pub(crate) enum Logical {
 #[derive(Debug)]
 pub(crate) enum Constraint {
     Class(TermId),
-    /// The datatype's IRI.
-    Datatype(String),
+    /// The datatype's IRI, and which of the datatype map's it is, looked up once for the shape.
+    Datatype(String, Option<nrese_xsd::owl::Datatype>),
     NodeKind(NodeKind),
     MinCount(u64),
     MaxCount(u64),
     Range(Bound, Value),
     MinLength(u64),
     MaxLength(u64),
-    Pattern(Regex),
+    Pattern(Matcher),
     /// Language ranges, for `langMatches`.
     LanguageIn(Vec<String>),
     UniqueLang,
@@ -213,6 +224,14 @@ impl NestedConstraint {
         }
     }
 
+    /// The shapes that stand below this one: a qualified shape's siblings stand elsewhere.
+    pub(crate) fn below(&self) -> &[ShapeRef] {
+        match self.kind {
+            Nesting::Qualified { .. } => &self.shapes[..1],
+            _ => &self.shapes,
+        }
+    }
+
     /// References in validation order: the primary qualified shape before its siblings.
     pub(crate) fn references(&self) -> impl Iterator<Item = ShapeRef> + '_ {
         self.shapes.iter().copied()
@@ -260,13 +279,22 @@ pub(crate) struct SparqlCheck {
     /// An ASK validator: run per value node, with `$value`; a value fails when it answers
     /// false. Otherwise a SELECT: each solution is a result.
     pub(crate) ask: bool,
-    /// The component's parameters: the variable each is pre-bound as, and the shape's values
-    /// for it. The component constrains the shape once per combination of these values
-    /// (SHACL §6.2), each run in turn ([`SparqlCheck::each_combination`]); they aren't
-    /// multiplied out, which would grow as a power of the shapes graph.
-    pub(crate) parameters: Vec<(nrese_rdf::Variable, Vec<TermId>)>,
+    /// The component's parameters the shape has values for. The component constrains the
+    /// shape once per combination of these values (SHACL §6.2), each run in turn
+    /// ([`SparqlCheck::each_combination`]); they aren't multiplied out, which would grow as a
+    /// power of the shapes graph.
+    pub(crate) parameters: Vec<Parameter>,
     /// The `sh:message`s of the constraint or validator (else the component's).
     pub(crate) messages: Vec<Message>,
+}
+
+/// A constraint component's parameter as a shape uses it: its predicate, the variable it is
+/// pre-bound as, and the shape's values for it.
+#[derive(Debug)]
+pub(crate) struct Parameter {
+    pub(crate) predicate: TermId,
+    pub(crate) variable: nrese_rdf::Variable,
+    pub(crate) values: Vec<TermId>,
 }
 
 /// An `sh:message` of a SPARQL check: its literal, and its template where it has blocks to
@@ -294,14 +322,14 @@ impl SparqlCheck {
         &self,
         mut each: impl FnMut(&[(nrese_rdf::Variable, TermId)]) -> std::ops::ControlFlow<()>,
     ) {
-        if self.parameters.iter().any(|(_, values)| values.is_empty()) {
+        if self.parameters.iter().any(|p| p.values.is_empty()) {
             return;
         }
         let mut at = vec![0; self.parameters.len()];
         let mut chosen: Vec<(nrese_rdf::Variable, TermId)> = self
             .parameters
             .iter()
-            .map(|(variable, values)| (variable.clone(), values[0]))
+            .map(|p| (p.variable.clone(), p.values[0]))
             .collect();
         loop {
             if each(&chosen).is_break() {
@@ -315,7 +343,7 @@ impl SparqlCheck {
                     return;
                 }
                 parameter -= 1;
-                let values = &self.parameters[parameter].1;
+                let values = &self.parameters[parameter].values;
                 at[parameter] += 1;
                 if at[parameter] < values.len() {
                     chosen[parameter].1 = values[at[parameter]];
@@ -325,6 +353,28 @@ impl SparqlCheck {
                 chosen[parameter].1 = values[0];
             }
         }
+    }
+
+    /// The constraint a combination of [`SparqlCheck::each_combination`] is, as compilations
+    /// of the shapes compare it: each parameter's predicate with its value, sorted, so the
+    /// order the parameters are declared in is not part of it, the parameters a shape has
+    /// values for are.
+    /// `resources` are checked around the sort.
+    pub(crate) fn constraint(
+        &self,
+        chosen: &[(nrese_rdf::Variable, TermId)],
+        resources: &nrese_sparql::Resources,
+    ) -> Result<Box<[(TermId, TermId)]>, nrese_sparql::QueryEvaluationError> {
+        let mut pairs: Box<[(TermId, TermId)]> = self
+            .parameters
+            .iter()
+            .zip(chosen)
+            .map(|(parameter, (_, value))| (parameter.predicate, *value))
+            .collect();
+        resources.check()?;
+        pairs.sort_unstable();
+        resources.check()?;
+        Ok(pairs)
     }
 }
 

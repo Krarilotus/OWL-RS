@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT ?p ?u ?t WHERE { ?p e:author ?u OPTIONAL { ?p e:title ?t } } LIMIT 10

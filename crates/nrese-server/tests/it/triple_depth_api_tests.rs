@@ -209,16 +209,27 @@ async fn a_query_building_a_term_past_the_limit_is_a_bad_request_naming_it() -> 
 }
 
 /// A filter that would build a term one level past the limit refuses the query whole even
-/// where another disjunct already decides the filter, and whether or not the store holds
-/// the term's subject: `TRIPLE()`'s subject here is an IRI the store doesn't hold.
+/// where another disjunct, or another conjunct under a `!`, already decides the filter, and
+/// whether or not the store holds the term's subject: `TRIPLE()`'s subject here is an IRI the
+/// store doesn't hold.
 #[tokio::test]
 async fn a_build_past_the_limit_is_refused_whatever_else_decides_its_filter() -> TestResult {
     let app = holding_the_bound().await?;
-    let text = "SELECT ?t WHERE { <http://example.com/r> <http://example.com/p> ?t \
-         FILTER(isTRIPLE(?t) || \
-         isTRIPLE(TRIPLE(<http://example.com/new>, <http://example.com/p>, ?t))) }";
-    let (status, body) = query(&app, "application/sparql-results+json", text).await?;
-    assert!(refused(status, &body), "{status}: {body}");
+    let build = "isTRIPLE(TRIPLE(<http://example.com/new>, <http://example.com/p>, ?t))";
+    let mut answered = Vec::new();
+    for filter in [
+        format!("isTRIPLE(?t) || {build}"),
+        format!("!(!isTRIPLE(?t) && {build})"),
+    ] {
+        let text = format!(
+            "SELECT ?t WHERE {{ <http://example.com/r> <http://example.com/p> ?t FILTER({filter}) }}"
+        );
+        let (status, body) = query(&app, "application/sparql-results+json", &text).await?;
+        if !refused(status, &body) {
+            answered.push(format!("{filter}: {status}: {body}"));
+        }
+    }
+    assert!(answered.is_empty(), "{answered:#?}");
     Ok(())
 }
 

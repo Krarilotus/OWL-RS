@@ -258,6 +258,36 @@ impl Ranges {
         matches!(self.get(id), DataRange::Literal)
     }
 
+    /// Whether `id` is an undefined datatype that has a value under every reading.
+    pub fn is_valued(&self, id: RangeId) -> bool {
+        matches!(self.get(id), DataRange::Datatype(t) if !self.definitions.contains_key(t)
+            && (self.data.iris.get(t))
+                .is_some_and(|iri| nrese_owl::vocab::VALUED_DATATYPES.contains(&iri.as_str())))
+    }
+
+    /// Whether no clash of data values is there only for want of a value outside the map, which
+    /// the theory doesn't count (`DatatypeTheory`). It could be one where every
+    /// constraint on a value allows a value outside. So all of those together have to leave more
+    /// values of the map than a run has nodes. Each range is asked, and its complement, which a
+    /// branch may state; those that take few values away, as an enumeration's or a literal's
+    /// complement, don't count: all of them together take fewer than are asked for.
+    pub fn leave_room(&self) -> bool {
+        let mut taken = ValueSet::empty();
+        for range in &self.evals {
+            for side in [range, &range.not()] {
+                let takes = side.over.complement();
+                if !side.foreign_over || takes.count().below(1 << 16) {
+                    continue;
+                }
+                if !taken.combines(&takes) {
+                    return false;
+                }
+                taken = taken.union(&takes);
+            }
+        }
+        taken.complement().count().at_least(1 << 63)
+    }
+
     /// Evaluates every range (call once all are interned).
     pub fn finish(&mut self) {
         self.finish_within(&mut Poll::unstopped())
@@ -314,8 +344,9 @@ impl Ranges {
     }
 
     /// `id`'s value, with a stack of its own (the nesting depth is no call depth): each range
-    /// from its operands' values in order, a defined datatype from its definition's. A value
-    /// found inside no definition is kept in `evals`.
+    /// from its operands' values in order, a defined datatype from its definition's. Every
+    /// value found is kept in `evals`, so each range is worked out once; one met inside itself,
+    /// by a cyclic definition, is unknown there.
     fn compute(
         &self,
         id: RangeId,
@@ -331,8 +362,8 @@ impl Ranges {
             Definition,
         }
         let mut waiting: Vec<(RangeId, Waiting)> = Vec::new();
-        // The datatypes whose definitions are being evaluated.
-        let mut definitions: Vec<Term> = Vec::new();
+        // The value of a range while it waits for another: what it has met inside itself.
+        let within = || Some(Eval::unknown("a cyclic datatype definition".into()));
         let mut next = id;
         'compute: loop {
             poll.tick(1)?;
@@ -342,11 +373,8 @@ impl Ranges {
                 let found = match self.get(next).clone() {
                     DataRange::Literal => Some(Eval::every_value()),
                     DataRange::Datatype(t) => match self.definitions.get(&t) {
-                        Some(_) if definitions.contains(&t) => {
-                            Some(Eval::unknown("a cyclic datatype definition".into()))
-                        }
                         Some(&def) => {
-                            definitions.push(t);
+                            evals[next.0 as usize] = within();
                             waiting.push((next, Waiting::Definition));
                             next = def;
                             continue 'compute;
@@ -359,15 +387,18 @@ impl Ranges {
                     },
                     DataRange::And(xs) => {
                         let all = Eval::every_value();
+                        evals[next.0 as usize] = within();
                         waiting.push((next, Waiting::And(all, xs.into_iter())));
                         None
                     }
                     DataRange::Or(xs) => {
                         let none = Eval::exact(ValueSet::empty());
+                        evals[next.0 as usize] = within();
                         waiting.push((next, Waiting::Or(none, xs.into_iter())));
                         None
                     }
                     DataRange::Not(x) => {
+                        evals[next.0 as usize] = within();
                         waiting.push((next, Waiting::Not));
                         next = x;
                         continue 'compute;
@@ -400,9 +431,7 @@ impl Ranges {
                     }
                     DataRange::Restriction(t, facets) => Some(self.restriction(t, &facets)),
                 };
-                if let Some(eval) = &found
-                    && definitions.is_empty()
-                {
+                if let Some(eval) = &found {
                     evals[next.0 as usize] = Some(eval.clone());
                 }
                 found
@@ -439,14 +468,9 @@ impl Ranges {
                 let eval = match waits {
                     Waiting::And(e, _) | Waiting::Or(e, _) => e,
                     Waiting::Not => found.take().expect("the operand's value").not(),
-                    Waiting::Definition => {
-                        definitions.pop();
-                        found.take().expect("the definition's value")
-                    }
+                    Waiting::Definition => found.take().expect("the definition's value"),
                 };
-                if definitions.is_empty() {
-                    evals[id.0 as usize] = Some(eval.clone());
-                }
+                evals[id.0 as usize] = Some(eval.clone());
                 found = Some(eval);
             }
         }

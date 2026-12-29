@@ -17,6 +17,7 @@ use nrese_rdf::{BlankNode, NamedOrBlankNode, Term, Triple, Variable};
 
 use crate::results::{CancellationToken, QueryEvaluationError};
 
+use super::passing::{FEW, Handed, calls_endpoint};
 use super::{Context, NativeError, NativeResult, Solutions, bound_variables};
 use crate::service::{BIND_CHUNK, BIND_LIMIT, ServiceCall};
 
@@ -48,16 +49,25 @@ impl Context<'_> {
     /// the last starts it, and the SERVICE clauses after it follow. Inputs that are all
     /// SERVICE clauses start with the first on its own.
     ///
+    /// Where no row of the other inputs passes the `filter` around the group, the group is empty
+    /// ([`Self::emptied`]). Their rows tell ([`Self::some_pass`]); where a call is made or a search
+    /// goes first before those are there, or to save time, a reading ahead ([`Self::none_passes`]).
+    /// Rows that don't pass go before the first call where no search ranks fewer without them.
+    ///
     /// The rest beside the last SERVICE is a group of its own: unless the groups stay as
     /// written, its nested joins are flattened (`join_all`), and a SERVICE in one of them is
     /// then one of the group's, joined after those written before it.
-    pub(super) fn service_join(&self, inputs: &[GraphPattern]) -> NativeResult<Solutions> {
+    pub(super) fn service_join(
+        &self,
+        inputs: &[GraphPattern],
+        filter: Option<Handed<'_>>,
+    ) -> NativeResult<Solutions> {
         if self.as_written
             || !inputs
                 .iter()
                 .any(|input| matches!(input, GraphPattern::Join { .. }))
         {
-            return self.service_pass(inputs);
+            return self.service_pass(inputs, filter);
         }
         let last = inputs
             .iter()
@@ -73,12 +83,16 @@ impl Context<'_> {
             rest => vec![rest],
         };
         flat.push(inputs[last].clone());
-        self.service_pass(&flat)
+        self.service_pass(&flat, filter)
     }
 
     /// [`Self::service_join`] of `inputs` whose nested joins are flattened, or kept as
     /// written.
-    fn service_pass(&self, inputs: &[GraphPattern]) -> NativeResult<Solutions> {
+    fn service_pass(
+        &self,
+        inputs: &[GraphPattern],
+        filter: Option<Handed<'_>>,
+    ) -> NativeResult<Solutions> {
         fn service(pattern: &GraphPattern) -> (&NamedNodePattern, &GraphPattern, bool) {
             match pattern {
                 GraphPattern::Service {
@@ -146,20 +160,57 @@ impl Context<'_> {
                 continue;
             }
             let (estimate, draws) = beside(s);
-            if let Some(search) = super::vectors::probing(inner, estimate, draws)? {
+            // Beside a text search the vector search goes after it: a hit's values are no
+            // seed for a search's group, whose outputs may stay unbound, and a search put in
+            // would run once per hit.
+            if let Some(search) = super::vectors::probing(inner, estimate, draws)?
+                && !(self.as_written && super::search::may_hold(&rest(s)))
+            {
                 start = Some((s, search, estimate));
                 break;
+            }
+        }
+        // Unless a search goes first, the rest is evaluated whole, before any call but one inside.
+        let in_hand = start.is_none() && !others.iter().any(|p| calls_endpoint(p));
+        if let Some((filter, _)) = filter {
+            let told = match in_hand && others_estimate <= FEW as f64 {
+                true => (self.asked(|| self.few_tell(&first_rest, filter))?).flatten(),
+                false => None,
+            };
+            let ahead = || (self.none_passes(inputs, filter, in_hand)).map(|none| !none);
+            if !told.map_or_else(ahead, Ok)? {
+                return self.emptied(inputs, None);
             }
         }
         let (mut bound, next) = match start {
             Some((s, search, estimate)) => (self.vector_probe(&rest(s), &search, estimate)?, s + 1),
             None if alone => (self.eval(&inputs[services[0]])?, 1),
-            None => (self.eval(&first_rest)?, 0),
+            None => {
+                let mut rows = self.eval(&first_rest)?;
+                if let Some((filter, above)) = filter {
+                    let each = |rows: &Solutions| {
+                        let mut own = services.iter().map(|&at| &inputs[at]);
+                        above(rows) && own.all(|service| self.finds_each(service, rows))
+                    };
+                    if !self.some_pass(&mut rows, &first_rest, (filter, &each))? {
+                        self.consumed(rows);
+                        return self.emptied(inputs, Some(0));
+                    }
+                }
+                (rows, 0)
+            }
         };
-        for &at in &services[next..] {
+        for (done, &at) in services[next..].iter().enumerate() {
             self.check()?;
             let (name, inner, silent) = service(&inputs[at]);
             bound = if super::vectors::is_search(name) {
+                // A call may have left no row that passes: then the group is empty.
+                if let Some((filter, _)) = filter.filter(|_| done > 0)
+                    && !self.some_pass(&mut bound, &first_rest, (filter, &|_| false))?
+                {
+                    self.consumed(bound);
+                    return self.emptied(inputs, Some(at));
+                }
                 self.vector_given(bound, inner)?
             } else {
                 self.service_attached(name, inner, silent, bound, Attach::Join)?
@@ -265,7 +316,7 @@ impl Context<'_> {
                 if silent {
                     return Ok((self.unit()?, None));
                 }
-                return Err(QueryEvaluationError::Service(
+                return Err(QueryEvaluationError::ServiceRefused(
                     "SERVICE: an endpoint must be an IRI".into(),
                 )
                 .into());
@@ -278,6 +329,7 @@ impl Context<'_> {
         };
         // Joined to no solutions: none names an endpoint, and the join has none.
         if bound.is_some_and(|b| b.table.is_empty()) {
+            self.note_uncalled(variable);
             return Ok((self.unit()?, None));
         }
         // The endpoints are the values the joined solutions have for the variable.
@@ -285,7 +337,7 @@ impl Context<'_> {
             if silent {
                 self.unit()
             } else {
-                Err(QueryEvaluationError::Service(
+                Err(QueryEvaluationError::ServiceRefused(
                     format!("SERVICE {variable}: the variable has no value").into(),
                 )
                 .into())
@@ -313,7 +365,7 @@ impl Context<'_> {
                     continue;
                 }
                 _ => {
-                    return Err(QueryEvaluationError::Service(
+                    return Err(QueryEvaluationError::ServiceRefused(
                         format!("SERVICE {variable}: an endpoint must be an IRI").into(),
                     )
                     .into());
@@ -329,19 +381,25 @@ impl Context<'_> {
                 ordered: false,
             };
             let found = self.call_silently(endpoint.as_str(), inner, Some(&subset), silent)?;
-            // The endpoint's rows carry the endpoint, so they join to the rows that named it:
-            // its column, charged before it is made.
-            let found = if found.vars.contains(variable) {
-                found
-            } else {
-                let rows = found.table.len();
-                self.reshaped(found, rows.saturating_mul(8), |mut found| {
+            // The endpoint's rows carry the endpoint, so they join to the rows that named it, and
+            // to no other's: a row that names another is dropped. Its column, or the mask of the
+            // rows that stay, charged before it is made.
+            let rows = found.table.len();
+            let found = self.reshaped(found, rows.saturating_mul(8), |mut found| {
+                if let Some(column) = found.column(variable) {
+                    let mut columns = std::mem::take(&mut found.table).into_columns();
+                    let own = |&value: &u64| value == id || value == UNDEF;
+                    let own: Vec<bool> = columns[column].iter().map(own).collect();
+                    columns[column].fill(id);
+                    found.table = IdTable::from_columns(columns);
+                    found.table.retain_mask(&own);
+                } else {
                     found.table.push_column(vec![id; rows]);
                     found.vars.push(variable.clone());
-                    found.ordered = false;
-                    found
-                })?
-            };
+                }
+                found.ordered = false;
+                found
+            })?;
             all = Some(match all {
                 Some(all) => self.union(all, found)?,
                 None => found,
@@ -366,7 +424,7 @@ impl Context<'_> {
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled);
         match error {
-            QueryEvaluationError::Service(_) if cancelled => QueryEvaluationError::Cancelled,
+            error if cancelled && error.is_service_failure() => QueryEvaluationError::Cancelled,
             error => error,
         }
     }
@@ -382,9 +440,22 @@ impl Context<'_> {
         silent: bool,
     ) -> NativeResult<Solutions> {
         match self.call_service(endpoint, inner, bound) {
-            Err(NativeError::Evaluation(QueryEvaluationError::Service(_))) if silent => self.unit(),
+            Err(NativeError::Evaluation(error)) if silent && error.is_service_failure() => {
+                self.unit()
+            }
             other => other,
         }
+    }
+
+    /// The services by which `endpoint` is called, or why nobody may call it.
+    pub(super) fn may_call(&self, endpoint: &str) -> NativeResult<&crate::Services> {
+        let why = match &self.services {
+            _ if self.service_denied => "the requester may not call other endpoints",
+            None => "federation is not enabled on this server",
+            Some(services) => return Ok(services),
+        };
+        let refused = format!("SERVICE <{endpoint}>: {why}");
+        Err(QueryEvaluationError::ServiceRefused(refused.into()).into())
     }
 
     fn call_service(
@@ -393,18 +464,7 @@ impl Context<'_> {
         inner: &GraphPattern,
         bound: Option<&Solutions>,
     ) -> NativeResult<Solutions> {
-        if self.service_denied {
-            return Err(QueryEvaluationError::Service(
-                format!("SERVICE <{endpoint}>: the requester may not call other endpoints").into(),
-            )
-            .into());
-        }
-        let Some(services) = &self.services else {
-            return Err(QueryEvaluationError::Service(
-                format!("SERVICE <{endpoint}>: federation is not enabled on this server").into(),
-            )
-            .into());
-        };
+        let services = self.may_call(endpoint)?;
         // A pattern that draws is sent once, without bindings, and joined here: sent per
         // batch, a remote solution meeting several batches would be drawn again in each.
         let bound = bound.filter(|_| !self.draws_in(inner));
@@ -419,6 +479,9 @@ impl Context<'_> {
             (None, _) => (None, None),
         };
         let patterns = chunks.unwrap_or_else(|| vec![inner.clone()]);
+        if patterns.is_empty() {
+            self.note_uncalled(format_args!("<{endpoint}>"));
+        }
         let mut all: Option<Solutions> = None;
         for pattern in patterns {
             self.check()?;
@@ -448,10 +511,13 @@ impl Context<'_> {
                 budget: &self.budget,
                 answer: &mut held,
             };
-            let results = services
-                .0
-                .select(endpoint, &query, call)
-                .map_err(|error| self.stopped(error))?;
+            let start = std::time::Instant::now();
+            let answer = services.0.select(endpoint, &query, call);
+            if self.trace.is_some() {
+                let rows = answer.as_ref().map_or(0, |results| results.rows.len());
+                self.note("called", format!("<{endpoint}>"), None, rows, start);
+            }
+            let results = answer.map_err(|error| self.stopped(error))?;
             // The endpoint's terms, its blank nodes its own, as canonical answers name them.
             let scope = Scope::new();
             let table = match &self.canonical {
@@ -479,6 +545,14 @@ impl Context<'_> {
             });
         }
         all.map_or_else(|| self.unit(), Ok)
+    }
+
+    /// EXPLAIN's step for a call to `endpoint` that no row needed.
+    pub(super) fn note_uncalled(&self, endpoint: impl std::fmt::Display) {
+        if self.trace.is_some() {
+            let detail = format!("{endpoint}: no row needed it");
+            self.note("not called", detail, None, 0, std::time::Instant::now());
+        }
     }
 }
 
@@ -510,26 +584,30 @@ impl Scope {
     }
 
     fn of<'t>(&self, term: &'t Term) -> Cow<'t, Term> {
-        match term {
-            Term::BlankNode(b) => Cow::Owned(self.blank(b).into()),
-            Term::Triple(t) => Cow::Owned(Term::Triple(Box::new(self.triple(t)))),
-            Term::NamedNode(_) | Term::Literal(_) => Cow::Borrowed(term),
+        // The triples around the innermost term, outermost first.
+        let mut around = Vec::new();
+        let mut inner = term;
+        while let Term::Triple(triple) = inner {
+            around.push(&**triple);
+            inner = &triple.object;
         }
+        let mut renamed = match inner {
+            Term::BlankNode(b) => Cow::Owned(self.blank(b).into()),
+            inner => Cow::Borrowed(inner),
+        };
+        for triple in around.into_iter().rev() {
+            let subject = match &triple.subject {
+                NamedOrBlankNode::BlankNode(b) => self.blank(b).into(),
+                named @ NamedOrBlankNode::NamedNode(_) => named.clone(),
+            };
+            let object = renamed.into_owned();
+            renamed = Cow::Owned(Triple::new(subject, triple.predicate.clone(), object).into());
+        }
+        renamed
     }
 
     fn blank(&self, b: &BlankNode) -> BlankNode {
         BlankNode::new_unchecked(format!("r{:x}x{}", self.0, b.as_str()))
-    }
-
-    fn triple(&self, t: &Triple) -> Triple {
-        Triple {
-            subject: match &t.subject {
-                NamedOrBlankNode::BlankNode(b) => self.blank(b).into(),
-                named @ NamedOrBlankNode::NamedNode(_) => named.clone(),
-            },
-            predicate: t.predicate.clone(),
-            object: self.of(&t.object).into_owned(),
-        }
     }
 }
 

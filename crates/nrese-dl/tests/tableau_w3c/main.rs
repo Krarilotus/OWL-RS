@@ -77,6 +77,25 @@ fn suite_path() -> PathBuf {
     )
 }
 
+/// The test cases' text. Without the file a test skips, saying so, or fails where the data is
+/// required (`NRESE_W3C_REQUIRED` set and not empty).
+fn suite_text() -> Option<String> {
+    let path = suite_path();
+    let text = std::fs::read_to_string(&path).ok();
+    if text.is_none() {
+        assert!(
+            std::env::var_os("NRESE_W3C_REQUIRED").is_none_or(|v| v.is_empty()),
+            "the W3C OWL 2 test cases are required: {}",
+            path.display()
+        );
+        eprintln!(
+            "skipped: no {} (scripts/fetch-w3c-tests.sh)",
+            path.display()
+        );
+    }
+    text
+}
+
 #[derive(Debug, Default, Clone)]
 struct Case {
     name: String,
@@ -470,7 +489,7 @@ fn read_cases_of(text: &str, dl: bool) -> Vec<Case> {
 /// clauses, k_grz by the unfolded ones). Guards of docs/design/performance.md §0.
 #[test]
 fn hard_search_tests_are_decided() {
-    let Ok(text) = std::fs::read_to_string(suite_path()) else {
+    let Some(text) = suite_text() else {
         return;
     };
     for name in [
@@ -497,7 +516,7 @@ fn hard_search_tests_are_decided() {
 /// compressed model (907's 60,000 witnesses never built: no tableau node), DL-910 refuted.
 #[test]
 fn the_multiplication_tests_are_decided_by_counting() {
-    let Ok(text) = std::fs::read_to_string(suite_path()) else {
+    let Some(text) = suite_text() else {
         return;
     };
     let cases = read_cases(&text);
@@ -533,7 +552,7 @@ fn the_multiplication_tests_are_decided_by_counting() {
 /// `uncertified.txt` with the reason.
 #[test]
 fn consistent_answers_are_certified() {
-    let Ok(text) = std::fs::read_to_string(suite_path()) else {
+    let Some(text) = suite_text() else {
         return;
     };
     let listed_uncertified: Vec<(&str, &str)> = listed(UNCERTIFIED);
@@ -673,7 +692,7 @@ fn a_disjoint_union_whose_operands_read_as_one_empties_its_class() {
 /// The witness of every disputed test is a model of its premise.
 #[test]
 fn disputed_witnesses_are_models() {
-    let Ok(text) = std::fs::read_to_string(suite_path()) else {
+    let Some(text) = suite_text() else {
         return;
     };
     let cases = read_cases(&text);
@@ -750,14 +769,7 @@ fn witness(line: &str, table: &Table) -> nrese_dl::certificate::Interpretation {
 
 #[test]
 fn the_w3c_dl_suite() {
-    let path = suite_path();
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        assert!(
-            std::env::var_os("NRESE_W3C_REQUIRED").is_none(),
-            "the W3C OWL 2 test cases are required: {}",
-            path.display()
-        );
-        eprintln!("skipped: no {}", path.display());
+    let Some(text) = suite_text() else {
         return;
     };
     let kinds = [
@@ -893,7 +905,7 @@ fn the_w3c_dl_suite() {
 /// `full-wrong.txt`.
 #[test]
 fn the_w3c_full_tests_with_direct_answers() {
-    let Ok(text) = std::fs::read_to_string(suite_path()) else {
+    let Some(text) = suite_text() else {
         return;
     };
     let listed_wrong: Vec<(&str, &str)> = listed(FULL_WRONG);

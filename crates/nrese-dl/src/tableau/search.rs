@@ -1,5 +1,7 @@
 //! The search (docs/design/owl2-dl.md §6, "search"): one step is saturation, then the
-//! ≥-rule, then at-most merges, then a disjunctive choice; a clash backtracks.
+//! ≥-rule, then at-most merges, then a disjunctive choice; a clash backtracks. Where none
+//! of them has work left, the ≥-rule looks at every node once more: only then is the graph
+//! a model.
 //!
 //! - **Branch points** save the tables' lengths; a backtrack cuts back to them and undoes
 //!   the trail. Nothing is copied.
@@ -242,10 +244,13 @@ impl<'p> Engine<'p> {
         if chose? {
             return Ok(true);
         }
-        if self.config.disjunctions_first {
-            return self.expand_at_least();
+        if self.config.disjunctions_first && self.expand_at_least()? {
+            return Ok(true);
         }
-        Ok(false)
+        // No rule is left to apply, as far as the changes tell. A model needs more: every
+        // node has the neighbours its at-least restrictions ask for (JAIR 2009, Table 5). So
+        // the ≥-rule looks at each once more, and the search goes on if it adds one.
+        self.look_at_every_node()
     }
 
     /// The first open disjunction: asserted if one disjunct is left, else a branch point.

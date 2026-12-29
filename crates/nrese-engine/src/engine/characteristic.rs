@@ -603,7 +603,7 @@ pub(crate) struct Partial {
 /// The distinct sets the parts of one scan have found between them, counted as they find
 /// them (by a hash of their predicates, in shards), so that each part stops once all are
 /// past [`MAX_SETS`] instead of at the merge after the whole scan (DBpedia core: none
-/// kept, its scan 0.37 s on phuoc-yu). A hash that collides counts once: a part may go
+/// kept, its scan 0.37 s on a timing host). A hash that collides counts once: a part may go
 /// on a little longer, the merge still decides.
 pub(crate) struct SetCount {
     shards: Vec<parking_lot::Mutex<std::collections::HashSet<u64>>>,

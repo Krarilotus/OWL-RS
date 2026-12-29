@@ -15,7 +15,7 @@ use nrese_owl::{
 };
 use nrese_rdf::{BlankNode, Literal, NamedNode, NamedOrBlankNode, Term as RdfTerm};
 
-use super::{TEST, Table, parse_rdf_xml, suite_path};
+use super::{TEST, Table, parse_rdf_xml, suite_text};
 
 const DIFFERENCES: &str = include_str!("functional-differences.txt");
 
@@ -29,7 +29,10 @@ impl Intern for Table {
             Some(tag) => Literal::new_language_tagged_literal(lexical, tag).unwrap_or_else(|_| {
                 Literal::new_language_tagged_literal_unchecked(lexical, tag.to_lowercase())
             }),
-            None => Literal::new_typed_literal(lexical, NamedNode::new_unchecked(datatype)),
+            None => {
+                let datatype = nrese_rdf::Datatype::new(NamedNode::new_unchecked(datatype));
+                Literal::new_typed_literal(lexical, datatype.expect("a datatype without a tag"))
+            }
         };
         self.id(literal.into())
     }
@@ -170,7 +173,7 @@ fn meaning(o: &Ontology, table: &Table) -> BTreeSet<String> {
 /// syntax.
 #[test]
 fn functional_and_rdf_readings_agree() {
-    let Ok(text) = std::fs::read_to_string(suite_path()) else {
+    let Some(text) = suite_text() else {
         return;
     };
     let triples = parse_rdf_xml(&text).expect("the test case collection parses");

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::io::Write;
+use std::path::PathBuf;
 
 use nrese_rdf::{BlankNode, GraphName, Literal, NamedNode, Quad, Term};
 use nrese_rdf_io::{RdfFormat, RdfParser, RdfSerializer};
@@ -10,16 +11,29 @@ fn n(local: &str) -> NamedNode {
     NamedNode::new_unchecked(format!("http://example.org/{local}"))
 }
 
+/// A file in the temporary directory, removed when the test ends, failed or not.
+pub(crate) struct TempFile(pub(crate) PathBuf);
+
+impl TempFile {
+    pub(crate) fn new(name: &str) -> Self {
+        let name = format!("nrese-rdf-io-{}-{name}", std::process::id());
+        Self(std::env::temp_dir().join(name))
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Statements with every kind of term and the escapes a writer must produce.
 fn sample() -> Vec<Quad> {
     let literals = [
         Literal::new_simple_literal("plain"),
         Literal::new_simple_literal("tab\tnew\nline \"quoted\" back\\slash \u{1} é 🦀"),
         Literal::new_language_tagged_literal("hallo", "de-AT").unwrap(),
-        Literal::new_typed_literal(
-            "42",
-            NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#integer"),
-        ),
+        Literal::new_typed_literal("42", nrese_rdf::vocab::xsd::INTEGER),
     ];
     let mut quads = Vec::new();
     for (i, literal) in literals.into_iter().enumerate() {
@@ -164,18 +178,18 @@ fn chunks_of_any_size_cover_the_document_once() {
         assert_eq!(read, expected, "{parts} parts");
     }
     // The same through files.
-    let path = std::env::temp_dir().join(format!("nrese-rdf-io-chunks-{}.nq", std::process::id()));
-    std::fs::write(&path, &text).unwrap();
+    let file = TempFile::new("chunks.nq");
+    let path = &file.0;
+    std::fs::write(path, &text).unwrap();
     for parts in [1, 4, 13] {
         let read: Vec<Quad> = RdfParser::from_format(RdfFormat::NQuads)
-            .split_file_for_parallel_parsing(&path, parts)
+            .split_file_for_parallel_parsing(path, parts)
             .unwrap()
             .into_iter()
             .flat_map(|chunk| chunk.map(Result::unwrap))
             .collect();
         assert_eq!(read, expected, "{parts} file parts");
     }
-    std::fs::remove_file(&path).unwrap();
     assert!(
         RdfParser::from_format(RdfFormat::RdfXml)
             .split_slice_for_parallel_parsing(&text, 2)
@@ -189,12 +203,12 @@ fn chunks_of_any_size_cover_the_document_once() {
 fn chunks_name_the_documents_line() {
     let good = "<http://e/s> <http://e/p> <http://e/o> .\n";
     let mut text = good.repeat(40);
-    // \r and \n each end a line, as the reader counts them: three lines here.
+    // \r\n ends one line: two lines here.
     text.push_str("# a comment\r\n\n");
     text.push_str(&good.repeat(40));
     text.push_str("<http://e/s> <http://e/p> <http://e/a%&b> .\n");
     text.push_str(&good.repeat(5));
-    // 40 lines, three, 40 more: the bad one is line 84, from 1.
+    // 40 lines, two, 40 more: the bad one is line 83, from 1.
     fn error_line<R: std::io::Read>(chunks: Vec<nrese_rdf_io::QuadParser<'_, R>>) -> u64 {
         let error = chunks
             .into_iter()
@@ -210,17 +224,17 @@ fn chunks_name_the_documents_line() {
         let chunks = RdfParser::from_format(RdfFormat::NTriples)
             .split_slice_for_parallel_parsing(text.as_bytes(), parts)
             .unwrap();
-        assert_eq!(error_line(chunks), 84, "{parts} parts");
+        assert_eq!(error_line(chunks), 83, "{parts} parts");
     }
-    let path = std::env::temp_dir().join(format!("nrese-rdf-io-lines-{}.nt", std::process::id()));
-    std::fs::write(&path, &text).unwrap();
+    let file = TempFile::new("lines.nt");
+    let path = &file.0;
+    std::fs::write(path, &text).unwrap();
     for parts in [1, 4, 13] {
         let chunks = RdfParser::from_format(RdfFormat::NTriples)
-            .split_file_for_parallel_parsing(&path, parts)
+            .split_file_for_parallel_parsing(path, parts)
             .unwrap();
-        assert_eq!(error_line(chunks), 84, "{parts} file parts");
+        assert_eq!(error_line(chunks), 83, "{parts} file parts");
     }
-    std::fs::remove_file(&path).unwrap();
 }
 
 /// Recovering, a parse in chunks names every error's line in the document, however many
@@ -236,7 +250,7 @@ fn recovering_chunks_name_each_errors_line() {
         quad.repeat(2),
         good.repeat(10),
         iri.to_owned(),
-        // \r and \n each end a line: three lines here.
+        // \r\n ends one line: two lines here.
         "# a comment\r\n\n".to_owned(),
         good.repeat(20),
         quad.repeat(25),
@@ -246,8 +260,8 @@ fn recovering_chunks_name_each_errors_line() {
     .concat();
     // The document's lines (from 1) of the bad ones.
     let mut expected = vec![31, 32, 43];
-    expected.extend(67..=91);
-    expected.push(97);
+    expected.extend(66..=90);
+    expected.push(96);
     fn error_lines<R: std::io::Read>(chunks: Vec<nrese_rdf_io::QuadParser<'_, R>>) -> Vec<u64> {
         let errors = chunks
             .into_iter()
@@ -271,15 +285,130 @@ fn recovering_chunks_name_each_errors_line() {
             .unwrap();
         assert_eq!(error_lines(chunks), expected, "{parts} parts");
     }
-    let path = std::env::temp_dir().join(format!("nrese-rdf-io-errors-{}.nt", std::process::id()));
-    std::fs::write(&path, &text).unwrap();
+    let file = TempFile::new("errors.nt");
+    let path = &file.0;
+    std::fs::write(path, &text).unwrap();
     for parts in [1, 4, 13] {
         let chunks = parser()
-            .split_file_for_parallel_parsing(&path, parts)
+            .split_file_for_parallel_parsing(path, parts)
             .unwrap();
         assert_eq!(error_lines(chunks), expected, "{parts} file parts");
     }
-    std::fs::remove_file(&path).unwrap();
+}
+
+/// `\n`, `\r` and `\r\n` each end one line. An error's line, and that of the statement skipped for
+/// it, is the document's: read whole, in parts, and where a part begins between `\r` and `\n`.
+#[test]
+fn a_line_has_one_number_however_lines_end() {
+    /// The lines of the errors, from 1.
+    fn lines<'a, R: std::io::Read>(
+        parts: impl IntoIterator<Item = nrese_rdf_io::QuadParser<'a, R>>,
+    ) -> Vec<usize> {
+        let errors = parts
+            .into_iter()
+            .flat_map(|part| part.filter_map(Result::err));
+        errors
+            .map(|error| match error {
+                nrese_rdf_io::RdfParseError::Syntax(syntax) => {
+                    let line = syntax.location().start.line;
+                    assert_eq!(syntax.statement().unwrap().span.start.line, line);
+                    line as usize + 1
+                }
+                other => panic!("a syntax error, not {other}"),
+            })
+            .collect()
+    }
+    let good = "<urn:s> <urn:p> <urn:o> .";
+    let bad = "<urn:s> <urn:p> <urn:a b> .";
+    let document = [
+        bad,
+        good,
+        "",
+        bad,
+        bad,
+        "# a comment",
+        "",
+        "",
+        good,
+        bad,
+        "",
+        bad,
+    ];
+    let file = TempFile::new("ends.nt");
+    let path = &file.0;
+    let mut wrong = Vec::new();
+    // Each line's end, taken in turn.
+    let ends: [&[&str]; 5] = [
+        &["\n"],
+        &["\r\n"],
+        &["\r"],
+        &["\r\n", "\n", "\r"],
+        &["\n", "\r"],
+    ];
+    for ends in ends {
+        let text: String = (document.iter().zip(ends.iter().cycle()))
+            .flat_map(|(line, end)| [*line, *end])
+            .collect();
+        let before = |at: usize| text[..at].replace("\r\n", "\n").replace('\r', "\n");
+        let right: Vec<usize> = (text.match_indices(bad))
+            .map(|(at, _)| before(at).matches('\n').count() + 1)
+            .collect();
+        std::fs::write(path, &text).unwrap();
+        for format in [RdfFormat::NTriples, RdfFormat::NQuads] {
+            let parser = || RdfParser::from_format(format).recovering();
+            let mut told = vec![
+                ("a slice", 1, lines([parser().for_slice(text.as_bytes())])),
+                ("a reader", 1, lines([parser().for_reader(text.as_bytes())])),
+            ];
+            // With a part for each byte asked for, one begins after every `\r`.
+            for parts in [2, 3, 7, text.len()] {
+                let slices = parser().split_slice_for_parallel_parsing(text.as_bytes(), parts);
+                told.push(("slices", parts, lines(slices.unwrap())));
+                let files = parser().split_file_for_parallel_parsing(path, parts);
+                told.push(("parts of a file", parts, lines(files.unwrap())));
+            }
+            told.retain(|(_, _, told)| *told != right);
+            wrong.extend(
+                told.into_iter()
+                    .map(|told| (ends, format, told, right.clone())),
+            );
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A part of a file counts the document's lines before it in the file, at its first error. Where
+/// that is gone by then, its errors tell their byte, never a line that isn't the document's.
+#[test]
+fn a_part_that_cant_count_the_lines_before_it_names_none() {
+    let bad = "<http://e/s> <http://e/p> <http://e/a%&b> .\n";
+    let file = TempFile::new("gone.nt");
+    let path = &file.0;
+    std::fs::write(path, bad.repeat(40)).unwrap();
+    let parts = RdfParser::from_format(RdfFormat::NTriples)
+        .recovering()
+        .split_file_for_parallel_parsing(path, 4)
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(parts.len(), 4);
+    let mut line = 0;
+    for (part, errors) in parts.into_iter().enumerate() {
+        for error in errors.filter_map(Result::err) {
+            let nrese_rdf_io::RdfParseError::Syntax(syntax) = error else {
+                panic!("a syntax error, not {error}")
+            };
+            let at = syntax.location().start;
+            assert_eq!(at.offset / bad.len() as u64, line, "{syntax}");
+            let place = match part {
+                0 => format!("line {}, ", line + 1),
+                _ => format!("byte {}: ", at.offset),
+            };
+            assert!(syntax.to_string().starts_with(&place), "{part}: {syntax}");
+            assert_eq!(syntax.knows_lines(), part == 0);
+            line += 1;
+        }
+    }
+    assert_eq!(line, 40);
 }
 
 #[test]

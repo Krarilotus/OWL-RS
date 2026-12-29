@@ -263,18 +263,24 @@ nrese_support_seconds_total{{phase=\"view\"}} {}
 mod tests {
     use crate::ai::AiSuggestionService;
     use axum::body::to_bytes;
-    use nrese_reasoner::{ReasonerConfig, ReasonerService};
-    use nrese_store::{StoreConfig, StoreService};
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+    use nrese_store::{
+        MutationCommand, MutationTicket, Requester, SparqlUpdateRequest, StoreConfig, StoreService,
+    };
 
     use crate::policy::PolicyConfig;
     use crate::state::AppState;
 
     use super::render;
 
+    /// Spec: http-api.md, the table of `/metrics`: each metric has the value of the store it
+    /// describes. RDFS holds nothing of an empty store, so its first commit is revision 1. It
+    /// asserts three statements, one of them in a named graph, and rdfs9 infers one: `alice` is
+    /// a `Parent`.
     #[tokio::test]
-    async fn metrics_output_contains_stable_metric_names() {
-        let store = StoreService::new(StoreConfig::default()).expect("store should initialize");
-        let reasoner = ReasonerService::new(ReasonerConfig::default());
+    async fn metrics_have_the_values_of_the_store_they_describe() {
+        let store = StoreService::new(StoreConfig::in_memory()).expect("store should initialize");
+        let reasoner = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Rdfs));
         let state = AppState::new(
             store,
             reasoner,
@@ -283,6 +289,17 @@ mod tests {
             crate::runtime_posture::DeploymentPosture::OpenWorkbench,
         );
         state.mark_ready();
+        let update = "PREFIX : <http://example.com/> INSERT DATA { \
+             :Child <http://www.w3.org/2000/01/rdf-schema#subClassOf> :Parent . \
+             :alice a :Child . GRAPH :g { :alice :knows :bob } }";
+        state
+            .pipeline()
+            .apply(
+                MutationCommand::Update(SparqlUpdateRequest::new(update)),
+                &Requester::all(),
+                &MutationTicket::new(),
+            )
+            .expect("the commit");
 
         let response = render(&state).expect("metrics should render");
         let body = to_bytes(response.into_body(), usize::MAX)
@@ -290,15 +307,40 @@ mod tests {
             .expect("body should read");
         let text = String::from_utf8(body.to_vec()).expect("metrics should be utf-8");
 
-        assert!(text.contains("nrese_ready"));
-        assert!(text.contains("nrese_dataset_revision"));
-        assert!(text.contains("nrese_store_quads"));
-        assert!(text.contains("nrese_store_inferred"));
-        assert!(text.contains("nrese_store_mode_info"));
-        assert!(text.contains("nrese_reasoner_mode_info"));
-        assert!(text.contains("nrese_query_cache_hits_total"));
-        assert!(text.contains("nrese_index_bytes{place=\"mapped\"}"));
-        assert!(text.contains("nrese_dictionary_terms"));
-        assert!(text.contains("nrese_http_responses_total{kind=\"query\",status=\"2xx\"} 0"));
+        let value = |metric: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(metric)?.strip_prefix(' '))
+        };
+        for (metric, expected) in [
+            ("nrese_ready", "1"),
+            ("nrese_dataset_revision", "1"),
+            ("nrese_store_quads", "3"),
+            ("nrese_store_inferred", "1"),
+            ("nrese_store_named_graphs", "1"),
+            // No query has run, and an in-memory store maps no checkpoint.
+            ("nrese_query_cache_hits_total", "0"),
+            (r#"nrese_index_bytes{place="mapped"}"#, "0"),
+            (
+                r#"nrese_http_responses_total{kind="query",status="2xx"}"#,
+                "0",
+            ),
+        ] {
+            assert_eq!(value(metric), Some(expected), "{metric}");
+        }
+        // The mode is one of the labels, wherever it stands.
+        for (metric, mode) in [
+            ("nrese_reasoner_mode_info{", r#"mode="rdfs""#),
+            ("nrese_store_mode_info{", r#"mode="in-memory""#),
+        ] {
+            let (labels, sample) = text
+                .lines()
+                .find_map(|line| line.strip_prefix(metric)?.split_once("} "))
+                .expect(metric);
+            assert!(labels.split(',').any(|label| label == mode), "{labels}");
+            assert_eq!(sample, "1", "{metric}");
+        }
+        // The eight terms the update names, beside the store's own vocabulary.
+        let terms: u64 = value("nrese_dictionary_terms").unwrap().parse().unwrap();
+        assert!(terms >= 8, "{terms} terms");
     }
 }

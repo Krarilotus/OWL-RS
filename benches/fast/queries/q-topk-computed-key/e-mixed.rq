@@ -1,0 +1,6 @@
+PREFIX e: <http://example.org/fast/>
+# The key is unbound, an IRI, a string, a decimal or an integer. SPARQL orders unbound before
+# IRIs before literals, but not a string against a number: the answer ends among the IRIs.
+SELECT ?p ?k WHERE { ?p e:score ?s ; e:tag ?t
+  BIND(IF(?s = 0 && ?t = e:t9, ?none, IF(?s < 20, ?t, IF(?s < 40, STR(?t), IF(?s < 60, ?s + 0.5, ?s)))) AS ?k)
+} ORDER BY ?k ?p LIMIT 100

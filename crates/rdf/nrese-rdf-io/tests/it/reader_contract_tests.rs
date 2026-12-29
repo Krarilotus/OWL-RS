@@ -977,8 +977,11 @@ fn a_read_error_is_a_read_error_in_every_format() {
             writer.serialize_quad(&quad).unwrap();
         }
         let document: &'static [u8] = Box::leak(writer.finish().unwrap().into_boxed_slice());
-        let (before, after) = document.split_at(document.len() / 2);
-        for recovering in [false, true] {
+        for (at, recovering) in [1, document.len() / 2]
+            .into_iter()
+            .flat_map(|at| [(at, false), (at, true)])
+        {
+            let (before, after) = document.split_at(at);
             let parser = recovering_if(RdfParser::from_format(format), recovering);
             let pieces = Pieces(vec![Ok(before), Err(io::ErrorKind::Other), Ok(after)].into());
             let items: Vec<_> = parser.for_reader(pieces).take(9).collect();
@@ -986,8 +989,60 @@ fn a_read_error_is_a_read_error_in_every_format() {
                 Some((Err(RdfParseError::Io(_)), read)) if read.iter().all(Result::is_ok) => Ok(()),
                 _ => Err(format!("want quads, then one read error, got {items:?}")),
             };
-            table.row(format != RdfFormat::RdfXml, (format, recovering), outcome);
+            table.row(
+                format != RdfFormat::RdfXml,
+                (format, at, recovering),
+                outcome,
+            );
         }
+    }
+    table.done();
+}
+
+// --- A byte order mark ------------------------------------------------------------------
+
+/// A byte order mark is no part of the text (XML 1.0 §4.3.3, JSON: RFC 8259 §8.1), however few
+/// bytes the reader gives at a time: here one, each after an interrupted read.
+#[test]
+fn a_byte_order_mark_is_skipped_from_any_input() {
+    const STATEMENT: &str = "<urn:s> <urn:p> <urn:o> .";
+    let expected = [Ok(triple("urn:s", "urn:p", iri("urn:o")))];
+    let mut table = Table::default();
+    for (format, text) in [
+        (RdfFormat::Turtle, STATEMENT),
+        (RdfFormat::TriG, STATEMENT),
+        (RdfFormat::N3, STATEMENT),
+        (
+            RdfFormat::JsonLd,
+            r#"{"@id": "urn:s", "urn:p": {"@id": "urn:o"}}"#,
+        ),
+        (
+            RdfFormat::RdfXml,
+            r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:u="urn:">
+               <r:Description r:about="urn:s"><u:p r:resource="urn:o"/></r:Description></r:RDF>"#,
+        ),
+    ] {
+        let document: &'static str = format!("\u{FEFF}{text}").leak();
+        let whole = drain(RdfParser::from_format(format).for_slice(document.as_bytes()));
+        table.row(true, (format, "whole"), same(&whole[..], &expected[..]));
+        let bytes = (document.as_bytes().chunks(1))
+            .flat_map(|byte| [Err(io::ErrorKind::Interrupted), Ok(byte)]);
+        let pieces = Pieces(bytes.collect());
+        let read = drain(RdfParser::from_format(format).for_reader(pieces));
+        let guard = format != RdfFormat::RdfXml;
+        table.row(guard, (format, "in pieces"), same(&read[..], &expected[..]));
+    }
+    // Only one is, and only whole: anything else before the root element is text.
+    let root = br#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/>"#;
+    for pieces in [
+        [&b"\xEF\xBB\xBF"[..], b"\xEF\xBB\xBF", root],
+        [b"\xEF", b"\xBB", root],
+    ] {
+        let parser = RdfParser::from_format(RdfFormat::RdfXml);
+        let whole = drain(parser.clone().for_slice(&pieces.concat()));
+        table.row(true, ("whole", pieces), shaped(&whole, &[false]));
+        let read = drain(parser.for_reader(Pieces(pieces.map(Ok).into())));
+        table.row(true, ("in pieces", pieces), shaped(&read, &[false]));
     }
     table.done();
 }
@@ -1068,6 +1123,72 @@ fn a_binary_value_id_beyond_32_bits_is_an_error() {
         let outcome =
             shaped(&items, &[true, false]).and_then(|()| same(items[0].as_ref().ok(), Some(&a)));
         table.row(false, ("reader", reader), outcome);
+    }
+    table.done();
+}
+
+/// A Binary RDF document that ends early is an error where the field it ends in, or before,
+/// begins: from a slice, a reader, and a reader that gives one byte at a time and is interrupted
+/// before each.
+#[test]
+fn a_binary_document_cut_short_is_an_error_at_the_field_it_ends_in() {
+    // The header, then a statement: a type byte before each value, a length before each text.
+    let fields: [&[u8]; 18] = [
+        b"BRDF",
+        &[0, 0, 0, 2],
+        &[5],
+        b"UTF-8",
+        &[1],
+        &[1],
+        &[5],
+        b"urn:s",
+        &[1],
+        &[5],
+        b"urn:p",
+        &[5],
+        &[1],
+        b"7",
+        &[5],
+        b"urn:d",
+        &[0],
+        &[127],
+    ];
+    let document: &'static [u8] = fields.concat().leak();
+    let mut table = Table::default();
+    for end in 0..document.len() {
+        let mut begins = 0;
+        for field in fields {
+            if begins + field.len() > end {
+                break;
+            }
+            begins += field.len();
+        }
+        let cut = &document[..end];
+        let bytes = cut
+            .chunks(1)
+            .flat_map(|b| [Err(io::ErrorKind::Interrupted), Ok(b)]);
+        let parser = || RdfParser::from_format(RdfFormat::BinaryRdf);
+        let errors = [
+            parser().for_slice(cut).filter_map(Result::err).collect(),
+            parser().for_reader(cut).filter_map(Result::err).collect(),
+            parser()
+                .for_reader(Pieces(bytes.collect()))
+                .filter_map(Result::err)
+                .collect(),
+        ];
+        for (way, errors) in ["slice", "reader", "byte reader"].iter().zip(errors) {
+            let errors: Vec<RdfParseError> = errors;
+            let got = errors.iter().map(|error| match error {
+                RdfParseError::Syntax(e) => (e.message().to_owned(), e.location().start.offset),
+                RdfParseError::Io(error) => (error.to_string(), u64::MAX),
+            });
+            let ended = "the document ends in the middle of a record".to_owned();
+            table.row(
+                true,
+                (way, end),
+                same(got.collect(), vec![(ended, begins as u64)]),
+            );
+        }
     }
     table.done();
 }
@@ -1192,4 +1313,227 @@ fn a_bad_namespace_declaration_skips_its_node_element_when_recovering() {
     let outcome = shaped(&items, &[false, true])
         .and_then(|()| same(items[1].as_ref().ok(), Some(&literal("ok"))));
     assert_eq!(outcome, Ok(()));
+}
+
+/// The bytes of `text` in hexadecimal.
+fn hex(text: &str) -> String {
+    text.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A Binary RDF document of a statement about each node of `labels`, whatever they are (ASCII).
+fn binary_about(labels: &[&str]) -> String {
+    let mut writer =
+        nrese_rdf_io::RdfSerializer::from_format(RdfFormat::BinaryRdf).for_writer(Vec::new());
+    for label in labels {
+        let quad = Quad::new(
+            nrese_rdf::BlankNode::new_unchecked(*label),
+            NamedNode::new_unchecked("http://e/p"),
+            Literal::new_simple_literal("1"),
+            GraphName::DefaultGraph,
+        );
+        writer.serialize_quad(&quad).unwrap();
+    }
+    String::from_utf8(writer.finish().unwrap()).unwrap()
+}
+
+/// Spec (`RdfParser::with_unnamed_key`): "the same document read whole with the same key has the
+/// same names, in every version". So the names are written out here, in every format that has
+/// nodes without a label, and for a label that is none in N-Triples or begins as these names do.
+/// Any other label is as written. Without a key two readings share no name but a label's.
+#[test]
+fn a_given_key_names_unlabelled_nodes_the_same_way_for_good() {
+    let xml = |attribute: &str| {
+        format!(
+            "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+             xmlns:e=\"http://e/\"><rdf:Description{attribute}><e:p>1</e:p></rdf:Description></rdf:RDF>"
+        )
+    };
+    let key = "0123456789abcdeffedcba9876543210";
+    // The format, the document, its name with the key, and its label without one (`None`: a new
+    // name at each reading).
+    let rows = [
+        (
+            RdfFormat::Turtle,
+            "[] <http://e/p> 1 .".to_owned(),
+            format!("g{key}x1"),
+            None,
+        ),
+        (
+            RdfFormat::TriG,
+            "{ [] <http://e/p> 1 }".to_owned(),
+            format!("g{key}x1"),
+            None,
+        ),
+        (RdfFormat::RdfXml, xml(""), format!("r{key}x1"), None),
+        (
+            RdfFormat::RdfXml,
+            xml(" rdf:nodeID=\"a.\""),
+            format!("r{key}n612e"),
+            None,
+        ),
+        (
+            RdfFormat::JsonLd,
+            r#"{"http://e/p": 1}"#.to_owned(),
+            format!("j{key}x1"),
+            None,
+        ),
+        (
+            RdfFormat::JsonLd,
+            r#"{"@id": "_:a.", "http://e/p": 1}"#.to_owned(),
+            format!("j{key}n612e"),
+            None,
+        ),
+        (
+            RdfFormat::JsonLd,
+            r#"{"@id": "_:jane", "http://e/p": 1}"#.to_owned(),
+            "jane".to_owned(),
+            Some("jane".to_owned()),
+        ),
+        (
+            RdfFormat::BinaryRdf,
+            binary_about(&["a."]),
+            format!("d{key}n612e"),
+            None,
+        ),
+        (
+            RdfFormat::Turtle,
+            format!("_:g{key} <http://e/p> 1 ."),
+            format!("g{key}n{}", hex(&format!("g{key}"))),
+            Some(format!("g{key}")),
+        ),
+        (
+            RdfFormat::Turtle,
+            "_:g0123x1 <http://e/p> 1 .".to_owned(),
+            "g0123x1".to_owned(),
+            Some("g0123x1".to_owned()),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (format, text, name, label) in rows {
+        let subject = |parser: RdfParser| {
+            let quads: Result<Vec<Quad>, _> = parser.for_slice(text.as_bytes()).collect();
+            quads.unwrap()[0].subject.to_string()
+        };
+        let parser = RdfParser::from_format(format);
+        let keyed = parser
+            .clone()
+            .with_unnamed_key(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+        let named = subject(keyed);
+        if named != format!("_:{name}") {
+            wrong.push(format!("{text}: {named}, not _:{name}"));
+        }
+        let (one, other) = (subject(parser.clone()), subject(parser));
+        let right = match label {
+            Some(label) => one == format!("_:{label}") && other == one,
+            None => one != other,
+        };
+        if !right {
+            wrong.push(format!("{text}, no key: {one}, then {other}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A label is an identifier of its document (RDF 1.1 Concepts §3.4), and a node without one is a
+/// node of its own, whatever names the reader makes: so a label that is written as the name a
+/// given key makes for the other node is another node, whichever comes first, and with the labels
+/// made fresh too.
+#[test]
+fn a_written_label_meets_no_name_a_given_key_makes() {
+    let zero = "0".repeat(32);
+    let turtle = [
+        "[] <http://e/p> 1 .".to_owned(),
+        format!("_:g{zero}x1 <http://e/p> 2 ."),
+    ];
+    let xml = |attribute: String, value: u8| {
+        format!("<rdf:Description{attribute}><e:p>{value}</e:p></rdf:Description>")
+    };
+    let id = |label: String| format!(" rdf:nodeID=\"{label}\"");
+    let json =
+        |label: String, value: u8| format!(r#"{{"@id": "_:{label}", "http://e/p": {value}}}"#);
+    let rows = [
+        (RdfFormat::Turtle, turtle.clone()),
+        (RdfFormat::TriG, turtle),
+        (
+            RdfFormat::RdfXml,
+            [xml(String::new(), 1), xml(id(format!("r{zero}x1")), 2)],
+        ),
+        (
+            RdfFormat::RdfXml,
+            [
+                xml(id("a.".to_owned()), 1),
+                xml(id(format!("r{zero}n612e")), 2),
+            ],
+        ),
+        (
+            RdfFormat::JsonLd,
+            [
+                r#"{"http://e/p": 1}"#.to_owned(),
+                json(format!("j{zero}x1"), 2),
+            ],
+        ),
+        (
+            RdfFormat::JsonLd,
+            [json("a.".to_owned(), 1), json(format!("j{zero}n612e"), 2)],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (format, [one, other]) in rows {
+        for (first, second) in [(&one, &other), (&other, &one)] {
+            let text = match format {
+                RdfFormat::RdfXml => format!(
+                    "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+                     xmlns:e=\"http://e/\">{first}{second}</rdf:RDF>"
+                ),
+                RdfFormat::JsonLd => format!("[{first}, {second}]"),
+                _ => format!("{first}\n{second}"),
+            };
+            let keyed = RdfParser::from_format(format).with_unnamed_key(0);
+            for (labels, parser) in [
+                ("fresh", keyed.clone().rename_blank_nodes()),
+                ("as written", keyed),
+            ] {
+                let quads: Result<Vec<Quad>, _> = parser.for_slice(text.as_bytes()).collect();
+                let quads = quads.unwrap();
+                assert_eq!(quads.len(), 2, "{text}");
+                if quads[0].subject == quads[1].subject {
+                    wrong.push(format!("{labels}: {text}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "one node: {wrong:#?}");
+}
+
+/// Two labels are two nodes and one label is one (RDF 1.1 Concepts §3.4), whatever strings they
+/// are, as RDF4J's Binary RDF allows: with the labels fresh and as written, each a label N-Triples
+/// can write.
+#[test]
+fn binary_labels_stay_apart_whatever_they_are() {
+    let labels = ["a.", "a", "", "a b", "a.", "612e", "a"];
+    let document = binary_about(&labels);
+    let as_written = RdfParser::from_format(RdfFormat::BinaryRdf);
+    for (mode, parser) in [
+        ("fresh", as_written.clone().rename_blank_nodes()),
+        ("as written", as_written),
+    ] {
+        let quads: Result<Vec<Quad>, _> = parser.for_slice(document.as_bytes()).collect();
+        let quads = quads.unwrap();
+        let names: Vec<String> = quads.iter().map(|q| q.subject.to_string()).collect();
+        assert_eq!(names.len(), labels.len(), "{mode}: {names:?}");
+        for (i, name) in names.iter().enumerate() {
+            let label = name.trim_start_matches("_:");
+            assert!(nrese_rdf::BlankNode::new(label).is_ok(), "{mode}: {name}");
+            for (j, other) in names.iter().enumerate() {
+                let same = labels[i] == labels[j];
+                assert_eq!(
+                    name == other,
+                    same,
+                    "{mode}: {:?}, {:?}",
+                    labels[i],
+                    labels[j]
+                );
+            }
+        }
+    }
 }

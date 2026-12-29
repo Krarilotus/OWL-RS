@@ -212,7 +212,10 @@ fn a_media_type_read_when_it_is_final_announces_what_the_body_announces() {
         let insert = format!("INSERT DATA {{ GRAPH <{graph}> {{ {term} }} }}");
         store.execute_update_str(&insert).expect("the term");
         let access = nrese_sparql::GraphAccess {
-            graphs: vec!["urn:g/open".to_owned()],
+            patterns: nrese_sparql::GraphPatterns {
+                graphs: vec!["urn:g/open".to_owned()],
+                ..nrese_sparql::GraphPatterns::default()
+            },
             ..nrese_sparql::GraphAccess::default()
         };
         let scope = nrese_store::ReadScope::Graphs(std::sync::Arc::new(access));

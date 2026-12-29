@@ -442,12 +442,159 @@ fn a_pre_bound_endpoint_that_is_no_iri_is_never_called() {
         let local = engine(&[]);
         let snapshot = local.snapshot();
         match evaluate_query(&snapshot, &failing, &options) {
-            Err(QueryEvaluationError::Service(_)) => {}
+            Err(QueryEvaluationError::ServiceRefused(_)) => {}
             Err(other) => panic!("{value}: {other}"),
             Ok(_) => panic!("{value}: answered"),
         }
         let silent = "SELECT ?s WHERE { SERVICE SILENT ?e { ?s <urn:p> <urn:o> } }";
         assert_rows(&local, silent, &options, &["-"]);
         assert_eq!(endpoint.1.lock().unwrap().len(), 0, "{value}: called");
+    }
+}
+
+/// Spec: SPARQL 1.1 Query's erratum query-17: a blank node label may be reused across property
+/// paths, and is one hidden variable there: `<urn:k>`, which has both the edge and the value,
+/// answers, and `<urn:l>`, with a value alone, doesn't. NRESE reads a label on both sides of a
+/// `VALUES` alike. The published text (§5.1.1, §19.6) allows a label in one basic graph pattern
+/// only, which a path that stays one (§18.2.2.5) or a `VALUES` ends.
+#[test]
+fn a_label_on_both_sides_of_a_path_or_values_is_one_node() {
+    let engine = engine(&[
+        (iri("urn:k").into(), "urn:p", iri("urn:b").into()),
+        (iri("urn:k").into(), "urn:q", iri("urn:both").into()),
+        (iri("urn:l").into(), "urn:q", iri("urn:other").into()),
+        (iri("urn:a").into(), "urn:p", iri("urn:b").into()),
+    ]);
+    for between in [
+        "<urn:a> <urn:p>+ <urn:b> .",
+        "<urn:a> <urn:p>/<urn:q>* <urn:b> .",
+        "VALUES ?z { 1 }",
+    ] {
+        assert_rows(
+            &engine,
+            &format!("SELECT ?v WHERE {{ _:k <urn:p> <urn:b> . {between} _:k <urn:q> ?v }}"),
+            &QueryOptions::default(),
+            &["<urn:both>"],
+        );
+    }
+}
+
+/// `COUNT(DISTINCT *)` over the pattern `body`, beside `COUNT(*)`: "distinct all".
+fn counted(body: &str) -> String {
+    format!("PREFIX : <urn:> SELECT (COUNT(DISTINCT *) AS ?d) (COUNT(*) AS ?n) WHERE {{ {body} }}")
+}
+
+/// `:a :p :b, :c . :b :q :z . :c :q :z .`, and `:n` says each of the first two.
+fn two_ways() -> Engine {
+    let node = |name: &str| iri(&format!("urn:{name}"));
+    let said = |o: &str| Term::from(Triple::new(node("a"), node("p"), node(o)));
+    engine(&[
+        (node("a").into(), "urn:p", node("b").into()),
+        (node("a").into(), "urn:p", node("c").into()),
+        (node("b").into(), "urn:q", node("z").into()),
+        (node("c").into(), "urn:q", node("z").into()),
+        (node("n").into(), "urn:says", said("b")),
+        (node("n").into(), "urn:says", said("c")),
+    ])
+}
+
+/// Spec (SPARQL 1.1 §18.3.1, §18.5, §18.5.1.2): a solution binds the query's variables, so
+/// `COUNT(DISTINCT *)` tells two solutions apart by those alone: not by what a pattern's blank node
+/// stands for, brackets and a path's inner node included. `COUNT(*)` counts each.
+#[test]
+fn a_count_of_distinct_solutions_compares_the_querys_variables() {
+    let engine = two_ways();
+    let wrong: Vec<String> = [
+        ("?x :p []", 1, 2),
+        ("?x :p _:m . _:m :q+ :z", 1, 2),
+        ("?x :p [ :q ?z ]", 1, 2),
+        ("?x :p/:q ?z", 1, 2),
+        ("?n :says <<( ?x :p _:m )>>", 1, 2),
+        // Unbound in every row, and in half of them.
+        ("?x :p _:m OPTIONAL { ?x :none ?w }", 1, 2),
+        ("{ ?x :p [] } UNION { ?x :p [] BIND(1 AS ?w) }", 2, 4),
+        // A closure: `:a` reaches three nodes, `:b` and `:c` one.
+        ("?x (:p|:q)+ []", 3, 5),
+        ("[] (:p|:q)+ ?y", 3, 5),
+        // No variable: one solution, or none.
+        ("[] :p []", 1, 2),
+        ("[] (:p|:q)+ []", 1, 5),
+        ("[] :none []", 0, 0),
+        ("[] :none+ []", 0, 0),
+        // Named, the same nodes count.
+        ("?x :p ?m . ?m :q ?z", 2, 2),
+        ("?x (:p|:q)+ ?y", 5, 5),
+        ("{ SELECT ?x { ?x :p ?m } }", 1, 2),
+    ]
+    .into_iter()
+    .map(|(body, distinct, all)| (counted(body), format!("{distinct} {all}")))
+    .chain([(
+        "PREFIX : <urn:> SELECT ?x (COUNT(DISTINCT *) AS ?d) (COUNT(*) AS ?n) \
+         WHERE { ?x :p|:q [] } GROUP BY ?x"
+            .to_owned(),
+        "<urn:a> 1 2, <urn:b> 1 1, <urn:c> 1 1".to_owned(),
+    )])
+    .flat_map(|(text, want)| {
+        let shown = |rows: Vec<String>| {
+            let typed = "^^<http://www.w3.org/2001/XMLSchema#integer>";
+            rows.join(", ").replace(typed, "").replace('"', "")
+        };
+        let native = [false, true].map(|as_written| {
+            let options = QueryOptions {
+                as_written,
+                ..QueryOptions::default()
+            };
+            shown(rows_with(&engine, &text, &options))
+        });
+        let [native, written] = native;
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        let snapshot = engine.snapshot();
+        let reference =
+            nrese_sparql_reference::evaluate_query(&snapshot, &query, &QueryOptions::default());
+        let QueryResults::Solutions(solutions) = reference.unwrap() else {
+            panic!("solutions")
+        };
+        let names = solutions.variables().to_vec();
+        let mut rows: Vec<String> = solutions
+            .map(|s| {
+                let s = s.unwrap();
+                let value = |v| s.get(v).map_or("-".to_owned(), ToString::to_string);
+                names.iter().map(value).collect::<Vec<_>>().join(" ")
+            })
+            .collect();
+        rows.sort();
+        let ways = [
+            ("native", native),
+            ("written", written),
+            ("reference", shown(rows)),
+        ];
+        ways.into_iter()
+            .filter(|(_, got)| *got != want)
+            .map(|(way, got)| format!("{way}: {got}, not {want}: {text}"))
+            .collect::<Vec<_>>()
+    })
+    .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: the same, from the result cache: a pattern whose inner node has no name and the same one
+/// with a name have two counts, whichever is asked first.
+#[test]
+fn the_result_cache_tells_a_count_over_a_named_node_from_one_without() {
+    let engine = two_ways();
+    let (path, named) = ("?x :p/:q ?z", "?x :p ?m . ?m :q ?z");
+    for (first, second) in [(path, named), (named, path)] {
+        let options = QueryOptions {
+            result_cache: Some(Arc::new(ResultCache::new(1 << 20).admitting_all())),
+            ..QueryOptions::default()
+        };
+        for body in [first, second, first] {
+            let got = rows_with(&engine, &counted(body), &options);
+            let distinct = if body == path { "\"1\"" } else { "\"2\"" };
+            assert!(
+                got[0].starts_with(distinct),
+                "{body} after {first}: {got:?}"
+            );
+        }
     }
 }

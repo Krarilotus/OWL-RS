@@ -14,6 +14,8 @@ mod graph_store;
 pub(crate) mod guard;
 mod handlers;
 mod json_walk;
+#[cfg(test)]
+mod log_tests;
 mod media;
 mod metrics;
 mod mutation;
@@ -37,6 +39,7 @@ mod service_description;
 mod settings_patch;
 mod shacl;
 mod sparql;
+pub(crate) use effect::unknown as unknown_outcome;
 pub(crate) use sparql::{COMPLETENESS, claim_header, memory_stopped, refused_or};
 mod tell;
 

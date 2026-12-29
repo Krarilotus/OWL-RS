@@ -14,6 +14,7 @@ impl ReadingContext {
             used_with_nodes,
             class_memo,
             range_memo,
+            inverses,
             uses,
             structural,
             reserved,
@@ -34,6 +35,7 @@ impl ReadingContext {
             + hash_capacity::<Term>(used_with_nodes.capacity())
             + hash_capacity::<(Term, Option<ExprId>)>(class_memo.capacity())
             + hash_capacity::<(Term, Option<RangeId>)>(range_memo.capacity())
+            + hash_capacity::<Term>(inverses.capacity())
             + hash_capacity::<(Term, u32)>(uses.capacity())
             + hash_capacity::<[Term; 3]>(structural.capacity())
             + hash_capacity::<(Term, [bool; 2])>(reserved.capacity())

@@ -182,11 +182,6 @@ impl DepSets {
     pub fn len(&self) -> usize {
         self.cells.len()
     }
-
-    /// Whether only the empty set is interned.
-    pub fn is_empty(&self) -> bool {
-        self.cells.len() == 1
-    }
 }
 
 #[cfg(test)]

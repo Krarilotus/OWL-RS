@@ -17,7 +17,7 @@
 //! binary searches run on the compressed data: first over the blocks' first keys, then
 //! inside one block.
 //!
-//! Palettes are a trade-off ([`IndexEncoding`]): on the office PC, DBpedia core's store is
+//! Palettes are a trade-off ([`IndexEncoding`]): on one benchmark host, DBpedia core's store is
 //! 3.3 % smaller (the index 8 %) and its queries 7 % slower (a dependent load per value in
 //! scans); Wikidata lexemes' store 8.6 % smaller, queries even. Off by default.
 //!
@@ -337,6 +337,24 @@ pub(crate) const HEADER_BYTES: usize = size_of::<Header>();
 const _: () = assert!(HEADER_BYTES == HEADER_BYTES_V5 + 4);
 /// What packed keys keep per block beside its data: its header and its first key.
 pub(crate) const BLOCK_META_BYTES: usize = HEADER_BYTES + size_of::<Key>();
+
+/// A column values are decoded into: a vector, or the room a charged one lends.
+/// Whoever hands one over has made its room.
+pub(crate) trait Column {
+    fn append(&mut self, values: impl ExactSizeIterator<Item = u64>);
+}
+
+impl Column for Vec<u64> {
+    fn append(&mut self, values: impl ExactSizeIterator<Item = u64>) {
+        self.extend(values);
+    }
+}
+
+impl Column for nrese_exec::Room<'_, u64> {
+    fn append(&mut self, values: impl ExactSizeIterator<Item = u64>) {
+        self.extend(values);
+    }
+}
 
 /// Arrays at least this long are packed in parallel.
 const PARALLEL_PACK: usize = 1 << 16;
@@ -1300,18 +1318,14 @@ impl PackedKeys {
     }
 
     /// Appends, for each of `positions`, the key component at that position of the keys
-    /// `start..end` to the matching vector of `out`: block by block, a column at a time.
+    /// `start..end` to the matching column of `out`: block by block, a column at a time.
     pub(crate) fn decode_columns(
         &self,
         start: usize,
         end: usize,
         positions: &[usize],
-        out: &mut [Vec<u64>],
+        out: &mut [impl Column],
     ) {
-        // Exactly: what a charged caller reserved for them ([`super::ColumnScan::decode`]).
-        for column in out.iter_mut() {
-            column.reserve_exact(end.saturating_sub(start));
-        }
         let mut i = start;
         while i < end {
             let block = i / BLOCK;
@@ -1325,14 +1339,14 @@ impl PackedKeys {
     }
 
     /// Appends component `c` of the keys `j0..j1` of `block` (indices within the block).
-    fn decode_column(&self, block: usize, j0: usize, j1: usize, c: usize, out: &mut Vec<u64>) {
+    fn decode_column(&self, block: usize, j0: usize, j1: usize, c: usize, out: &mut impl Column) {
         let header = &self.headers[block];
         let data = &self.data[header.offset as usize..];
         let (tw, pw) = (header.widths[2 * c], header.widths[2 * c + 1]);
         if header.palette(c) {
             let palette = &data[header.payload_min[c] as usize..];
             let mut bit = header.starts[2 * c + 1] as usize + j0 * pw as usize;
-            out.extend((j0..j1).map(|_| {
+            out.append((j0..j1).map(|_| {
                 let value = palette[read(data, bit, pw) as usize];
                 bit += pw as usize;
                 value
@@ -1345,7 +1359,7 @@ impl PackedKeys {
             header.starts[2 * c] as usize + j0 * tw as usize,
             header.starts[2 * c + 1] as usize + j0 * pw as usize,
         );
-        out.extend((j0..j1).map(|_| {
+        out.append((j0..j1).map(|_| {
             let value = ((tag_min + read(data, tag_bit, tw)) << TAG_SHIFT)
                 | (payload_min + read(data, payload_bit, pw));
             tag_bit += tw as usize;
@@ -1356,9 +1370,13 @@ impl PackedKeys {
 
     /// The index range of keys in `[low, high]`: a lower bound, then the upper bound found
     /// by galloping over the block first keys from the lower bound's block (short ranges end
-    /// in the same or a nearby block).
+    /// in the same or a nearby block). None is searched where the first search says that its key
+    /// is past `high`: the range is empty.
     pub(crate) fn range(&self, low: &Key, high: &Key) -> (usize, usize) {
-        let start = self.bound_in(0, self.len, low, false);
+        let (start, (c, value)) = self.bound_met::<true>(0, self.len, low, false);
+        if value > high[c] && low[..c] == high[..c] {
+            return (start, start);
+        }
         (start, self.end_from(start, high))
     }
 
@@ -1466,8 +1484,22 @@ impl PackedKeys {
     /// inside one block, where each probe decodes components only until the first
     /// difference.
     pub(crate) fn bound_in(&self, start: usize, end: usize, key: &Key, inclusive: bool) -> usize {
+        self.bound_met::<false>(start, end, key, inclusive).0
+    }
+
+    /// [`Self::bound_in`], and, if `MET`, of the key there the first component that differs from
+    /// `key` (the last if none does) and its value: zeros where the search read none, at `end` or a
+    /// block's start. Without it nothing is kept: most searches are the cursors', many for a row.
+    #[inline(always)]
+    fn bound_met<const MET: bool>(
+        &self,
+        start: usize,
+        end: usize,
+        key: &Key,
+        inclusive: bool,
+    ) -> (usize, (usize, u64)) {
         if start >= end {
-            return start;
+            return (start, (0, 0));
         }
         let below = |k: &Key| compared(if inclusive { k <= key } else { k < key });
         let (first_block, last_block) = (start / BLOCK, (end - 1) / BLOCK);
@@ -1478,12 +1510,17 @@ impl PackedKeys {
         let data = &self.data[header.offset as usize..];
         let base = block * BLOCK;
         let (mut low, mut high) = (start.max(base), end.min(failing * BLOCK));
+        let (mut last, mut met) = ((0, 0), (0, 0));
         while low < high {
             compared(true);
             let mid = low + (high - low) / 2;
             let mut ordering = std::cmp::Ordering::Equal;
             for (c, &wanted) in key.iter().enumerate() {
-                ordering = header.component(data, c, mid - base).cmp(&wanted);
+                let value = header.component(data, c, mid - base);
+                if MET {
+                    last = (c, value);
+                }
+                ordering = value.cmp(&wanted);
                 if ordering.is_ne() {
                     break;
                 }
@@ -1493,9 +1530,10 @@ impl PackedKeys {
                 low = mid + 1;
             } else {
                 high = mid;
+                met = last;
             }
         }
-        low
+        (low, met)
     }
 
     /// Heap bytes held (headers, block firsts and packed bits); mapped ones are the file's.
@@ -1735,6 +1773,16 @@ mod tests {
                 let from = keys.partition_point(|k| k < &probe);
                 let to = keys.partition_point(|k| k <= &high);
                 assert_eq!(packed.range(&probe, &high), (from, to));
+                // Ends at any key, or between two: empty ranges and ranges below their start too.
+                let mut high = keys[(rng(&mut state) as usize) % keys.len()];
+                let same = (rng(&mut state) as usize) % 4;
+                high[..same].copy_from_slice(&probe[..same]);
+                high[3] += rng(&mut state) % 2;
+                let mut low = probe;
+                low[2] += rng(&mut state) % 2;
+                let from = keys.partition_point(|k| k < &low);
+                let to = keys.partition_point(|k| k <= &high).max(from);
+                assert_eq!(packed.range(&low, &high), (from, to), "n {n}");
                 let upper = start + keys[start..end].partition_point(|k| k <= &probe);
                 assert_eq!(packed.bound_in(start, end, &probe, true), upper);
                 // A probe between stored keys, too.
@@ -1742,6 +1790,30 @@ mod tests {
                 let expected = start + keys[start..end].partition_point(|k| k < &between);
                 assert_eq!(packed.bound_in(start, end, &between, false), expected);
             }
+        }
+    }
+
+    /// Spec: a range without keys is found by one search, that of its start; one with keys
+    /// searches its end too.
+    #[test]
+    fn an_empty_range_is_found_by_one_search() {
+        let keys: Vec<Key> = (0..1000).map(|i| [1, 1, 10 * i, 0]).collect();
+        let packed = PackedKeys::from_sorted(&keys);
+        let work = |search: &dyn Fn() -> (usize, usize)| {
+            let before = crate::witness::get(crate::witness::Site::SearchWork);
+            let found = search();
+            let after = crate::witness::get(crate::witness::Site::SearchWork);
+            (found, after - before)
+        };
+        for (low, high, empty) in [
+            ([1, 1, 15, 0], [1, 1, 18, u64::MAX], true),
+            ([1, 1, 15, 0], [1, 1, 20, u64::MAX], false),
+            ([1, 1, 20, 1], [1, 1, 20, u64::MAX], true),
+            ([1, 1, 20, 0], [1, 1, 20, 0], false),
+        ] {
+            let ((start, end), whole) = work(&|| packed.range(&low, &high));
+            let (_, first) = work(&|| (packed.bound_in(0, packed.len(), &low, false), 0));
+            assert_eq!((start == end, whole == first), (empty, empty), "{low:?}");
         }
     }
 

@@ -78,7 +78,8 @@ fn a_private_snapshot_searches_its_vectors_and_the_bases() {
     let own_of = |snapshot: &Snapshot| {
         let own: Term = Literal::new_typed_literal(
             "[0, 1]",
-            NamedNode::new_unchecked(nrese_engine::vector::DATATYPE),
+            nrese_rdf::Datatype::new(NamedNode::new_unchecked(nrese_engine::vector::DATATYPE))
+                .unwrap(),
         )
         .into();
         snapshot.lookup(own.as_ref())

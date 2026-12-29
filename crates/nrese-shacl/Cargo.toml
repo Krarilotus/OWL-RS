@@ -16,9 +16,9 @@ nrese-sparql-syntax = { path = "../rdf/nrese-sparql-syntax" }
 nrese-rdf = { path = "../rdf/nrese-rdf" }
 nrese-xsd = { path = "../rdf/nrese-xsd" }
 rayon = { workspace = true }
-regex = { workspace = true }
 
 [dev-dependencies]
+nrese-seed = { path = "../nrese-seed" }
 nrese-engine = { path = "../nrese-engine", features = ["witness"] }
 # W3C suite runner: manifests, data and shapes files.
 nrese-rdf-io = { path = "../rdf/nrese-rdf-io" }

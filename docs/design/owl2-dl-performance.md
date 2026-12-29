@@ -178,8 +178,8 @@ project's existing engines can do.
 | Tier | Contents | Where | When |
 |---|---|---|---|
 | dev | the ORE 2015 development subsets (80 tasks today; grow to 300+ stratified by track, size and expressivity, ORE's `metadata.csv` giving the strata), the W3C suite, OWL2Bench EL/QL/RL/DL at 1 and 10, LUBM/UOBM | main PC | every work package |
-| full | ORE 2015 entire (1,920 × 3 tasks), the Oxford corpus | Draco cluster | milestones |
-| large | SNOMED CT (with a licence), the 21 large NCBO BioPortal ontologies of Lam et al. 2023 (most of the six reasoners they evaluated solved fewer than half the tasks), the Gene Ontology, LUBM(800), UOBM(500), ChEMBL, Reactome, UniProt | main PC (64 GB), Draco | phase 3 end and phase 4 |
+| full | ORE 2015 entire (1,920 × 3 tasks), the Oxford corpus | the SLURM cluster | milestones |
+| large | SNOMED CT (with a licence), the 21 large NCBO BioPortal ontologies of Lam et al. 2023 (most of the six reasoners they evaluated solved fewer than half the tasks), the Gene Ontology, LUBM(800), UOBM(500), ChEMBL, Reactome, UniProt | main PC (64 GB), the SLURM cluster | phase 3 end and phase 4 |
 
 **Reference reasoners to add:** Whelk (EL+RL, Balhoff et al., TGDK 2024), the newest EL
 and RL rival, compared against ELK in its own paper. It joins the runner if its licence
@@ -232,7 +232,7 @@ longer has to put the hypertableau first to have something to check against.
 | 3.4 | **Classification and realisation driver:** known/possible subsumers from the core and the tableau, parallel tests, model merging | taxonomies equal to the references' | total time at most Konclude's (row 5); no timeout Konclude doesn't have |
 | 3.5 | **The datatype theory** | the W3C DL suite green | datatype-heavy strata reported apart |
 | 3.6 | **The context core, SRIQ and SROIQ stages;** dynamic fallback and racing | the design's §5 gates | Oxford sample: every task Konclude solves and more (row 5); equality-heavy strata no slower than the hypertableau alone |
-| 3.7 | **Caches with footprints, completion-graph reuse, saturation coupling;** profiled SIMD | on/off metamorphic tests | first in every category of the full ORE run (Draco) by row 5's bar: solved counts, mean, p50, peak RSS |
+| 3.7 | **Caches with footprints, completion-graph reuse, saturation coupling;** profiled SIMD | on/off metamorphic tests | first in every category of the full ORE run (on the SLURM cluster) by row 5's bar: solved counts, mean, p50, peak RSS |
 | 3.8 | **Black-box justifications** over the hypertableau | equal to the glass-box results where both apply | time to the first and all justifications reported |
 | 3.9 | **Conflict-driven hypertableau (research):** learned nogoods over stable decision literals (disjuncts, merges, `≤`-choices), activity-based choice order, restarts, nogood database management; a proof that learning keeps soundness and completeness | no answer changes with learning on or off (metamorphic); the proof in the design | an ablation against plain backjumping on the disjunction- and cardinality-heavy strata: a statistically robust gain on the holdout, or the switch stays off |
 

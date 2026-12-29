@@ -1,35 +1,39 @@
 //! IRIs of the RDF, RDFS, XML Schema, OWL and GeoSPARQL vocabularies.
 
 macro_rules! vocabulary {
-    ($(#[$doc:meta])* $module:ident = $namespace:literal { $($name:ident = $local:literal),* $(,)? }) => {
+    ($(#[$doc:meta])* $module:ident = $namespace:literal {
+        $($name:ident = $local:literal),* $(,)?
+    } $(datatypes {
+        $($datatype:ident = $datatype_local:literal),* $(,)?
+    })?) => {
         $(#[$doc])*
         pub mod $module {
-            use crate::term::NamedNodeRef;
-
             pub const NAMESPACE: &str = $namespace;
 
             $(
-                pub const $name: NamedNodeRef<'static> =
-                    NamedNodeRef::new_unchecked(concat!($namespace, $local));
+                pub const $name: $crate::NamedNodeRef<'static> =
+                    $crate::NamedNodeRef::new_unchecked(concat!($namespace, $local));
             )*
+            $($(
+                pub const $datatype: $crate::DatatypeRef<'static> =
+                    $crate::DatatypeRef::constant(concat!($namespace, $datatype_local));
+            )*)?
         }
     };
 }
 
 vocabulary!(
-    /// RDF 1.2 (`rdf:`).
+    /// RDF 1.2 (`rdf:`). `rdf:langString` and `rdf:dirLangString` are not among the
+    /// datatypes: a literal has them from its language tag only ([`crate::Datatype`]).
     rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#" {
         ALT = "Alt",
         BAG = "Bag",
         DIR_LANG_STRING = "dirLangString",
         FIRST = "first",
-        HTML = "HTML",
-        JSON = "JSON",
         LANG_STRING = "langString",
         LIST = "List",
         NIL = "nil",
         OBJECT = "object",
-        PLAIN_LITERAL = "PlainLiteral",
         PREDICATE = "predicate",
         PROPERTY = "Property",
         REIFIES = "reifies",
@@ -39,6 +43,10 @@ vocabulary!(
         SUBJECT = "subject",
         TYPE = "type",
         VALUE = "value",
+    } datatypes {
+        HTML = "HTML",
+        JSON = "JSON",
+        PLAIN_LITERAL = "PlainLiteral",
         XML_LITERAL = "XMLLiteral",
     }
 );
@@ -66,7 +74,7 @@ vocabulary!(
 
 vocabulary!(
     /// XML Schema datatypes (`xsd:`).
-    xsd = "http://www.w3.org/2001/XMLSchema#" {
+    xsd = "http://www.w3.org/2001/XMLSchema#" {} datatypes {
         ANY_URI = "anyURI",
         BASE_64_BINARY = "base64Binary",
         BOOLEAN = "boolean",
@@ -172,7 +180,7 @@ vocabulary!(
 
 vocabulary!(
     /// GeoSPARQL 1.1 (`geo:`): the literal datatypes.
-    geosparql = "http://www.opengis.net/ont/geosparql#" {
+    geosparql = "http://www.opengis.net/ont/geosparql#" {} datatypes {
         GEO_JSON_LITERAL = "geoJSONLiteral",
         GML_LITERAL = "gmlLiteral",
         WKT_LITERAL = "wktLiteral",

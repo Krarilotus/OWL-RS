@@ -14,11 +14,11 @@
 use std::collections::{HashMap, HashSet};
 
 use nrese_exec::Stop;
+use nrese_xsd::owl::Datatype;
 
 use crate::model::{Axiom, Characteristic, ClassExpr, DataRange, ExprId, ObjProp, RangeId};
 use crate::poll::Poll;
-use crate::vocab::{OWL, RDF, RDFS, XSD};
-use crate::{ReadView, Term};
+use crate::{ReadView, Term, vocab};
 
 /// The profiles an axiom (or an ontology: each of its axioms) is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -59,84 +59,67 @@ impl Profiles {
     }
 }
 
-/// EL's and QL's datatypes (§2.2.1, §3.2.1).
-const EL_QL_DATATYPES: &[&str] = &[
-    "rdf:PlainLiteral",
-    "rdf:XMLLiteral",
-    "rdfs:Literal",
-    "owl:real",
-    "owl:rational",
-    "xsd:decimal",
-    "xsd:integer",
-    "xsd:nonNegativeInteger",
-    "xsd:string",
-    "xsd:normalizedString",
-    "xsd:token",
-    "xsd:Name",
-    "xsd:NCName",
-    "xsd:NMTOKEN",
-    "xsd:hexBinary",
-    "xsd:base64Binary",
-    "xsd:anyURI",
-    "xsd:dateTime",
-    "xsd:dateTimeStamp",
-];
+/// Whether `d` is one of EL's and QL's datatypes (EL §2.2.1, QL §3.2.1). RL's are the
+/// datatype map's but `owl:real` and `owl:rational` (§4.2.1), with `rdf:langString`, which the
+/// rules judge as the language-tagged part of `rdf:PlainLiteral`.
+pub fn el_ql_datatype(d: Datatype) -> bool {
+    use Datatype::*;
+    matches!(
+        d,
+        PlainLiteral
+            | XmlLiteral
+            | Literal
+            | Real
+            | Rational
+            | Decimal
+            | Integer
+            | NonNegativeInteger
+            | String
+            | NormalizedString
+            | Token
+            | Name
+            | NcName
+            | NmToken
+            | HexBinary
+            | Base64Binary
+            | AnyUri
+            | DateTime
+            | DateTimeStamp
+    )
+}
 
-/// RL's beyond EL's and QL's: those §2.2.1 bars from EL, and `rdf:langString` (the rules
-/// judge it as the language-tagged part of `rdf:PlainLiteral`). With EL's and QL's but
-/// `owl:real` and `owl:rational`, RL's are the OWL 2 datatype map (§4.2.1), and no other.
-const RL_BEYOND_EL_QL: &[&str] = &[
-    "xsd:double",
-    "xsd:float",
-    "xsd:nonPositiveInteger",
-    "xsd:positiveInteger",
-    "xsd:negativeInteger",
-    "xsd:long",
-    "xsd:int",
-    "xsd:short",
-    "xsd:byte",
-    "xsd:unsignedLong",
-    "xsd:unsignedInt",
-    "xsd:unsignedShort",
-    "xsd:unsignedByte",
-    "xsd:language",
-    "xsd:boolean",
-    "rdf:langString",
-];
-
-fn rl_name(name: &str) -> bool {
-    !matches!(name, "owl:real" | "owl:rational")
-        && (EL_QL_DATATYPES.contains(&name) || RL_BEYOND_EL_QL.contains(&name))
+/// Which profiles' datatypes include the datatype `iri`: by the map for its datatypes, none
+/// for another name in the standard vocabularies, every one for a datatype the ontology
+/// defines itself outside them (whose values nothing fixes).
+fn profiles_of(iri: &str) -> Profiles {
+    let Some(d) = Datatype::from_iri(iri) else {
+        let reserved = [vocab::XSD, vocab::RDF, vocab::RDFS, vocab::OWL];
+        let outside = !reserved.iter().any(|ns| iri.starts_with(ns));
+        return Profiles {
+            el: outside,
+            ql: outside,
+            rl: outside,
+        };
+    };
+    Profiles {
+        el: el_ql_datatype(d),
+        ql: el_ql_datatype(d),
+        rl: !matches!(d, Datatype::Real | Datatype::Rational),
+    }
 }
 
 /// Whether OWL 2 RL admits the datatype `iri`: one of its datatypes, or one outside the
 /// standard vocabularies (the ontology's own, whose values nothing fixes).
 pub fn rl_datatype(iri: &str) -> bool {
-    short(iri).is_none_or(|name| rl_name(&name))
+    profiles_of(iri).rl
 }
 
-/// The short name of a datatype in one of the standard vocabularies, if it is in one.
-fn short(iri: &str) -> Option<String> {
-    for (ns, prefix) in [(XSD, "xsd"), (RDF, "rdf"), (RDFS, "rdfs"), (OWL, "owl")] {
-        if let Some(local) = iri.strip_prefix(ns) {
-            return Some(format!("{prefix}:{local}"));
-        }
-    }
-    None
-}
-
-/// Which profiles' datatypes include `datatype` (a datatype the ontology defines itself,
-/// outside the standard vocabularies, counts as in every profile's).
+/// Which profiles' datatypes include `datatype`.
 fn datatype(o: &ReadView, datatype: Term) -> Profiles {
-    let Some(name) = o.data.iris.get(&datatype).and_then(|iri| short(iri)) else {
-        return Profiles::ALL;
-    };
-    let el_ql = EL_QL_DATATYPES.contains(&name.as_str());
-    Profiles {
-        el: el_ql,
-        ql: el_ql,
-        rl: rl_name(&name),
-    }
+    o.data
+        .iris
+        .get(&datatype)
+        .map_or(Profiles::ALL, |iri| profiles_of(iri))
 }
 
 /// Which profiles admit a data range by itself, its operands aside.
@@ -165,6 +148,9 @@ pub(crate) struct Walk<'o, 'p, 's> {
     stopped: Option<Stop>,
     ranges: HashMap<RangeId, Profiles, foldhash::fast::RandomState>,
     admitted: HashMap<(ExprId, Rule), bool, foldhash::fast::RandomState>,
+    /// Whether QL's left data existential is asked for as the closure and the rewriting answer
+    /// it, `∃D.Literal` alone, not as the grammar has it, over any of its ranges ([`covered`]).
+    answered: bool,
     /// Whether an expression names a built-in property ([`Walk::names_builtin`]).
     builtin: HashMap<(ExprId, ()), bool, foldhash::fast::RandomState>,
 }
@@ -177,6 +163,7 @@ impl<'o, 'p, 's> Walk<'o, 'p, 's> {
             stopped: None,
             ranges: HashMap::default(),
             admitted: HashMap::default(),
+            answered: false,
             builtin: HashMap::default(),
         }
     }
@@ -253,7 +240,7 @@ pub(crate) enum Rule {
     /// intersections of them, `∃R.C` over a named `R`, values, a single nominal, `∃D` over
     /// an EL range.
     El,
-    /// QL's `subClassExpression` (§3.2.3): a class, `∃R.⊤`, `∃D.Literal`.
+    /// QL's `subClassExpression` (§3.2.3): a class, `∃R.⊤`, `∃D` over a QL range.
     QlSub,
     QlSuper,
     /// A class of a QL class assertion: a class only.
@@ -299,7 +286,10 @@ impl Walk<'_, '_, '_> {
                 (Rule::QlSub, expr) => match expr {
                     ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::Nothing => Is(true),
                     ClassExpr::Some(_, f) => Is(thing(f)),
-                    ClassExpr::DataSome(_, r) => Is(matches!(o.range(*r), DataRange::Literal)),
+                    ClassExpr::DataSome(_, r) if self.answered => {
+                        Is(matches!(o.range(*r), DataRange::Literal))
+                    }
+                    ClassExpr::DataSome(_, r) => Is(self.range(*r).ql),
                     _ => Is(false),
                 },
                 (Rule::QlClass, expr) => Is(matches!(
@@ -358,8 +348,16 @@ fn walked<R>(o: &ReadView, f: impl FnOnce(&mut Walk<'_, '_, '_>) -> R) -> R {
     f(&mut Walk::new(o, &mut Poll::unstopped()))
 }
 
+/// `f` in a walk that asks what is answered ([`Walk::answered`]).
+fn answered<R>(o: &ReadView, f: impl FnOnce(&mut Walk<'_, '_, '_>) -> R) -> R {
+    walked(o, |w| {
+        w.answered = true;
+        f(w)
+    })
+}
+
 fn admits(o: &ReadView, e: ExprId, rule: Rule) -> bool {
-    walked(o, |w| w.admits(e, rule))
+    answered(o, |w| w.admits(e, rule))
 }
 
 fn ql_sub(o: &ReadView, e: ExprId) -> bool {
@@ -591,9 +589,9 @@ pub fn of(o: &ReadView, axiom: &Axiom) -> Profiles {
     walked(o, |w| w.of(axiom))
 }
 
-/// The profiles whose grammar admits `axiom`.
+/// The profiles whose grammar admits `axiom`, as far as it is answered ([`Walk::answered`]).
 fn grammar(o: &ReadView, axiom: &Axiom) -> Profiles {
-    walked(o, |w| w.grammar(axiom))
+    answered(o, |w| w.grammar(axiom))
 }
 
 impl Walk<'_, '_, '_> {
@@ -809,7 +807,7 @@ pub fn covered(o: &ReadView, axiom: &Axiom, rl: bool) -> bool {
 /// `≥ 1 R.(≤ 0 R.C) ⊑ ⊥` concludes `R` and `C`, D16-492), the class of a domain or range,
 /// every part of a disjointness (negated), a disjoint union's class and parts, and a
 /// characteristic's (not irreflexivity's or asymmetry's) or chain's property.
-pub fn concluded_terms(o: &ReadView, axiom: &Axiom, rl: bool) -> Vec<Term> {
+pub(crate) fn concluded_terms(o: &ReadView, axiom: &Axiom, rl: bool) -> Vec<Term> {
     let mut out = Vec::new();
     let sub = |e: ExprId| match rl {
         true => rl_sub(o, e),
@@ -1003,7 +1001,7 @@ pub(crate) fn label(o: &ReadView, axiom: &Axiom) -> Option<Term> {
 /// in a key, functional on data; and, closed downward, every property whose edges are
 /// theirs: sub-, equivalent and inverse properties, and a chain's
 /// links.
-pub fn equating_properties(o: &ReadView) -> std::collections::HashSet<Term> {
+pub(crate) fn equating_properties(o: &ReadView) -> std::collections::HashSet<Term> {
     let mut out = std::collections::HashSet::new();
     for axiom in &o.axioms {
         match axiom {
@@ -1061,7 +1059,7 @@ pub fn equating_properties(o: &ReadView) -> std::collections::HashSet<Term> {
 /// concludes nothing.
 ///
 /// Then any fact may follow, and its hazard reaches every term.
-pub fn concludes_equality(
+pub(crate) fn concludes_equality(
     o: &ReadView,
     axiom: &Axiom,
     equating: &std::collections::HashSet<Term>,
@@ -1142,7 +1140,7 @@ pub fn concludes_equality(
 /// changes nothing it reads.
 #[derive(Debug, Clone, Default)]
 pub struct Signature {
-    /// Every class and property name.
+    /// Every class and property name, an annotation's property among them.
     pub names: TermSet,
     pub classes: TermSet,
     /// The properties declared, or asserted, as object, as data, as annotation properties.
@@ -1151,6 +1149,8 @@ pub struct Signature {
     pub annotations: TermSet,
     /// The data properties declared so: the others' kind is [`crate::mapping::use_kind`]'s.
     pub declared_data: TermSet,
+    /// The datatypes declared: none of [`Self::names`], which a pun is asked of.
+    pub datatypes: TermSet,
 }
 
 /// A set of term ids, hashed fast (ids aren't chosen by an adversary).
@@ -1165,7 +1165,9 @@ pub fn signature(o: &ReadView) -> Signature {
 /// [`signature`], the task's stop polled by the units of its walk: one walk of every
 /// axiom's expressions, each visited once.
 pub fn signature_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Signature, Stop> {
-    use crate::model::EntityKind::{AnnotationProperty, Class, DataProperty, ObjectProperty};
+    use crate::model::EntityKind::{
+        AnnotationProperty, Class, DataProperty, Datatype, ObjectProperty,
+    };
     let mut w = Walk::new(o, poll);
     let mut s = Signature::default();
     if let Some(folded) = o.folded_assertions() {
@@ -1207,6 +1209,7 @@ pub fn signature_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Signature, 
             }
             Axiom::DataPropertyAssertion(t, ..) => s.data.insert(*t),
             Axiom::Declaration(AnnotationProperty, t) => s.annotations.insert(*t),
+            Axiom::Declaration(Datatype, t) => s.datatypes.insert(*t),
             Axiom::ClassAssertion(c, _) if matches!(o.class(*c), ClassExpr::Class(_)) => false,
             _ => {
                 let mut name = |t: Term| {
@@ -1221,26 +1224,31 @@ pub fn signature_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Signature, 
     if let Some(stop) = w.stopped {
         return Err(stop);
     }
-    // A property declared and never used is a name too, and so is a SHACL term read as SHACL
-    // content: its use as an individual puns.
+    // A property declared and never used is a name too, and so are an annotation's property,
+    // declared or not, and a SHACL term read as SHACL content: its use as an individual puns.
     let declared = [&s.classes, &s.annotations, &s.objects, &s.data];
-    s.names
-        .extend(declared.into_iter().flatten().chain(&o.shacl));
+    let read_past = o.shacl.iter().chain(&o.annotation_uses);
+    for &name in declared.into_iter().flatten().chain(read_past) {
+        poll.tick(1)?;
+        s.names.insert(name);
+    }
     Ok(s)
 }
 
 /// The names `o` puns (OWL 2 Structural Specification §5.9): each read both as a named
-/// individual and as a class or a property ([`Signature::names`]). Theorem PR1 (OWL 2
+/// individual and as a class or a property ([`Signature::names`]), and the blank nodes read
+/// both as an individual and as the description of one
+/// ([`crate::mapping::OntologyData::described_individuals`]). Theorem PR1 (OWL 2
 /// Profiles §4.3) needs none, and an equality the RL rules carry to such a name (eq-rep-p,
 /// eq-rep-o) equates the class or property, which the Direct Semantics doesn't. Sorted.
-pub fn punned(o: &ReadView) -> Vec<Term> {
-    punned_within(o, &mut Poll::unstopped()).expect("never stops")
-}
-
-/// [`punned`], its walks polled by `poll`.
 fn punned_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Vec<Term>, Stop> {
     let names = signature_within(o, poll)?.names;
-    o.named_individuals_within(&|t| names.contains(&t), poll)
+    let mut punned = o.named_individuals_within(&|t| names.contains(&t), poll)?;
+    if !o.described_individuals.is_empty() {
+        punned.extend_from_slice(&o.described_individuals);
+        poll.canonical(&mut punned)?;
+    }
+    Ok(punned)
 }
 
 /// Whether the OWL 2 RL rules over the source read what OWL 2 DL reads of the ontology read:
@@ -1269,7 +1277,7 @@ impl Premise {
 /// by [`crate::Diagnostic::is_fatal`] and [`crate::Diagnostic::reads_otherwise`], with no
 /// catch-all arm) and every part of `o`, each given its verdict below, so that a part added
 /// to [`crate::Ontology`] doesn't compile here until it has one. Otherwise: annotation-property axioms
-/// or puns ([`punned`]), which PR1 excludes; an empty intersection or union, where a rule
+/// or puns (`punned_within`), which PR1 excludes; an empty intersection or union, where a rule
 /// naming `owl:Thing` sees a blank node; a list's cell used outside its list, which the rules
 /// may equate with another and so read sequences the graph doesn't write. Less: a cardinality
 /// spelled otherwise than the rules name it, a statement the rules don't read that was read as
@@ -1312,6 +1320,8 @@ pub fn premise_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Premise, Stop
         qualified_data_max: _,
         rules_unread: _,
         list_cell_outside: _,
+        // Among the puns, which `rules_read_differently` reads.
+        described_individuals: _,
         // Values that name a hazard's term, not axioms.
         values: _,
     } = o;
@@ -1482,4 +1492,34 @@ fn rl_data_assertion(o: &ReadView, literal: Term) -> bool {
         .literals
         .get(&literal)
         .is_some_and(|l| l.datatype.as_deref().is_none_or(rl_datatype))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rl_datatype;
+
+    /// OWL 2 RL's datatypes are the datatype map's but `owl:real` and `owl:rational`
+    /// (Profiles §4.2.1); a datatype the ontology names outside the reserved namespaces fixes
+    /// no values, and one inside them that isn't the map's isn't RL's.
+    #[test]
+    fn rl_takes_the_map_and_names_outside_the_reserved_namespaces() {
+        let xsd = |local: &str| format!("http://www.w3.org/2001/XMLSchema#{local}");
+        for (iri, rl) in [
+            (xsd("integer"), true),
+            (xsd("unsignedByte"), true),
+            (xsd("language"), true),
+            (
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString".into(),
+                true,
+            ),
+            ("http://www.w3.org/2000/01/rdf-schema#Literal".into(), true),
+            ("http://www.w3.org/2002/07/owl#real".into(), false),
+            ("http://www.w3.org/2002/07/owl#rational".into(), false),
+            (xsd("date"), false),
+            ("http://www.w3.org/2002/07/owl#Thing".into(), false),
+            ("http://example.com/T".into(), true),
+        ] {
+            assert_eq!(rl_datatype(&iri), rl, "{iri}");
+        }
+    }
 }

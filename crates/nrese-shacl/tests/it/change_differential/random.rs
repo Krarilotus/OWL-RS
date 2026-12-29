@@ -1,46 +1,72 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::case::Case;
+use super::case::{Case, Evaluation};
 use super::gaps::{Allowances, Gap, Kind, Location};
-use super::observe::compare;
+use super::observe::{Deviation, compare, difference};
 use super::stops::Outcome;
 use super::{draw, matrix, shrink, witnesses};
 
-/// Draws per invocation; each seed draws different cases.
-const DRAWS: u64 = 64;
+/// Draws per invocation; each seed draws different cases. Every second one has no equality
+/// ([`draw::case`]).
+const DRAWS: u64 = 128;
 
 pub(super) enum Verdict {
-    /// With the number of evaluations whose change introduces a result: draws that never
-    /// do test little.
-    Pass(usize),
-    /// A drawn case holding the trigger of the known gap a restriction leaves out.
-    LeftOut(&'static str),
+    /// With the numbers of evaluations whose change introduces a result, and a focus-node
+    /// failure: draws that never do test little.
+    Pass { introducing: usize, failing: usize },
     /// The first deviation, stop or error: its step, entry point and delta.
     Fail(String),
 }
 
 /// Runs every step of `case` through both entry points and compares each exactly with full
-/// validation. Only a verified entry of `gaps` at `location`, the case's own selector,
-/// accepts a deviation, and an entry there that accepts none is closed. A case holding
-/// a restricted trigger is left out before any comparison.
+/// validation, in a store that names the terms as they occur and in one given a second order
+/// of the fresh names. Only a verified entry of `gaps` at `location`, the case's own selector,
+/// accepts a deviation, and an entry there that accepts none is closed. Last, the two stores
+/// must validate alike ([`by_order`]), except with equality: a stack then holds the closure over
+/// each class's lowest id, which a drawn stack isn't in both (`nrese-store`'s
+/// `order_of_names_tests` compares the orders over real closures).
 pub(super) fn check(case: &Case, location: &str, gaps: &[Gap]) -> Verdict {
-    let evaluations = match case.run() {
+    let [evaluations, reversed] = match case.run_in_both_orders() {
         Ok(evaluations) => evaluations,
         Err(error) => return Verdict::Fail(format!("error: {error}")),
     };
-    if let Some(gap) = draw::left_out(&evaluations) {
-        return Verdict::LeftOut(gap);
+    for (order, evaluations) in [("", &evaluations), ("in the second order, ", &reversed)] {
+        if let Err(deviation) = against_full(evaluations, location, gaps) {
+            return Verdict::Fail(format!("{order}{deviation}"));
+        }
     }
-    let mut allowance = Allowances::default();
-    let mut introducing = 0;
-    for evaluation in &evaluations {
+    if !case.equality
+        && let Some(difference) = by_order(&evaluations, &reversed)
+    {
+        return Verdict::Fail(difference);
+    }
+    let introduces = |evaluation: &&Evaluation| {
         let new = |key| !evaluation.before.results.contains_key(key);
-        introducing += usize::from(evaluation.after.results.keys().any(new));
+        evaluation.after.results.keys().any(new)
+    };
+    let fails = |evaluation: &&Evaluation| {
+        let before = &evaluation.before.failures;
+        let more = |(failure, count): (&String, &usize)| {
+            *count > before.get(failure).copied().unwrap_or_default()
+        };
+        evaluation.after.failures.iter().any(more)
+    };
+    Verdict::Pass {
+        introducing: evaluations.iter().filter(introduces).count(),
+        failing: evaluations.iter().filter(fails).count(),
+    }
+}
+
+/// Each change report of one store against full validation of the same store: the first deviation
+/// no entry of `gaps` accepts, or the entry that accepted none.
+fn against_full(evaluations: &[Evaluation], location: &str, gaps: &[Gap]) -> Result<(), String> {
+    let mut allowance = Allowances::default();
+    for evaluation in evaluations {
         let at = format!("step {}, {:?}", evaluation.step, evaluation.entry);
         let Outcome::Report(actual) = &evaluation.actual else {
-            return Verdict::Fail(format!("{at}: unexpected stop {:?}", evaluation.actual));
+            return Err(format!("{at}: unexpected stop {:?}", evaluation.actual));
         };
         let deviation = compare(&evaluation.before, &evaluation.after, actual);
         let here = Location {
@@ -52,15 +78,40 @@ pub(super) fn check(case: &Case, location: &str, gaps: &[Gap]) -> Verdict {
             if !kind.select(&deviation).is_empty()
                 && allowance.forgive(gaps, &here, kind, &deviation).is_none()
             {
-                return Verdict::Fail(format!("{at}: {deviation:?}"));
+                return Err(format!("{at}: {deviation:?}"));
             }
         }
     }
     let ran = BTreeSet::from([location.to_owned()]);
-    if let Some(closed) = allowance.unused(gaps, &ran).first() {
-        return Verdict::Fail(format!("{closed} shows nothing: fixed, delete the entry"));
+    match allowance.unused(gaps, &ran).first() {
+        Some(closed) => Err(format!("{closed} shows nothing: fixed, delete the entry")),
+        None => Ok(()),
     }
-    Verdict::Pass(introducing)
+}
+
+/// Spec (SHACL section 3.4: a report is a function of the data graph and the shapes graph):
+/// full validation and the change report say the same of `evaluations`' store and of the one
+/// given a second order of its fresh names. Every copy of a result counts. The first difference,
+/// the terms as they occur expected against the second order.
+fn by_order(evaluations: &[Evaluation], reversed: &[Evaluation]) -> Option<String> {
+    evaluations.iter().zip(reversed).find_map(|(one, other)| {
+        let at = format!("step {}, {:?}, across the orders", one.step, one.entry);
+        let (Outcome::Report(actual), Outcome::Report(actual_reversed)) =
+            (&one.actual, &other.actual)
+        else {
+            return Some(format!("{at}: unexpected stop {:?}", other.actual));
+        };
+        [
+            ("full before", &one.before, &other.before),
+            ("full after", &one.after, &other.after),
+            ("change report", actual, actual_reversed),
+        ]
+        .into_iter()
+        .find_map(|(what, one, other)| {
+            let deviation = difference(one, other);
+            (deviation != Deviation::default()).then(|| format!("{at}, {what}: {deviation:?}"))
+        })
+    })
 }
 
 /// Where a failing case's fixtures go: a path its replay line determines, made safe for
@@ -81,7 +132,7 @@ fn fixture_dir(outer: &str, selector: &str) -> PathBuf {
         .collect();
     std::env::var_os("FLEET_OUT")
         .map_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")), PathBuf::from)
-        .join("shacl-change-differential/random_changes")
+        .join("shacl-change-differential/seeded_random_changes")
         .join(safe)
 }
 
@@ -105,7 +156,7 @@ pub(super) fn replay(test: &str, outer: &str, case: &str) -> String {
 /// Runs the draws, or the draw or saved case `NRESE_SHACL_CASE` names. A matrix row's
 /// selector runs that row, so every selector runs a case or fails.
 pub(super) fn run() {
-    let outer = std::env::var("NRESE_FUZZ_SEED").unwrap_or_else(|_| "0".into());
+    let outer = nrese_seed::seed().unwrap_or(0).to_string();
     let selector = std::env::var("NRESE_SHACL_CASE").ok();
     let replaying = selector.is_some();
     type Draw = (String, Case, Option<String>);
@@ -140,13 +191,10 @@ pub(super) fn run() {
         Vec::new()
     };
     let (mut equality, mut shapes_edits, mut inferred_edits, mut introducing) = (0, 0, 0, 0);
-    let (mut count, mut controls) = (0, 0);
-    let mut left_out = BTreeMap::<_, u64>::new();
+    let (mut count, mut controls, mut failing) = (0, 0, 0);
     let mut failures = Vec::new();
     for draw in draws {
-        // Draws left out by a restriction don't count towards the batch.
-        let compared = count - left_out.values().sum::<u64>();
-        if !replaying && compared >= DRAWS && introducing > 0 {
+        if !replaying && count >= DRAWS && introducing > 0 && failing > 0 {
             break;
         }
         count += 1;
@@ -159,23 +207,23 @@ pub(super) fn run() {
         }
         let verdict = check(case, selector, &gaps);
         // A saved fixture must still show what it recorded.
-        if let (Some(recorded), Verdict::Pass(_)) = (recorded, &verdict) {
-            let replay = replay("random_changes", &outer, selector);
+        if let (Some(recorded), Verdict::Pass { .. }) = (recorded, &verdict) {
+            let replay = replay("seeded_random_changes", &outer, selector);
             failures.push(format!(
                 "{replay}\nchanged: the saved case recorded {recorded}, now it shows none"
             ));
             continue;
         }
         match verdict {
-            Verdict::Pass(evaluations) => introducing += evaluations,
-            Verdict::LeftOut(gap) if replaying => {
-                let replay = replay("random_changes", &outer, selector);
-                let reason = gap.replace('-', " ");
-                panic!("{replay}\ncase {selector} is left out: {reason}");
+            Verdict::Pass {
+                introducing: results,
+                failing: brought,
+            } => {
+                introducing += results;
+                failing += brought;
             }
-            Verdict::LeftOut(gap) => *left_out.entry(gap).or_default() += 1,
             Verdict::Fail(signature) => {
-                let replay = replay("random_changes", &outer, selector);
+                let replay = replay("seeded_random_changes", &outer, selector);
                 let changed = (recorded.as_ref())
                     .filter(|recorded| **recorded != signature)
                     .map(|recorded| format!("\nchanged: the saved case recorded {recorded}"))
@@ -188,7 +236,7 @@ pub(super) fn run() {
                     let shrunk = shrink::shrink(case, &signature);
                     let minimal = dir.join("minimal.toml");
                     let saved = format!("saved:{}", minimal.display());
-                    let command = self::replay("random_changes", &outer, &saved);
+                    let command = self::replay("seeded_random_changes", &outer, &saved);
                     save(
                         &dir,
                         "minimal.toml",
@@ -218,7 +266,7 @@ pub(super) fn run() {
     println!(
         "{count} draws: {equality} with equality, {shapes_edits} shapes edits, {controls} \
          ordinary edits of the shapes graph, {inferred_edits} inferred edits, {introducing} \
-         evaluations introducing results; left out {left_out:?}"
+         evaluations introducing results, {failing} introducing focus-node failures"
     );
     if let Some(first) = failures.first() {
         panic!("{first}\n{} of {count} draws deviate", failures.len());
@@ -226,5 +274,9 @@ pub(super) fn run() {
     assert!(
         replaying || introducing > 0,
         "no draw of {count} introduced a result: the batch compared nothing new"
+    );
+    assert!(
+        replaying || failing > 0,
+        "no draw of {count} introduced a focus-node failure: the batch compared none"
     );
 }

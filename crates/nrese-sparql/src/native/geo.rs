@@ -10,36 +10,38 @@
 //! | Properties | `getSRID`, `isEmpty`, `dimension`, `asWKT`, `asGeoJSON` |
 //!
 //! Coordinates are in the literal's reference system: CRS84 (longitude, latitude) unless
-//! the literal starts with another system's IRI; EPSG:4326 (latitude, longitude) is read
-//! as CRS84. Two geometries in different systems aren't compared (an error). In CRS84,
-//! metres are geodesic (distances between the nearest points, areas and lengths on the
-//! WGS84 ellipsoid); degrees and radians are planar. In other systems a measure is in the
-//! system's own unit. `buffer` in metres on CRS84 buffers in a plane about the geometry
-//! (true within 1% up to tens of kilometres; not near the poles). The boolean operations
-//! (`intersection`, `union`, …) take polygons. Constructed coordinates are rounded to 9
-//! decimal places. Constructions return WKT; `asGeoJSON`
-//! takes CRS84 geometries.
+//! the literal starts with another system's IRI. EPSG:4326 (latitude, longitude) is computed
+//! in as CRS84 and written as itself. Two geometries in different systems aren't compared
+//! (an error). In CRS84, metres are geodesic (distances between the nearest points, areas and
+//! lengths on the WGS84 ellipsoid); degrees and radians are planar. In other systems a
+//! measure is in the system's own unit. An area's length is that of all its rings. `buffer`
+//! in metres on CRS84 buffers in a plane about the geometry (true within 1% up to tens of
+//! kilometres; not near the poles). The boolean operations (`intersection`, `union`, …) take
+//! polygons. Constructed coordinates are rounded to 9 decimal places. Constructions return
+//! WKT; `asGeoJSON` takes CRS84 geometries.
+
+use std::borrow::Cow;
 
 use geo::{
-    Area, BooleanOps, BoundingRect, Buffer, Centroid, Closest, ClosestPoint, ConvexHull,
-    CoordsIter, Distance, Euclidean, Geodesic, GeodesicArea, HasDimensions, Length, MapCoords,
-    Relate,
+    Area, BooleanOps, BoundingRect, Buffer, Centroid, ConvexHull, CoordsIter, Distance, Euclidean,
+    Geodesic, GeodesicArea, HasDimensions, Length, MapCoords, Relate,
 };
-use geo::{Geometry, MultiPolygon, Point};
+use geo::{Geometry, LineString, MultiPolygon, Point, Polygon};
 use nrese_exec::{Budget, BudgetExceeded, ChargedVec};
-use nrese_rdf::{Literal, NamedNode, Term};
+use nrese_rdf::vocab::{geosparql, xsd};
+use nrese_rdf::{Literal, Term};
 use wkt::{ToWkt, TryFromWkt};
 
+use super::geo_distance::{metres_between, on_globe};
 use super::geo_formats;
 use super::value::boolean_term;
 
 /// The GeoSPARQL function namespace.
 pub(crate) const GEOF: &str = "http://www.opengis.net/def/function/geosparql/";
-const WKT_LITERAL: &str = "http://www.opengis.net/ont/geosparql#wktLiteral";
-const GEOJSON_LITERAL: &str = "http://www.opengis.net/ont/geosparql#geoJSONLiteral";
-const GML_LITERAL: &str = "http://www.opengis.net/ont/geosparql#gmlLiteral";
+const WKT_LITERAL: &str = geosparql::WKT_LITERAL.as_str();
+const GEOJSON_LITERAL: &str = geosparql::GEO_JSON_LITERAL.as_str();
+const GML_LITERAL: &str = geosparql::GML_LITERAL.as_str();
 const CRS84: &str = "http://www.opengis.net/def/crs/OGC/1.3/CRS84";
-const EPSG_4326: &str = "http://www.opengis.net/def/crs/EPSG/0/4326";
 const UOM: &str = "http://www.opengis.net/def/uom/OGC/1.0/";
 
 /// How a geometry literal is written.
@@ -54,12 +56,34 @@ pub(super) enum Serialisation {
 pub(super) struct Shape {
     pub(super) geometry: Geometry<f64>,
     pub(super) crs: String,
+    /// What its literal calls EPSG:4326, if that is its system ([`epsg_code`]): it is in CRS84
+    /// here, and is written in that system, latitude first.
+    latitude_first: Option<String>,
     pub(super) format: Serialisation,
 }
 
 impl Shape {
     fn geographic(&self) -> bool {
         self.crs == CRS84
+    }
+
+    /// The bytes its systems' names hold.
+    pub(super) fn names(&self) -> usize {
+        self.crs.capacity() + self.latitude_first.as_ref().map_or(0, String::capacity)
+    }
+
+    /// The system its literal names.
+    fn system(&self) -> &str {
+        self.latitude_first.as_deref().unwrap_or(&self.crs)
+    }
+
+    /// `geometry`, which is in its `crs`, with the axes as [`Self::system`] has them.
+    fn written<'g>(&self, geometry: &'g Geometry<f64>) -> Cow<'g, Geometry<f64>> {
+        if self.latitude_first.is_some() {
+            Cow::Owned(swapped(geometry))
+        } else {
+            Cow::Borrowed(geometry)
+        }
     }
 
     /// The unit its measures (`distance`, `area`, `length`, `buffer`) are answered in.
@@ -194,6 +218,10 @@ fn tight(g: Geometry<f64>) -> Geometry<f64> {
     }
 }
 
+fn swapped(geometry: &Geometry<f64>) -> Geometry<f64> {
+    geometry.map_coords(|c| geo::coord! { x: c.y, y: c.x })
+}
+
 /// The shape of a literal of `datatype` with the lexical form `value` ([`parse`]).
 pub(super) fn parse_literal(value: &str, datatype: &str) -> Option<Shape> {
     let text = value.trim();
@@ -215,6 +243,9 @@ pub(super) fn parse_literal(value: &str, datatype: &str) -> Option<Shape> {
             let geometry = if text.is_empty() {
                 Geometry::GeometryCollection(geo::GeometryCollection::default())
             } else {
+                if geo_formats::wkt_too_deep(text) {
+                    return None;
+                }
                 Geometry::<f64>::try_from_wkt_str(text).ok()?
             };
             (crs, geometry)
@@ -234,18 +265,16 @@ pub(super) fn parse_literal(value: &str, datatype: &str) -> Option<Shape> {
         _ => return None,
     };
     let geometry = tight(geometry);
-    Some(if crs == EPSG_4326 {
-        Shape {
-            geometry: geometry.map_coords(|c| geo::coord! { x: c.y, y: c.x }),
-            crs: CRS84.to_owned(),
-            format,
-        }
+    let (geometry, crs, latitude_first) = if epsg_code(&crs) == Some(4326) {
+        (swapped(&geometry), CRS84.to_owned(), Some(crs))
     } else {
-        Shape {
-            geometry,
-            crs,
-            format,
-        }
+        (geometry, crs, None)
+    };
+    Some(Shape {
+        geometry,
+        crs,
+        latitude_first,
+        format,
     })
 }
 
@@ -255,26 +284,25 @@ fn literal(geometry: &Geometry<f64>, like: &Shape) -> Term {
     match like.format {
         Serialisation::GeoJson if like.crs == CRS84 => Literal::new_typed_literal(
             geo_formats::to_geojson(geometry),
-            NamedNode::new_unchecked(GEOJSON_LITERAL),
+            geosparql::GEO_JSON_LITERAL,
         )
         .into(),
         Serialisation::Gml => Literal::new_typed_literal(
-            geo_formats::to_gml(geometry, &like.crs),
-            NamedNode::new_unchecked(GML_LITERAL),
+            geo_formats::to_gml(&like.written(geometry), like.system()),
+            geosparql::GML_LITERAL,
         )
         .into(),
-        _ => wkt_literal(geometry, &like.crs),
+        _ => wkt_literal(geometry, like),
     }
 }
 
-fn wkt_literal(shape: &Geometry<f64>, crs: &str) -> Term {
-    let text = shape.wkt_string();
-    let text = if crs == CRS84 {
-        text
-    } else {
-        format!("<{crs}> {text}")
+fn wkt_literal(geometry: &Geometry<f64>, like: &Shape) -> Term {
+    let text = like.written(geometry).wkt_string();
+    let text = match like.system() {
+        CRS84 => text,
+        system => format!("<{system}> {text}"),
     };
-    Literal::new_typed_literal(text, NamedNode::new_unchecked(WKT_LITERAL)).into()
+    Literal::new_typed_literal(text, geosparql::WKT_LITERAL).into()
 }
 
 /// The boundary of a geometry (Simple Features): a polygon's rings, a line's end points
@@ -398,25 +426,39 @@ fn planar_factor(unit: &str) -> Option<Option<f64>> {
     }
 }
 
-/// The geodesic distance in metres between the nearest points of two geographic shapes.
-fn geodesic_distance(a: &Geometry<f64>, b: &Geometry<f64>) -> Option<f64> {
-    if a.relate(b).is_intersects() {
-        return Some(0.0);
-    }
-    let mut best = f64::INFINITY;
-    let mut nearest = |from: &Geometry<f64>, to: &Geometry<f64>| {
-        for coord in from.coords_iter() {
-            let point = Point::from(coord);
-            let closest = match to.closest_point(&point) {
-                Closest::Intersection(p) | Closest::SinglePoint(p) => p,
-                Closest::Indeterminate => continue,
-            };
-            best = best.min(Geodesic.distance(point, closest));
-        }
+/// The geodesic area of a geographic shape in square metres. The library measures what lies to the
+/// left of a polygon's outer ring on the globe.
+fn geodesic_area(shape: &Geometry<f64>) -> f64 {
+    let polygon = |p: &geo::Polygon<f64>| match p.bounding_rect() {
+        // Within half a turn of longitude it lies within half of the Earth: the smaller side,
+        // whichever way its rings are written.
+        Some(r) if r.width() <= 180.0 => p.geodesic_area_signed().abs(),
+        _ => p.geodesic_area_unsigned(),
     };
-    nearest(a, b);
-    nearest(b, a);
-    best.is_finite().then_some(best)
+    match shape {
+        Geometry::Polygon(p) => polygon(p),
+        Geometry::MultiPolygon(m) => m.iter().fold(0.0, |sum, p| sum + polygon(p)),
+        Geometry::GeometryCollection(c) => c.iter().fold(0.0, |sum, g| sum + geodesic_area(g)),
+        shape => shape.geodesic_area_unsigned(),
+    }
+}
+
+/// By `metric`, the length of a shape's lines and that of its areas' boundaries, all rings.
+fn lengths(shape: &Geometry<f64>, metric: &dyn Fn(&LineString<f64>) -> f64) -> [f64; 2] {
+    let sum = |lines: &[LineString<f64>]| lines.iter().map(metric).sum::<f64>();
+    let rings = |p: &Polygon<f64>| metric(p.exterior()) + sum(p.interiors());
+    match shape {
+        Geometry::Line(l) => [metric(&LineString::from(vec![l.start, l.end])), 0.0],
+        Geometry::LineString(l) => [metric(l), 0.0],
+        Geometry::MultiLineString(m) => [sum(&m.0), 0.0],
+        Geometry::Polygon(p) => [0.0, rings(p)],
+        Geometry::MultiPolygon(m) => [0.0, m.iter().map(rings).sum()],
+        Geometry::GeometryCollection(c) => c.iter().fold([0.0; 2], |[lines, areas], g| {
+            let [l, a] = lengths(g, metric);
+            [lines + l, areas + a]
+        }),
+        _ => [0.0; 2],
+    }
 }
 
 fn polygons(geometry: &Geometry<f64>) -> Option<MultiPolygon<f64>> {
@@ -811,7 +853,7 @@ pub(crate) fn call(name: &str, args: &[Term]) -> Option<Term> {
             let unit = unit(args.get(2)?)?;
             match a.units() {
                 Units::Geographic => match planar_factor(unit)? {
-                    None => double(geodesic_distance(&a.geometry, &b.geometry)?),
+                    None => double(metres_between(&a.geometry, &b.geometry)?),
                     Some(per_degree) => {
                         double(Euclidean.distance(&a.geometry, &b.geometry) / per_degree)
                     }
@@ -827,7 +869,7 @@ pub(crate) fn call(name: &str, args: &[Term]) -> Option<Term> {
             let unit = unit(args.get(1)?)?;
             let square_metres = matches!(unit, "metre" | "meter" | "squareMetre" | "squareMeter");
             match a.units() {
-                Units::Geographic if square_metres => double(a.geometry.geodesic_area_unsigned()),
+                Units::Geographic if square_metres => double(geodesic_area(&a.geometry)),
                 Units::Metres if square_metres => double(a.geometry.unsigned_area()),
                 _ => None,
             }
@@ -835,21 +877,24 @@ pub(crate) fn call(name: &str, args: &[Term]) -> Option<Term> {
         "length" => {
             let a = shape(0)?;
             let unit = unit(args.get(1)?)?;
-            let lines = |metric: &dyn Fn(&geo::LineString<f64>) -> f64| -> f64 {
-                match &a.geometry {
-                    Geometry::LineString(l) => metric(l),
-                    Geometry::MultiLineString(m) => m.0.iter().map(metric).sum(),
-                    Geometry::Line(l) => metric(&geo::LineString::from(vec![l.start, l.end])),
-                    Geometry::Polygon(p) => metric(p.exterior()),
-                    _ => 0.0,
+            // Of a collection with lines and areas, the longer kind (GeoSPARQL 1.1, 10.9.25).
+            let length = |metric: &dyn Fn(&LineString<f64>) -> f64| {
+                let [lines, areas] = lengths(&a.geometry, metric);
+                // What isn't a number stays so: `max` would drop it.
+                if areas <= lines || lines.is_nan() {
+                    lines
+                } else {
+                    areas
                 }
             };
             match (a.units(), planar_factor(unit)) {
-                (Units::Geographic, Some(None)) => double(lines(&|l| Geodesic.length(l))),
-                (Units::Geographic, Some(Some(per_degree))) => {
-                    double(lines(&|l| Euclidean.length(l)) / per_degree)
+                (Units::Geographic, Some(None)) if on_globe(&a.geometry) => {
+                    double(length(&|l| Geodesic.length(l)))
                 }
-                (Units::Metres, _) if metres(unit) => double(lines(&|l| Euclidean.length(l))),
+                (Units::Geographic, Some(Some(per_degree))) => {
+                    double(length(&|l| Euclidean.length(l)) / per_degree)
+                }
+                (Units::Metres, _) if metres(unit) => double(length(&|l| Euclidean.length(l))),
                 _ => None,
             }
         }
@@ -900,13 +945,7 @@ pub(crate) fn call(name: &str, args: &[Term]) -> Option<Term> {
         }
         "getSRID" => {
             let a = shape(0)?;
-            Some(
-                Literal::new_typed_literal(
-                    a.crs,
-                    NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#anyURI"),
-                )
-                .into(),
-            )
+            Some(Literal::new_typed_literal(a.system(), xsd::ANY_URI).into())
         }
         "isEmpty" => Some(boolean_term(shape(0)?.geometry.is_empty())),
         "dimension" => {
@@ -920,14 +959,14 @@ pub(crate) fn call(name: &str, args: &[Term]) -> Option<Term> {
         }
         "asWKT" => {
             let a = shape(0)?;
-            Some(wkt_literal(&a.geometry, &a.crs))
+            Some(wkt_literal(&a.geometry, &a))
         }
         "asGeoJSON" => {
             let a = shape(0)?;
             a.geographic().then(|| {
                 Literal::new_typed_literal(
                     geo_formats::to_geojson(&a.geometry),
-                    NamedNode::new_unchecked(GEOJSON_LITERAL),
+                    geosparql::GEO_JSON_LITERAL,
                 )
                 .into()
             })

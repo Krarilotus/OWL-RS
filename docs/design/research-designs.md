@@ -165,7 +165,7 @@ L v2.0 (Apache-2.0); model licences are checked apart from runtime licences.
 
 **Evidence.** Measured here: palettes alone save 8.6 % of Wikidata lexemes' store with
 queries even, 3.3 % of DBpedia core's with queries 7 % slower
-(the suite run of 2 October, `benches/runs/2026-10-02.toml`); now `store.index_encoding =
+(the perf lab, 2 October, 5 runs after a restart); now `store.index_encoding =
 "compact"`. QLever's current writer stores a permutation relation by relation (the
 leading key per block in metadata, two columns per row), compresses each id column of a
 block with Zstd, and compresses its vocabulary with FSST applied twice (FSST: MIT).

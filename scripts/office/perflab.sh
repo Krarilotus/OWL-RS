@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A dataset in the perf lab on the office PC: load into an on-disk store, queries, then a
+# A dataset in the perf lab on the benchmark host: load into an on-disk store, queries, then a
 # restart from the checkpoint (open time and resident memory).
 #
 #   office-perflab.sh LABEL [DATASET-FILE QUERY-DIR [perf_lab args...]]

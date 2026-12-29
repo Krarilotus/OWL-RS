@@ -32,7 +32,8 @@ fn engine(extra: &[(&str, &str, &str)]) -> Engine {
     let geo = |local: &str| {
         NamedNode::new_unchecked(format!("http://www.opengis.net/ont/geosparql#{local}"))
     };
-    let wkt = |text: &str| Literal::new_typed_literal(text, geo("wktLiteral"));
+    let wkt =
+        |text: &str| Literal::new_typed_literal(text, nrese_rdf::vocab::geosparql::WKT_LITERAL);
     let type_ = NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
     let mut quads = vec![
         Quad::new(

@@ -61,6 +61,30 @@ fn a_query_no_rewrite_can_change_runs_no_pass() {
     }
 }
 
+/// Spec: every pass copies the whole pattern, for a cached query too. A join takes one of them where
+/// nothing is grouped by a key over it, and a second one, which may group its parts early, where a
+/// group with a key is.
+#[test]
+fn a_join_takes_one_pass_and_a_group_over_it_two() {
+    let engine = engine();
+    let snapshot = engine.snapshot();
+    let join = "?a <http://e/p>+ ?b . ?b <http://e/q> ?c";
+    for (text, passes) in [
+        (format!("SELECT * WHERE {{ {join} }}"), 1),
+        (
+            format!("SELECT * WHERE {{ ?a <http://e/r> ?d OPTIONAL {{ {join} }} }}"),
+            1,
+        ),
+        (format!("SELECT (COUNT(*) AS ?n) WHERE {{ {join} }}"), 1),
+        (
+            format!("SELECT ?c (COUNT(*) AS ?n) WHERE {{ {join} }} GROUP BY ?c"),
+            2,
+        ),
+    ] {
+        assert_eq!(optimised(&snapshot, &text, |_| {}).1, passes, "{text}");
+    }
+}
+
 /// Guard: each pass still changes the smallest shape it applies to, in the order
 /// [`optimise`] gives them, including a shape one pass exposes to the next (a
 /// one-input UNION that join-groups unwraps around a join the group then
@@ -75,9 +99,9 @@ fn each_pass_still_changes_the_shapes_it_applies_to() {
         "SELECT ?x (COUNT(*) AS ?n) WHERE { ?x <http://e/p> ?y . ?y <http://e/q> ?z } GROUP BY ?x";
     type Case = (&'static str, fn(&mut GraphPattern), &'static [&'static str]);
     let cases: [Case; 6] = [
-        // The parser's join of a path and a triple; join-groups puts the scans first.
+        // A path's group joined with a triple after it; join-groups puts the scans first.
         (
-            "SELECT * WHERE { ?a <http://e/p>+ ?b . ?b <http://e/q> ?c }",
+            "SELECT * WHERE { { ?a <http://e/p>+ ?b } ?b <http://e/q> ?c }",
             |_| {},
             &["join-groups"],
         ),

@@ -25,13 +25,15 @@ jobs:
           key: oracle
       - name: dump the differential tests' cases
         run: |
-          NRESE_ORACLE_DUMP="$PWD/oracle-dump" cargo test --locked -p nrese-sparql \
-            --test it -- native_differential_tests::native_results_equal_the_reference_on_random_queries \
-            native_differential_tests::pushed_filters_equal_the_reference \
-            native_differential_tests::computed_values_equal_the_reference
+          NRESE_ORACLE_DUMP="$PWD/oracle-dump" bash scripts/tests-ran.sh cargo test --locked -p nrese-sparql \
+            --test it -- native_differential_tests::seeded_native_results_equal_the_reference_on_random_queries \
+            native_differential_tests::seeded_pushed_filters_equal_the_reference \
+            native_differential_tests::seeded_computed_values_equal_the_reference
+          # A name that is gone is left out in silence, so each test's folder of cases is asked for.
+          [ "$(ls oracle-dump | wc -l)" = 3 ] || { echo "not all three tests wrote their cases: $(ls oracle-dump | tr '\n' ' ')" >&2; exit 1; }
       - name: Jena answers them
         run: |
-          docker build -q -t nrese-bench/jena:6.2.0 benches/competitors/jena
+          docker build -q -t nrese-bench/jena:6.3.0 benches/competitors/jena
           docker build -q -t nrese-bench/jena-oracle benches/oracle/jena
           docker run --rm -v "$PWD/oracle-dump:/cases" nrese-bench/jena-oracle /cases
       - name: compare

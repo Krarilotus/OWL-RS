@@ -1,5 +1,5 @@
-//! A literal of a datatype of the OWL 2 datatype map whose lexical form is outside that
-//! datatype's lexical space is ill-typed (RDF 1.1 Concepts §3.3). OWL 2 doesn't admit one
+//! A literal of a datatype of the OWL 2 datatype map, or of another of XML Schema's such as
+//! `xsd:date`, whose lexical form is outside that datatype's lexical space is ill-typed (RDF 1.1 Concepts §3.3). OWL 2 doesn't admit one
 //! (Structural Specification §5.7), and under D-entailment it is unsatisfiable (RDF 1.1
 //! Semantics §7.2): the store's rules see no clash in it without a range, so under
 //! `owl2-dl` and `owl2-ql`, while the store holds one, no read that rests on reasoning is
@@ -12,7 +12,8 @@ use crate::support::Writes;
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
 use nrese_store::{
     ConsistencyStatus, MutationCommand, MutationPipeline, MutationTicket, Requester,
-    SolutionsResultFormat, SparqlQueryRequest, SparqlUpdateRequest, StoreConfig, StoreService,
+    SolutionsResultFormat, SparqlQueryRequest, SparqlUpdateRequest, StatementOp, StatementsRequest,
+    StoreConfig, StoreService,
 };
 
 const PREFIXES: &str = "PREFIX : <http://example.org/> \
@@ -27,9 +28,14 @@ const READ: &str = "SELECT ?x WHERE { ?x a :U }";
 const REASON: &str = "ill-typed";
 
 /// The ill-typed literals, by the lexical form the reason names: an integer outside
-/// `xsd:integer`'s lexical space (the case found), a boolean outside `xsd:boolean`'s, and a
-/// string with a character XML 1.0 doesn't allow (the map's `xsd:string`).
-const ILL_TYPED: [(&str, &str); 3] = [
+/// `xsd:integer`'s lexical space (the case found), a boolean outside `xsd:boolean`'s, a
+/// string with a character XML 1.0 doesn't allow (the map's `xsd:string`), and three of
+/// datatypes outside the map: a day no year has, no duration, and `xsd:error`, whose lexical
+/// space is empty.
+const ILL_TYPED: [(&str, &str); 6] = [
+    ("\"2001-02-29\"^^xsd:date", "\"2001-02-29\""),
+    ("\"1 year\"^^xsd:duration", "\"1 year\""),
+    ("\"x\"^^xsd:error", "\"x\""),
     ("\"abc\"^^xsd:integer", "\"abc\""),
     ("\"yes\"^^xsd:boolean", "\"yes\""),
     ("\"zz\\u0001\"", "\"zz"),
@@ -147,6 +153,102 @@ fn a_store_holding_an_ill_typed_literal_is_told_neither_complete_nor_consistent(
     );
 }
 
+/// OWL 2 RL's rules read no literal of a datatype outside the map (OWL 2 Profiles §4.3, table 8),
+/// so an invalid one changes nothing under `owl2-rl`: the consistency, the word and the rows are
+/// those of a store with a valid one.
+#[test]
+fn an_invalid_date_changes_nothing_under_owl2_rl() {
+    let told = |schema: &str, date: &str| {
+        let pipeline = open("owl2-rl", None);
+        let data =
+            format!("INSERT DATA {{ :a :d {date} ; a :V . :V rdfs:subClassOf :U . {schema} }}");
+        update(&pipeline, &data);
+        let store = pipeline.store();
+        let mut request = SparqlQueryRequest::all(format!("{PREFIXES}{READ}"));
+        request.solutions_format = SolutionsResultFormat::Json;
+        let rows = store.execute_query(&request).expect("read").payload;
+        let rows = String::from_utf8(rows).expect("text");
+        assert!(rows.contains("http://example.org/a"), "{rows}");
+        (store.consistency(), read(store), rows)
+    };
+    for schema in ["", ":d rdfs:range xsd:date"] {
+        let valid = told(schema, "\"2000-02-29\"^^xsd:date");
+        assert_eq!(valid.0, ConsistencyStatus::Consistent, "{schema}");
+        assert_eq!(told(schema, "\"2001-02-29\"^^xsd:date"), valid, "{schema}");
+    }
+}
+
+/// A store whose undecided commits are refused (`gates.undecided = "refuse"`) with the OWL 2 QL
+/// check on takes an ill-typed label of either kind alike: the check withholds its verdict for
+/// `"x"^^xsd:integer`, and for an invalid date by the same rule.
+#[test]
+fn a_strict_ql_check_treats_an_invalid_date_as_an_ill_typed_integer() {
+    let outcome = |label: &str| {
+        let config = StoreConfig {
+            gates_undecided: nrese_store::UndecidedPolicy::Refuse,
+            ..StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On)
+        };
+        let pipeline = over(
+            &Arc::new(StoreService::new(config).expect("store")),
+            "owl2-ql",
+        );
+        update(&pipeline, "INSERT DATA { :a a :U }");
+        let written = commit(
+            &pipeline,
+            &format!("INSERT DATA {{ :a rdfs:label {label} }}"),
+        );
+        println!("LABEL {label}: {written:?}");
+        written.is_ok()
+    };
+    assert!(outcome("\"2000-02-29\"^^xsd:date"), "a valid label");
+    assert_eq!(
+        outcome("\"2001-02-29\"^^xsd:date"),
+        outcome("\"x\"^^xsd:integer")
+    );
+}
+
+/// An invalid literal of a datatype outside the map refuses no write: an update and a load are
+/// taken in each mode, under the datatype's own range too.
+#[test]
+fn an_invalid_literal_of_a_datatype_outside_the_map_refuses_no_write() {
+    let mut unmet = Vec::new();
+    for ruleset in ["owl2-rl", "owl2-ql", "owl2-dl"] {
+        for (literal, range) in [
+            ("\"2001-02-29\"^^xsd:date", "xsd:date"),
+            ("\"1 year\"^^xsd:duration", "xsd:duration"),
+            ("\"x\"^^xsd:error", "xsd:error"),
+        ] {
+            let data = [
+                format!(":a :d {literal} ."),
+                format!(":d a owl:DatatypeProperty ; rdfs:range {range} . :a :d {literal} ."),
+            ];
+            for data in data {
+                let pipeline = open(ruleset, None);
+                if let Err(why) = commit(&pipeline, &format!("INSERT DATA {{ {data} }}")) {
+                    unmet.push(format!("{ruleset}, an update, {data}: {why}"));
+                }
+                let dir = tempfile::tempdir().expect("dir");
+                let file = dir.path().join("data.ttl");
+                let prefixes = PREFIXES
+                    .replace("PREFIX ", "@prefix ")
+                    .replace("> ", "> . ");
+                std::fs::write(&file, format!("{prefixes}{data}")).expect("the file");
+                let pipeline = open(ruleset, None);
+                let loaded = pipeline.store().bulk_load(&nrese_store::BulkLoadRequest {
+                    files: vec![file],
+                    replace: false,
+                    graph: nrese_store::GraphTarget::DefaultGraph,
+                    invalid: Some(nrese_store::InvalidStatements::Strict),
+                });
+                if let Err(why) = loaded {
+                    unmet.push(format!("{ruleset}, a load, {data}: {why}"));
+                }
+            }
+        }
+    }
+    assert_none(&unmet, "a write is refused");
+}
+
 /// A well-typed literal keeps the profile's normal verdict. Under an integer range, both
 /// profiles refuse the ill-typed literal: DL, and QL by the ranged datatype check, which runs
 /// beside the assessment as on v1.5.0 (docs/spec/reasoning-semantics.md, consistency).
@@ -208,6 +310,77 @@ fn a_store_reopened_without_a_rebuild_still_withholds() {
         }
     }
     assert_none(&unmet, "a reopened store is told otherwise");
+}
+
+/// Spec (docs/spec/reasoning-semantics.md, a read inside a transaction reads its pending
+/// statements): a read inside a transaction that deleted the ill-typed literal's last statement
+/// isn't told that the store holds that literal, and one inside another transaction still is.
+#[test]
+fn a_literal_a_transaction_deleted_is_not_named_inside_it() {
+    let pipeline = open("owl2-dl", None);
+    update(&pipeline, "INSERT DATA { :a :d \"abc\"^^xsd:integer }");
+    let store = pipeline.store();
+    let (_, reasons) = read(store);
+    let named = |reasons: &[String]| reasons.iter().any(|r| r.contains("\"abc\""));
+    assert!(named(&reasons), "setup: {reasons:?}");
+    let request = SparqlQueryRequest::all(format!("{PREFIXES}{READ}"));
+    let prepared = store.prepare_query(&request).expect("the read parses");
+    for (body, still) in [
+        ("DELETE DATA { :a :d \"abc\"^^xsd:integer }", false),
+        ("INSERT DATA { :b :d \"well\" }", true),
+    ] {
+        let update = SparqlUpdateRequest::new(format!("{PREFIXES}{body}"));
+        let pending = StatementsRequest::new(vec![StatementOp::Update(update)]);
+        let mut told = Vec::new();
+        store
+            .run_query_pending_reporting(
+                &pending,
+                &prepared,
+                &nrese_store::CancellationToken::new(),
+                &mut Vec::new(),
+                |claim, _| {
+                    let status = claim.expect("a status");
+                    told = status.reasons.iter().map(|r| r.text.clone()).collect();
+                    None
+                },
+            )
+            .expect("the pending read runs");
+        let ill_typed = told.iter().any(|r| r.contains(REASON));
+        assert!(ill_typed, "{body}: the base's check stands: {told:?}");
+        assert_eq!(named(&told), still, "{body}: {told:?}");
+    }
+}
+
+/// Spec (contract A §6.5: a status pays per read only for what depends on that read): whether the
+/// store still holds the literal is read off its first statement. A version's second read counts
+/// no more deletions beside 3,200 statements with it than beside 64, where their commit deleted
+/// another. (The 16,000 before it keep that commit a run of its own in the index: a run at most
+/// four times as long as the next is merged with it, and the deletion goes.)
+#[cfg(debug_assertions)]
+#[test]
+fn a_second_read_seeks_the_ill_typed_literal_to_its_first_statement() {
+    use nrese_engine::witness::{Site, get};
+    let before: String = (0..16_000).map(|i| format!(":o{i} :p :o . ")).collect();
+    let counted = [64, 3_200].map(|n| {
+        let pipeline = open("owl2-dl", None);
+        update(
+            &pipeline,
+            &format!("INSERT DATA {{ :a :d \"well\" . {before} }}"),
+        );
+        let held: String = (0..n)
+            .map(|i| format!(":s{i} :d \"abc\"^^xsd:integer . "))
+            .collect();
+        let body = format!("DELETE DATA {{ :a :d \"well\" }} ; INSERT DATA {{ {held} }}");
+        update(&pipeline, &body);
+        let store = pipeline.store();
+        read(store);
+        store.clear_query_cache();
+        let before = get(Site::TombstoneWords);
+        let (_, reasons) = read(store);
+        assert!(reasons.iter().any(|r| r.contains("\"abc\"")), "{reasons:?}");
+        get(Site::TombstoneWords) - before
+    });
+    assert!(counted[1] <= counted[0] + 5, "tombstone words: {counted:?}");
 }
 
 /// Deleting the literal restores the profile's normal verdict; on disk, after a reopen without

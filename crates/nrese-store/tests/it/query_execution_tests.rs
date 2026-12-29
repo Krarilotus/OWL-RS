@@ -317,3 +317,77 @@ fn jenas_default_graph_name_as_the_dataset() {
         "{text}"
     );
 }
+
+/// An output that fails with `0`, as a full disk or a client gone does.
+struct Fails(io::ErrorKind);
+
+impl Write for Fails {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(self.0.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Err(self.0.into())
+    }
+}
+
+/// Spec: an answer the asked format can't hold is the request's to change; an output that
+/// fails (a full disk, a client gone) is not, whichever read writes it
+/// (`StoreError::is_request_error`, which transports tell the two apart by).
+#[test]
+fn only_what_a_format_cannot_hold_is_the_requests_fault() {
+    use nrese_store::{
+        GraphReadRequest, GraphResultFormat, GraphTarget, ReadContext, ReadScope,
+        SolutionsResultFormat, StatementPattern,
+    };
+    type Sink<'a> = &'a mut dyn Write;
+    let store = StoreService::new(StoreConfig::in_memory()).expect("store");
+    store
+        .execute_update_str("INSERT DATA { <urn:s> <http://example.org/> \"\\u0001\" }")
+        .expect("insert");
+    let token = CancellationToken::new();
+    let query = |text: &str, out: Sink<'_>, graph| {
+        let mut prepared = PreparedQuery::parse(&SparqlQueryRequest::all(text)).expect("parse");
+        let solutions = match graph {
+            GraphResultFormat::RdfXml => SolutionsResultFormat::Xml,
+            _ => SolutionsResultFormat::Json,
+        };
+        prepared.set_formats(solutions, graph);
+        store.run_query(&prepared, &token, out)
+    };
+    let read = ReadContext::new(ReadScope::All);
+    let select = |out: Sink<'_>, graph| query("SELECT ?o WHERE { ?s ?p ?o }", out, graph);
+    let construct = |out: Sink<'_>, graph| query("CONSTRUCT WHERE { ?s ?p ?o }", out, graph);
+    let graph = |out: Sink<'_>, format| {
+        let target = GraphTarget::DefaultGraph;
+        let request = GraphReadRequest { target, format };
+        store.write_graph(&read, &request, out).map(|_| ())
+    };
+    let statements = |out: Sink<'_>, format| {
+        let every = StatementPattern::default();
+        store
+            .write_statements(&read, &every, format, out)
+            .map(|_| ())
+    };
+    type Read<'a> = &'a dyn Fn(Sink<'_>, GraphResultFormat) -> Result<(), StoreError>;
+    let reads: [(&str, Read<'_>); 4] = [
+        ("SELECT", &select),
+        ("CONSTRUCT", &construct),
+        ("a graph", &graph),
+        ("statements", &statements),
+    ];
+    for (name, read) in reads {
+        let held = read(&mut io::sink(), GraphResultFormat::RdfXml).expect_err(name);
+        assert!(held.is_request_error(), "{name}: {held:?}");
+        // The last two are kinds a writer refuses with, here the output's own.
+        for kind in [
+            io::ErrorKind::StorageFull,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::InvalidData,
+        ] {
+            let failed = read(&mut Fails(kind), GraphResultFormat::NTriples).expect_err(name);
+            assert!(!failed.is_request_error(), "{name}: {failed:?}");
+        }
+    }
+}

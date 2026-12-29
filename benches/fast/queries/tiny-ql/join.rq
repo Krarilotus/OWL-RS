@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT ?x WHERE { ?x e:p _:m ; e:few 1 }

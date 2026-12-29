@@ -181,3 +181,98 @@ fn prepared_algebra_runs_ql_once_even_with_warm_probe_caches() {
         assert!(report.is_none());
     }
 }
+
+/// Spec: an atom that the axioms imply in one other way is written beside the pattern's others, as
+/// the plan would put it: a join is left only where they imply it in several. The two `:few` are the
+/// answers, one by its `:p` and one by its class.
+#[test]
+fn an_atom_implied_one_way_is_rewritten_into_the_pattern() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let data = "@prefix : <http://e/> .
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom owl:Thing ] .
+        :ann a :A ; :few 1 . :bob :p :n ; :few 1 . :cid a :A . :dan :few 1 .";
+    let mut tx = engine.transaction();
+    for quad in RdfParser::from_format(RdfFormat::Turtle).for_reader(data.as_bytes()) {
+        tx.insert(quad.unwrap().as_ref());
+    }
+    tx.commit().unwrap();
+    let snapshot = engine.snapshot();
+    let options = QueryOptions {
+        ql: Some(Arc::new(crate::ql::QlRewriting::new(crate::ql::Closure {
+            lists: true,
+        }))),
+        ..QueryOptions::default()
+    };
+    let text = "SELECT ?x WHERE { ?x <http://e/p> _:m ; <http://e/few> 1 }";
+    let query = Query::parse(text, None).unwrap();
+    let (prepared, report) = prepare_ql_query(&snapshot, &query, &options).unwrap();
+    assert!(report.unwrap().branches > 1, "rewritten: {prepared}");
+    let join = |node: Node<'_>| matches!(node, Node::Pattern(GraphPattern::Join { .. }));
+    assert!(!prepared.pattern().find(&mut |n| join(n)), "{prepared}");
+    let crate::QueryResults::Solutions(rows) =
+        crate::evaluate_query(&snapshot, &query, &options).unwrap()
+    else {
+        panic!("solutions")
+    };
+    let mut found: Vec<_> = rows
+        .map(|row| row.unwrap().get("x").unwrap().to_string())
+        .collect();
+    found.sort();
+    assert_eq!(found, ["<http://e/ann>", "<http://e/bob>"]);
+}
+
+/// Spec: a value is drawn wherever the query draws one, in what an endpoint is sent too (a call
+/// repeated for more rows would draw anew). The query must make a call its own pattern asks for
+/// without `SILENT`, to an endpoint named or a variable's; a call inside a `SERVICE`'s body is
+/// that endpoint's to make, and a vector search calls none. A LIMIT leaves BINDs and UNIONs whole
+/// for any call to an endpoint, and for a vector search that isn't an OPTIONAL's whole right side.
+#[test]
+fn a_service_body_draws_but_its_calls_are_the_endpoints() {
+    let found = |body: &str| {
+        let text = format!("PREFIX e: <urn:e:> SELECT * {{ {body} }}");
+        let query = nrese_sparql_syntax::SparqlParser::new().parse_query(&text);
+        crate::native::sideways::calls(pattern_and_form(&query.unwrap()).0)
+    };
+    let search = "SERVICE <urn:nrese:vector:search> { ?v <urn:nrese:vector:near> \"[1]\" }";
+    let grouped = format!("?s e:p ?o OPTIONAL {{ ?s e:r ?v {search} }}");
+    let draw = "?s e:p ?o BIND(RAND() AS ?r)";
+    let silent = format!("SERVICE SILENT e:a {{ {draw} }}");
+    let required = format!("SERVICE e:a {{ {draw} }}");
+    for (body, draws, calls_required, reads_whole) in [
+        ("?s e:p ?o", false, false, false),
+        (draw, true, false, false),
+        (silent.as_str(), true, false, true),
+        (required.as_str(), true, true, true),
+        (
+            "SERVICE e:a { ?s e:p ?o } BIND(RAND() AS ?r)",
+            true,
+            true,
+            true,
+        ),
+        (
+            "SERVICE SILENT e:a { SERVICE e:b { ?s e:p ?o } }",
+            false,
+            false,
+            true,
+        ),
+        ("SERVICE ?a { ?s e:p ?o }", false, true, true),
+        (
+            "?s e:p ?o FILTER EXISTS { SERVICE e:a { ?s e:q ?o } }",
+            false,
+            true,
+            true,
+        ),
+        (
+            "?s e:p ?o OPTIONAL { SERVICE e:a { ?s e:q ?t } }",
+            false,
+            true,
+            true,
+        ),
+        (search, false, false, false),
+        (grouped.as_str(), false, false, true),
+    ] {
+        assert_eq!(found(body), (calls_required, reads_whole, draws), "{body}");
+    }
+}

@@ -129,7 +129,7 @@ async fn ql_version_endpoint_matches_the_reasoning_marker() -> Result<(), Box<dy
         ReasonerConfig::for_mode(ReasoningMode::Owl2Ql),
     )?;
     let marker = state.store().reasoning_state().expect("reasoning marker");
-    let response = nrese_server::build_app(state)
+    let response = crate::support::build_app(state)
         .oneshot(Request::builder().uri("/version").body(Body::empty())?)
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
@@ -145,6 +145,7 @@ async fn ql_version_endpoint_matches_the_reasoning_marker() -> Result<(), Box<dy
     Ok(())
 }
 
+/// Spec: http-api.md, `/version` says which surfaces are on; both are switched off here.
 #[tokio::test]
 async fn version_endpoint_reflects_disabled_optional_surfaces()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -167,12 +168,14 @@ async fn version_endpoint_reflects_disabled_optional_surfaces()
 
     assert_eq!(response.status(), StatusCode::OK);
     let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
-    let text = String::from_utf8(body.to_vec())?;
-    assert!(text.contains("\"operator_surface_enabled\":false"));
-    assert!(text.contains("\"metrics_enabled\":false"));
+    let json: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(json["operator_surface_enabled"], false, "{json}");
+    assert_eq!(json["metrics_enabled"], false, "{json}");
     Ok(())
 }
 
+/// Spec: config-reference.md, `server.deployment_posture`: `read-only-demo` disables SPARQL
+/// Update, `TELL`, Graph Store writes and the admin mutation surfaces, and `/version` says so.
 #[tokio::test]
 async fn read_only_demo_reports_disabled_write_surfaces() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -192,12 +195,16 @@ async fn read_only_demo_reports_disabled_write_surfaces() -> Result<(), Box<dyn 
 
     assert_eq!(response.status(), StatusCode::OK);
     let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
-    let text = String::from_utf8(body.to_vec())?;
-    assert!(text.contains("\"deployment_posture\":\"read-only-demo\""));
-    assert!(text.contains("\"graph_write_enabled\":false"));
-    assert!(text.contains("\"sparql_update_enabled\":false"));
-    assert!(text.contains("\"tell_enabled\":false"));
-    assert!(text.contains("\"admin_surface_enabled\":false"));
+    let json: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(json["deployment_posture"], "read-only-demo", "{json}");
+    for surface in [
+        "graph_write_enabled",
+        "sparql_update_enabled",
+        "tell_enabled",
+        "admin_surface_enabled",
+    ] {
+        assert_eq!(json[surface], false, "{surface}: {json}");
+    }
     Ok(())
 }
 
@@ -472,27 +479,8 @@ async fn operator_runtime_diagnostics_endpoint_returns_json()
     Ok(())
 }
 
-#[tokio::test]
-async fn operator_reasoning_diagnostics_endpoint_exposes_reject_baseline()
--> Result<(), Box<dyn std::error::Error>> {
-    let app = test_app()?;
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/ops/api/diagnostics/reasoning")
-                .method(Method::GET)
-                .body(Body::empty())?,
-        )
-        .await?;
-
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
-    let text = String::from_utf8(body.to_vec())?;
-    assert!(text.contains("reject_diagnostics"));
-    assert!(text.contains("rule-premises-plus-commit-delta-attribution"));
-    Ok(())
-}
-
+/// Spec: OWL 2 RL's cax-sco: `alice`, a `Child`, is a `Parent`, the one statement the update
+/// makes the rules infer; the diagnostics' `last_run` is that commit's run.
 #[tokio::test]
 async fn owl2_rl_update_surfaces_last_reasoning_run_in_operator_diagnostics()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -530,13 +518,15 @@ async fn owl2_rl_update_surfaces_last_reasoning_run_in_operator_diagnostics()
 
     assert_eq!(diagnostics_response.status(), StatusCode::OK);
     let body = axum::body::to_bytes(diagnostics_response.into_body(), usize::MAX).await?;
-    let text = String::from_utf8(body.to_vec())?;
-    assert!(text.contains("\"last_run\""));
-    assert!(text.contains("\"completed\""));
-    assert!(text.contains("\"ruleset\":\"owl2-rl\""));
-    assert!(text.contains("\"inferred_inserted\""));
-    assert!(text.contains("\"rounds\""));
-    assert!(text.contains("\"elapsed_micros\""));
+    let json: serde_json::Value = serde_json::from_slice(&body)?;
+    let run = &json["last_run"];
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(run["ruleset"], "owl2-rl", "{run}");
+    assert_eq!(run["inferred_inserted"], 1, "{run}");
+    assert_eq!(run["inferred_deleted"], 0, "{run}");
+    assert_eq!(run["consistency_violations"], 0, "{run}");
+    assert!(run["rounds"].as_u64().is_some_and(|n| n > 0), "{run}");
+    assert!(run["elapsed_micros"].is_u64(), "{run}");
     Ok(())
 }
 

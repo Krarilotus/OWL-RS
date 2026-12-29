@@ -117,7 +117,10 @@ fn explanation_refusal_applies_to_inferences_and_assertions() {
     store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
     let scope = |inferred: bool| {
         nrese_store::ReadScope::Graphs(Arc::new(nrese_sparql::GraphAccess {
-            graphs: vec![format!("{EX}open")],
+            patterns: nrese_sparql::GraphPatterns {
+                graphs: vec![format!("{EX}open")],
+                ..nrese_sparql::GraphPatterns::default()
+            },
             inferred,
             ..nrese_sparql::GraphAccess::default()
         }))

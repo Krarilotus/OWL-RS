@@ -17,21 +17,22 @@ store whose asserted data is inconsistent. This one holds statements that are no
 
 1. A bulk load loads every valid statement. Each invalid one goes into the repository's
    quarantine: its text verbatim (within the limits of §2), file, the document's line, the
-   reason, and the load. RDF/XML and JSON-LD are the exception: the record has no text and
-   no line, and stands for the whole node element or top-level node object the parser
-   skipped, which can hold several statements. An error after which the parser reads no
+   reason, and the load. In RDF/XML and JSON-LD the record stands for the whole outermost
+   node element or top-level node object the parser skipped, which can hold several
+   statements. An error after which the parser reads no
    further stops the load and commits nothing: malformed XML or JSON, any error in N3 or
    Binary RDF, a read error, and a file that ends inside a statement or a directive, which
    may be cut off (its error says so, with the line the statement starts on). A last
    statement without a line end is not cut: it loads. A Turtle or TriG string still open at
    the end of the file is a cut too, whatever follows its quote (a stray quote with no other
    after it, say). Recovery looks for a malformed string's closing quote within 1 MiB of
-   where the string starts, counted in bytes (§2's limit), whatever the parser has already
+   where the string starts, counted in bytes, whatever the parser has already
    read: past that the load stops too, with the string's line. A malformed statement whose
-   end recovery finds is quarantined however long it is, its text `truncated` past 1 MiB.
+   end recovery finds is quarantined however long it is, its text `truncated` as in §2.
 2. Quarantined statements are not data: queries, reasoning, exports and statistics don't
    see them. By construction: they never reach the engine.
-3. The load warns: its report carries the count, the load's id and the first examples
+3. The load warns: its report carries the number of statements it lost, the number of records
+   that hold them, the load's id and the first examples
    (file, line, reason; at most 5, in the files' order whatever the threads did); the CLI
    prints them, the import endpoints return them, the log names the first 20.
 4. Resolution later: list, export, fix, then re-admit through the commit pipeline, or
@@ -41,68 +42,130 @@ store whose asserted data is inconsistent. This one holds statements that are no
    statements API, sessions, `TELL`) stay strict: they answer their client at once.
 6. `store.invalid_statements = "quarantine" | "strict"`, default `quarantine`; a load may
    ask for either (`--strict`, `--quarantine`; `invalid=` on the import endpoints).
+7. One invalid statement is read, not quarantined, strict or not: `"x"^^rdf:langString` without a
+   language tag, which earlier versions exported, is the plain string `"x"` in a replacing load
+   and in any load of RDF/XML, JSON-LD and Binary RDF ([older
+   exports](../ops/backups.md#older-exports)). An adding load of the other formats quarantines it.
+
+The statements lost are the ones that the corrected file would add: what is skipped is counted, not
+only what is wrong in it. The count is exact only where that is certain; elsewhere the report says
+"at least":
+
+- **N-Triples, N-Quads:** a line is one statement. That is exact where the line reads as a single
+  one once what its IRIs can't hold is percent-encoded. If it doesn't, is longer than 1 MiB, or has
+  a `<` in an IRI, it is "at least" one: there may be a second one on it, as where files are
+  joined without a line end. A line that doesn't start with `<` or `_`, a byte order mark aside,
+  counts as none, "at least": `VERSION`, or the rest of a statement with a line break in a string.
+- **RDF/XML, Turtle, TriG:** a term that is refused, an IRI, a language tag or the datatype of a
+  language string without a tag, doesn't stop the reader: it reads the statement or element on,
+  gives nothing more of it, and counts what it would have given; so it does with the block of a TriG
+  graph whose name is refused. Read to its end, only such terms were wrong and the count is exact,
+  but where a Turtle or TriG IRI holds a character that none can: its `>` may be missing. What can't
+  be read ends the count, as do an escape that is none and a prefix that isn't declared: it is what
+  was read until there, or one, "at least". A Turtle or TriG directive counts as none, "at least",
+  since it may have taken a statement with it. RDF/XML's statements before the error were loaded and
+  don't count.
+- **JSON-LD:** never exact. A skipped element counts as one.
+
+The count is made in the pass that reads the document, never by a second one. What can't be read to
+its end counts as one at least, though it may hold none. A load that quarantined anything reports
+one statement at least, also where its records count as none. How much of a text is kept, or whether
+the file is still there for it (section 2), changes nothing of the count.
 
 ## 2. What is kept
 
 The parser reports the statement an error is in (`RdfSyntaxError::statement`): its span in
 the document, from its first character to where parsing resumed after it, the `@base` and
 `@prefix` directives in effect, and its TriG block's graph. The line formats give the
-line; Turtle and TriG the statement up to its `.` (the recovery's own unit). The loader
-reads the span's bytes back from the file: built on the error path only.
+line; Turtle and TriG the statement up to its `.` (the recovery's own unit); RDF/XML the
+outermost node element and JSON-LD the element of the document's array, by their byte
+offsets. The loader reads the span's bytes back from the file. An RDF/XML or JSON-LD file is
+parsed in its order, so it is read back in that order too, 64 KiB at a time, and a piece gives the
+line of every bad element in it and the text of each that lies whole in it; another is read alone.
+Built on the error path only. Records of these two formats are made beside the parser, the last of
+them at the file's end: one made after a change of the file has no text and no line.
+
+**A file mustn't be changed while it is loaded.** What is read back is only of the file the parser
+itself opened: its length and the time it was written are the same before and after the reading,
+and, except on Windows, its number and the time of its last change, which renaming it moves too. If
+they aren't, or the file can't be read again, the load goes on, and the record has no text; nor a
+line, but in Turtle and TriG, whose parser counts the lines itself. The lines before a part of a
+file of N-Triples or N-Quads are counted through its path: where that leads to another file by
+then, as when a directory's link is switched, the record has no line, and neither has the log or
+the error that ends a load: they give the byte, and no place where that is the file's first.
+The record has its text only where an earlier bad statement of the file was read again before,
+which keeps the file open for the next
+ones. So it is on Windows with a file that is removed: open, it stays readable.
+
+What this can't see:
+
+- **A file overwritten** during its load with as many bytes and no later time: the file system's
+  clock is coarse or, on Windows, somebody set the time back, or the program that writes the file
+  hasn't closed it yet. The record can then hold a text the load never read, as the data can, and
+  a line counted in it.
+- **On Windows, another file put in its place** with the same length and time: it can give the
+  text, and in N-Triples and N-Quads the line.
+- **A path that leads to another file and back again,** if the lines before a part of N-Triples or
+  N-Quads are counted in between: the lines told of that part, in the log, the records and the
+  error that ends the load, can be wrong.
+- **In Turtle and TriG, a file overwritten** after the reading that finds its parts and before a
+  part is begun, or replaced before the part is opened: the part is read as the file is by then,
+  with the prefixes and the first line of before. Its data, and its records' lines, are then of
+  both.
 
 A record (`QuarantinedStatement`, one JSON line):
 
 | field | |
 |---|---|
 | `id` | `<load>.<file>.<offset>`: unique, the same whatever the threads did |
-| `load`, `file`, `line`, `column` | the load, the file as given, where the statement starts (from 1) |
-| `reason` | the parser's message |
+| `load`, `file`, `line`, `column` | the load, the file as given, where the statement starts (from 1); in N-Triples and N-Quads a line ends in `\n`, `\r` or `\r\n` |
+| `reason` | the parser's message, after the byte it is about where the record has no line |
 | `format` | the file's format, as its extension |
-| `text` | the statement verbatim; `truncated` past 1 MiB, `not_utf8` where its bytes aren't UTF-8 (then lossy) |
-| `context` | the directives in effect (Turtle, TriG), as `@base`/`@prefix` lines |
+| `text` | the statement verbatim; none where the file was changed or gone before it was read back; `truncated` past `store.quarantine_text_bytes` (1 MiB), before a character that would pass it, `not_utf8` where its bytes aren't UTF-8 (then lossy) |
+| `context` | what was in effect: `@base`/`@prefix` lines (Turtle, TriG); the document type, where it declares entities, and the `rdf:RDF` start tag (RDF/XML); the document's `@context` (JSON-LD). An RDF/XML or JSON-LD one past `store.quarantine_text_bytes` is left out, as is any once the contexts of the load's records together would pass `store.quarantine_context_bytes` (256 MiB), and the record `truncated` |
 | `graph` | its TriG block's graph |
 | `target` | the load's graph for a triple format (none: the default graph) |
 | `base` | the base IRI the file was read with |
 | `blank_nodes` | the prefix the load gave its blank-node labels |
 
 With `context`, `graph`, `target` and `base` the text reads on its own, into the place the
-load would have put it. RDF/XML and JSON-LD give the reason only, no text and no line
-(`line` and `column` 0; an RDF/XML reason starts with the byte offset where the parser
-kept one): their recovery skips an element whose end the parser knows only after the
-error. Re-admitting one takes the fixed text.
+load would have put it; a JSON-LD text without a context is read as an array's one element,
+which it was. A record without its text takes a fix, and one with its context left out a fix that
+brings its own; so does an RDF/XML or JSON-LD record of an earlier version, which has no text,
+context or line. In JSON-LD the fix for a record without a context that is `truncated` or has no
+text is a whole document.
 
 ## 3. Where it is kept
 
 `quarantine/` of the repository's data directory, beside `namespaces.json`:
 
 - `load-<id>.jsonl`: one file per load that quarantined something, written as the load
-  goes (`load-<id>.partial`) and renamed once the load committed. A load that fails or is
-  cancelled removes its file, and `quarantine/` if that leaves it empty; a `.partial`
-  found at a start is from a load that didn't
-  commit (a crash between the engine's commit and the rename loses that load's
-  quarantine, not its data) and is removed.
-  The rename is made durable by syncing the directory. If the rename or that sync fails
-  with the file under its name (a failed rename may still have moved it), the name isn't
-  durable. A load that published nothing then takes its file back: it removes the file
-  and syncs the directory again, so that sending it again doesn't quarantine its
-  statements twice. Only when both hold does its error call sending it again safe;
-  otherwise the error names the file the load's quarantine may have been kept as: if
-  that file is there, the load isn't sent again; if it isn't, sending it again is safe,
-  and a restart before it is sent again calls for a second check. A file removed whose
-  removal wasn't made durable can come back after a power loss, which restarts the
-  server; a check after the restart sees what the disk kept, and the load sent again
-  syncs the directory, which makes the removal durable.
-  A load that published keeps its file, listed and counted, so that its statements can
-  still be reviewed; its error names the load, and a power loss may lose the file.
-
-  If a rename reports an error and looking for the file under its name then fails too,
-  the file was never seen there: its records are not counted, and the error says they
-  may be listed. Counting them would over-count whenever the rename didn't move the
-  file. The limit: if the rename did move it, the listing shows the records while the
-  open count leaves them out, until the next start counts the files again; resolving one
-  of them meanwhile lowers no count. The same can
-  happen to a load that published nothing when that check fails and taking the file
-  back then fails with an error other than the file not being there.
+  goes (`load-<id>.partial`). Before the load publishes (or, changing nothing, is done),
+  the file is synced and renamed to `load-<id>.<revision>.waiting`, with the revision the
+  load will have, and the directory synced: the two syncs a load with invalid statements
+  pays, and one without pays none. Once the load is in the store, the file is renamed to
+  its listed name; if that rename reports an error and the file isn't under that name, it
+  stays waiting and is listed from the next start on (the log says so). A load that fails
+  or is cancelled before that removes its file, and
+  `quarantine/` if that leaves it empty; a `.partial` found at a start is from such a load
+  and is removed. If the file can't be made durable under its waiting name, the load is
+  refused and publishes nothing.
+  A refused load takes its waiting file away at once: the next commit takes the revision
+  it waited for. It empties the file and syncs it, then removes it (an empty `quarantine/`
+  may stay); an empty waiting file is a withdrawn one. If neither works, the refusal is
+  told as it is and the log names the file at error level: after a restart, its statements
+  may be listed although the load never was. The same holds for a crash in the moment
+  between a refusal by the engine and the withdrawal, where another commit took the
+  writer's place first.
+  Where the load's outcome is unknown, the file waits, and so does the store, which takes
+  no commit until it opens again. Each start decides about every waiting file before
+  anything commits: where the store holds its revision the file is renamed to its listed
+  name, otherwise, or where it is empty, it is removed; then the directory is synced,
+  whether anything waited or not, so that a decision whose sync failed is made durable by
+  the next start. A rename or removal that fails there fails the start; the next one
+  decides.
+  Decided once: a file under its listed name is never decided again. Under `OsBuffered`, a
+  load acknowledged and lost in a power loss can leave its file listed.
 - `resolutions.jsonl`: append-only, one record per resolved statement (`outcome`
   `readmitted` with the commit's revision, or `discarded`; when; the repairs; the text
   admitted where it isn't the quarantined one; a note). On open, an incomplete final
@@ -114,6 +177,15 @@ error. Re-admitting one takes the fixed text.
   again, and the log is rewritten without it (aside, synced, renamed) before anything
   commits, so a later commit at that revision can't bring it back.
 
+`converted-<revision>-<time>.jsonl` lies beside them and is no part of the quarantine: the statements
+the commit of that revision changed when it made the store's language strings without a
+language plain ones ([limits](../limits.md#language-datatypes)). A line has `was` and `now`, whole
+statements in N-Quads, the `reason`, and `joined` where the store held `now` already; lines with
+one `now` became one statement. The file is written aside, synced and named before the commit is
+made. If that commit never was, after a crash or a failed try, the next open removes the file; the
+others stay. While a store isn't in the new format yet, such a file says that a part of it is
+converted, and the store opens only once the rest is. Neither image backups nor replicas carry it: archive it with them.
+
 Both survive restarts; checkpoints and the WAL don't touch them. Image backups and
 restores carry the engine's files only, as for the namespaces: a restored store starts
 with the quarantine its directory has. A store in memory keeps them in memory.
@@ -121,12 +193,13 @@ with the quarantine its directory has. A store in memory keeps them in memory.
 Costs nothing without errors: the directory and a load's file come with its first
 invalid statement. On the success path a load creates one collector (its id and file list),
 the Turtle parser copies four counters per statement (where it starts, resolved to a line
-only for an error), and the line formats do nothing new.
+only for an error), the RDF/XML parser one offset per element and, once, the document's
+start, the JSON-LD parser one range per element, and the line formats do nothing new.
 
 ## 4. Re-admission
 
 `quarantine::readmit(pipeline, requester, ticket, id, Readmission)` builds the statement's
-document (its directives, its TriG block, the text kept or the fix given, the repairs
+document (its context, its TriG block, the text kept or the fix given, the repairs
 asked for applied in order), parses it (still invalid: an error, the statement stays
 open), and applies it as `MutationCommand::Statements` (an `Add` of that payload, into the
 load's graph for a triple format) through `MutationPipeline::apply`: the same gates,
@@ -147,20 +220,22 @@ Repairs (`Repair`), on request only:
 
 - `percent-encode-iris`: inside `<…>`, a `%` that starts no escape becomes `%25`, and a
   character IRIs can't hold (space, `"`, `{`, `}`, `|`, `^`, `` ` ``, controls) its
-  percent-encoded UTF-8; strings and comments stay as they are. The Claros case.
+  percent-encoded UTF-8; strings and comments stay as they are. The Claros case. Refused
+  for RDF/XML and JSON-LD, which don't write IRIs so.
 
 Blank nodes: the load gave its labels a prefix (`blank_nodes`), so the statement's
 `_:b1` is the store's `_:<prefix>b1`. The pipeline's payloads get fresh blank nodes
 (`RdfPayload`, like `INSERT DATA`); a statement with blank nodes is refused unless the
-request accepts fresh ones (`fresh_blank_nodes`). To keep them the load's, the pipeline's
-statements payload would need RDF4J's `preserveNodeId` for adds (the v2.0 core thread's
-gated write path; proposed, not done).
+request accepts fresh ones (`fresh_blank_nodes`). An add can keep its payload's labels
+(`StatementOp::add`, RDF4J's `preserveNodeId`), but a re-admission doesn't use it: to name
+the load's nodes, its labels would need the load's prefix first.
 
 ## 5. The API proposed
 
 Store (done): `StoreService::quarantine()` with `open_count`, `list(QuarantineFilter)`
 (by load, open/resolved/all, offset and limit), `get(id)`, `export(filter, writer)` (JSON
-lines, streamed), `discard(ids, note)` (all or none); `quarantine::readmit`.
+lines, streamed), `discard(ids, note)` (all or none); `quarantine::readmit`. `list` and `get` hold
+what they return: they copy no other record.
 
 HTTP (proposed, administrators, per repository):
 
@@ -180,6 +255,5 @@ discard ID…|readmit ID [--repair percent-encode-iris] [--text TEXT]`.
 
 - The HTTP endpoints and CLI of §5, once the API is agreed.
 - Blank nodes kept the load's on re-admission (§4): the write path's extension.
-- RDF/XML and JSON-LD text: the recovery would have to return the element's span.
 - A Turtle-load case in the fast suite: the cost claim of §3 is measured on N-Triples
   loads and by a parse timing of a generated Turtle file (performance.md lab log).

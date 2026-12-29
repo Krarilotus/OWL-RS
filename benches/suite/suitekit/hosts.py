@@ -274,9 +274,14 @@ def jobs_dir() -> Path:
     return folder / "jobs" if folder else Path.home() / "owlrs" / "private" / "bench-jobs"
 
 
+def git_inputs(job: dict) -> int:
+    """A job's git inputs: the fleet stages one, its checkout."""
+    return sum("git" in item.get("source", {}) for item in job.get("inputs", []))
+
+
 def write_job(path: Path, text: str, checkout: str | Path, jobs: Iterable[dict]) -> Path:
     for job in jobs:
-        if sum("git" in item.get("source", {}) for item in job.get("inputs", [])) > 1:
+        if git_inputs(job) > 1:
             raise ValueError(f"{job['id']}: fleet stages only the checkout Git input")
     path = private_output(path, checkout)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -348,7 +353,6 @@ def lacking(needs: list[str], registry: dict | None = None, name: str | None = N
 
 
 def docker_image_id(name: str) -> str | None:
-    import subprocess
     try:
         done = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", name],
                               capture_output=True, text=True, timeout=60)
@@ -369,7 +373,6 @@ def image(name: str, registry: dict | None = None, host: str | None = None, insp
     manifest = registry.get("assets", {}).get("images")
     if not (here and here[1].get("assets") and manifest):
         return name
-    import json
     try:
         entries = json.loads((Path(registry["assets"]["root"]) / manifest).read_text(encoding="utf-8"))["images"]
     except (OSError, ValueError, KeyError):

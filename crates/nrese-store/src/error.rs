@@ -6,6 +6,8 @@ use nrese_sparql::{QueryEvaluationError, UpdateError};
 use nrese_sparql_syntax::SparqlSyntaxError;
 use thiserror::Error;
 
+use crate::shacl::SHAPES_DIAGNOSTIC_BYTES;
+
 pub type StoreResult<T> = Result<T, StoreError>;
 
 /// Exact answers that can't be proven complete ([`StoreError::Incomplete`]): their status,
@@ -36,6 +38,10 @@ pub enum StoreError {
     Configuration(String),
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
+    /// The format the request asks for can't hold the answer (RDF/XML a predicate that is no
+    /// XML name, XML a control character, JSON-LD a triple term): the writer's sentence.
+    #[error("{0}")]
+    Unwritable(#[source] std::io::Error),
     /// An engine error other than a refusal for memory, which is the request's memory error
     /// (`From<EngineError>`).
     #[error("storage engine error: {0}")]
@@ -70,23 +76,23 @@ pub enum StoreError {
     /// A materialisation was stopped; the previous inferred stack stands.
     #[error("materialisation cancelled")]
     MaterialisationCancelled,
-    /// A recomputation published its inferred statements, then couldn't record them (the
-    /// reasoning state file): the store holds the new inferences, unrecorded.
-    #[error("the inferences were recomputed and published, but not recorded: {0}")]
-    InferencesNotRecorded(#[source] Box<StoreError>),
+    /// A write installed `revision`, and a later step of it failed: the store holds the change.
+    /// Told from the route's install record, whatever the kind of `cause`.
+    #[error("published at revision {revision}, then failed: {cause}")]
+    Installed {
+        revision: u64,
+        cause: Box<StoreError>,
+    },
     /// A long operation stopped because the process reached its memory limit
-    /// ([`crate::StoreConfig::process_memory_bytes`]); nothing of it was applied.
-    #[error(
-        "stopped at the process's memory limit ({} MiB); nothing was applied",
-        .limit / (1 << 20)
-    )]
+    /// ([`crate::StoreConfig::process_memory_bytes`]); nothing of it was applied. What went
+    /// before it may be ([`Self::Installed`]), so its text names the cause alone.
+    #[error("stopped at the process's memory limit ({} MiB)", .limit / (1 << 20))]
     ProcessMemoryLimit { limit: u64 },
     /// A long operation stopped because the process's memory couldn't be read, so its
     /// memory limit couldn't be enforced (`nrese_exec::memory::Unread`); nothing of it was
-    /// applied.
+    /// applied. Its text as [`Self::ProcessMemoryLimit`]'s.
     #[error(
-        "stopped: the process's memory couldn't be read to hold it to its limit ({} MiB); \
-         nothing was applied",
+        "stopped: the process's memory couldn't be read to hold it to its limit ({} MiB)",
         .limit / (1 << 20)
     )]
     MemoryUnreadable { limit: u64 },
@@ -98,17 +104,16 @@ pub enum StoreError {
         "the enforcing SHACL gate cannot check a bulk load. Load with gates.undecided = mark (NRESE_GATES_UNDECIDED=mark) to publish it as not validated."
     )]
     ShaclImportRefused,
-    #[error(
-        "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}.{} Don't send it again.",
-        .reason.published_note()
-    )]
-    LoadPublished {
-        revision: u64,
-        #[source]
-        reason: crate::quarantine::QuarantineCommitError,
-    },
-    /// The quarantine record could not be kept and the load published no changes.
-    #[error("{}", .0.unpublished_message("send", None))]
+    /// A mutation ticket given to a second write.
+    #[error("the mutation ticket was used by an earlier write: make one for each")]
+    TicketUsed,
+    /// A file beside the data may not last as written: a discard's record cut off that couldn't
+    /// be taken back, or a file in place whose directory's sync failed.
+    #[error("whether it was recorded is unknown until the store is opened again: {0}")]
+    Unsettled(#[source] std::io::Error),
+    /// The quarantine record could not be made durable before the load published: it published
+    /// nothing.
+    #[error("{}", .0.unpublished_message("send"))]
     LoadQuarantineNotRecorded(#[source] crate::quarantine::QuarantineCommitError),
     /// A classification or realisation request gave up waiting for the computation under
     /// way for its revision, which runs on and is kept.
@@ -136,6 +141,18 @@ pub enum StoreError {
     /// the server's own state is opened only beside its repository.
     #[error("a scratch store is in memory only; nothing was opened")]
     ScratchOnDisk,
+    /// The store directory `dir` holds a store of another role, `role`, than it was asked for:
+    /// it opens as nothing else, and nothing but its lock file was written.
+    #[error("{} holds {role} and opens as nothing else, and nothing in it was changed; {}", dir.display(), crate::store_role::remedy(asked))]
+    OtherRole {
+        dir: PathBuf,
+        role: crate::StoreRole,
+        asked: crate::StoreRole,
+    },
+    /// The directory asked for as a repository may be the server's own store: nothing but its
+    /// lock file was written.
+    #[error("{} was not opened as a repository, and nothing in it was changed: it holds only the server's own records, or their remains; {}", .0.display(), crate::store_role::remedy(&crate::StoreRole::Repository))]
+    UnknownRole(PathBuf),
     /// Under `owl2-dl` with exact answers asked for (`dl.answers = exact`), or for an OWL 2
     /// DL explanation that wasn't decided, or for a statement the rules' search found no
     /// derivation of within its limit: the store can't prove the answers complete, for the
@@ -150,7 +167,7 @@ pub enum StoreError {
     ExplanationNeedsEveryGraph,
     /// A query's memory refusal as a reader of some graphs is told it
     /// (`Self::without_amounts`): the limit, not the bytes held and asked for. Its view's
-    /// refusal, no limit either (`None`, `shared`: `crate::support::Reading::committed`).
+    /// refusal, no limit either (`None`, `shared`: `crate::scopes::Layer::committed`).
     #[error(
         "{}{} (what the query held and asked for is not reported to a reader of some graphs)",
         memory_refusal(.shared),
@@ -209,10 +226,61 @@ impl From<nrese_engine::SearchRefused> for StoreError {
     }
 }
 
+/// Whether `error` is of the kinds a document's writer refuses with (`nrese-rdf-io`,
+/// `nrese-sparql-results`).
+fn refuses(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{InvalidData, InvalidInput};
+    matches!(error.kind(), InvalidInput | InvalidData)
+}
+
+/// Where a document is written: an error of its own never has a kind the document's writer
+/// refuses with, so [`StoreError::of_writer`] tells the two apart.
+pub(crate) struct Output<W>(pub(crate) W);
+
+fn of_output(error: std::io::Error) -> std::io::Error {
+    match refuses(&error) {
+        true => std::io::Error::other(error),
+        false => error,
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for Output<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.write(bytes).map_err(of_output)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush().map_err(of_output)
+    }
+}
+
 impl StoreError {
+    /// `cause`, met by a write that had installed `revision`; one install is told once.
+    pub(crate) fn installed(revision: u64, cause: Self) -> Self {
+        match cause {
+            Self::Installed { revision: told, .. } if told == revision => cause,
+            cause => Self::Installed {
+                revision,
+                cause: Box::new(cause),
+            },
+        }
+    }
+
+    /// Whether what met this may be stored unserved: only opening the store again tells.
+    pub fn is_unsettled(&self) -> bool {
+        matches!(
+            self,
+            Self::Engine(EngineError::CommitUnsettled { .. }) | Self::Unsettled(_)
+        )
+    }
+
     /// This error with a memory refusal's bytes held and asked for left out (for a reader
     /// of some graphs: a scan of graphs it may not read can size them); any other as it is.
-    pub(crate) fn without_amounts(self) -> Self {
+    /// A refusal is told `told`, the request's limit from configuration and whether it is
+    /// shared ([`nrese_exec::Budget::configured_limit`]), whichever level refused it and
+    /// whatever else was held: which level binds, and what its balance was, depend on
+    /// memory held for what the reader may not see.
+    pub(crate) fn without_amounts(self, told: (Option<usize>, bool)) -> Self {
         let refused = match self.evaluation() {
             // Its cause, without the amounts.
             Some(QueryEvaluationError::MemoryLimit(exceeded)) if exceeded.unread => {
@@ -224,11 +292,9 @@ impl StoreError {
                 })
                 .into();
             }
-            Some(QueryEvaluationError::MemoryLimit(exceeded)) => {
-                Some((Some(exceeded.limit), exceeded.shared))
-            }
+            Some(QueryEvaluationError::MemoryLimit(_)) => Some(told),
             // A view's refusal, which an update's `WHERE` carries as its dataset's failure
-            // (`crate::support::as_evaluation`): told as it is.
+            // (`crate::scopes::as_evaluation`): told as it is.
             Some(QueryEvaluationError::Dataset(error)) => match error.downcast_ref::<Self>() {
                 Some(&Self::MemoryLimitWithoutAmounts { limit, shared }) => Some((limit, shared)),
                 _ => None,
@@ -257,7 +323,7 @@ impl StoreError {
 
     /// The process's memory stop ([`Self::ProcessMemoryLimit`], [`Self::MemoryUnreadable`])
     /// this error is, or the one an update's `WHERE` met, which its evaluation carries as
-    /// its dataset's failure (`crate::support::as_evaluation`); `None` for any other error.
+    /// its dataset's failure (`crate::scopes::as_evaluation`); `None` for any other error.
     pub fn process_memory_stop(&self) -> Option<&Self> {
         let stop = match self.evaluation() {
             Some(QueryEvaluationError::Dataset(error)) => error.downcast_ref::<Self>()?,
@@ -271,8 +337,8 @@ impl StoreError {
     }
 
     /// The evaluation error, of a query or of an update's pattern: both are classified
-    /// alike (the review of 3 October 2026, A6).
-    fn evaluation(&self) -> Option<&QueryEvaluationError> {
+    /// alike.
+    pub fn evaluation(&self) -> Option<&QueryEvaluationError> {
         match self {
             Self::SparqlEvaluation(error)
             | Self::SparqlUpdate(nrese_sparql::UpdateError::Evaluation(error)) => Some(error),
@@ -302,6 +368,12 @@ impl StoreError {
                 Some(QueryEvaluationError::TermTooDeep(_))
             ),
         }
+    }
+
+    /// A write's document has a language string without its language tag, which a load of an
+    /// earlier version's file reads as the plain string ([`crate::Repaired`]).
+    pub fn is_untagged_language_string(&self) -> bool {
+        matches!(self, Self::RdfParse(RdfParseError::Syntax(syntax)) if syntax.is_untagged_language_string())
     }
 
     /// The query needed more memory than its limit
@@ -338,6 +410,15 @@ impl StoreError {
         }
     }
 
+    /// The error of a document's writer over an [`Output`]: the writer's refusal, or the
+    /// output's own.
+    pub(crate) fn of_writer(error: std::io::Error) -> Self {
+        match refuses(&error) {
+            true => Self::Unwritable(error),
+            false => Self::Io(error),
+        }
+    }
+
     /// True if the request is at fault (syntax, invalid IRIs or payloads, unsupported query
     /// features) rather than the store. Transports map these to client errors. A cancelled
     /// evaluation is neither: the transport decides what cancelled it.
@@ -349,12 +430,15 @@ impl StoreError {
                     | QueryEvaluationError::MemoryLimit(_)
                     | QueryEvaluationError::Unexpected(_)
                     | QueryEvaluationError::ScopedInferenceUnavailable(_)
+                    | QueryEvaluationError::Service(_)
+                    | QueryEvaluationError::ServiceTimedOut(_)
                     | QueryEvaluationError::Cancelled
             );
         }
         match self {
             Self::SparqlUpdate(nrese_sparql::UpdateError::Cancelled) => false,
             Self::SparqlSyntax(_)
+            | Self::Unwritable(_)
             | Self::SparqlUpdate(_)
             | Self::InvalidGraphIri(_)
             | Self::InvalidNamespace(_)
@@ -362,6 +446,7 @@ impl StoreError {
             | Self::RdfParse(RdfParseError::Syntax(_))
             | Self::ShaclShapes(_)
             | Self::ShaclImportRefused
+            | Self::TicketUsed
             | Self::Forbidden(_)
             | Self::ExplanationNeedsEveryGraph
             | Self::Quarantine(_)
@@ -374,12 +459,12 @@ impl StoreError {
             | Self::Engine(_)
             | Self::OntologyFileNotFound { .. }
             | Self::MaterialisationCancelled
-            | Self::InferencesNotRecorded(_)
+            | Self::Installed { .. }
+            | Self::Unsettled(_)
             | Self::ProcessMemoryLimit { .. }
             | Self::MemoryUnreadable { .. }
             | Self::MemoryLimitWithoutAmounts { .. }
             | Self::LoadCancelled
-            | Self::LoadPublished { .. }
             | Self::LoadQuarantineNotRecorded(_)
             | Self::Undecided(_)
             | Self::ClassificationCancelled
@@ -387,6 +472,8 @@ impl StoreError {
             | Self::CompactPrimary
             | Self::NotAReplica
             | Self::ScratchOnDisk
+            | Self::OtherRole { .. }
+            | Self::UnknownRole(_)
             // Answered by the transport as what it is (the query is fine; its answers
             // can't be proven complete).
             | Self::Incomplete(_) => false,
@@ -415,6 +502,41 @@ pub(crate) fn shacl_shapes_message(problems: &[String]) -> impl std::fmt::Displa
     std::fmt::from_fn(move |f| write!(f, "ill-formed SHACL shapes: {}", problems.join("; ")))
 }
 
+/// [`shacl_shapes_message`] for the log: the first ten problems, each [`on_a_log_line`], and
+/// how many more there are. Every write the shapes refuse logs it.
+pub(crate) fn shacl_shapes_logged(problems: &[String]) -> impl std::fmt::Display + '_ {
+    const NAMED: usize = 10;
+    let (named, more) = problems.split_at(problems.len().min(NAMED));
+    let named: Vec<String> = (named.iter())
+        .map(|problem| on_a_log_line(problem, SHAPES_DIAGNOSTIC_BYTES))
+        .collect();
+    std::fmt::from_fn(move |f| {
+        write!(f, "{}", shacl_shapes_message(&named))?;
+        match more.len() {
+            0 => Ok(()),
+            more => write!(f, "; and {more} more"),
+        }
+    })
+}
+
+/// `problem` as part of a log line: it holds what a user wrote (a shape, a literal), so its
+/// control characters (a line break) are escaped, and past `longest` bytes it is cut at a
+/// character's end and marked with `…`.
+pub(crate) fn on_a_log_line(problem: &str, longest: usize) -> String {
+    let shown = &problem[..problem.floor_char_boundary(longest)];
+    let mut line = String::with_capacity(shown.len());
+    for c in shown.chars() {
+        match c.is_control() {
+            true => line.extend(c.escape_default()),
+            false => line.push(c),
+        }
+    }
+    if shown.len() < problem.len() {
+        line.push('…');
+    }
+    line
+}
+
 /// What a refusal before rematerialisation says, on a primary and on a read replica.
 fn not_rematerialised(replica: &bool) -> &'static str {
     match replica {
@@ -431,6 +553,22 @@ mod tests {
     use nrese_sparql::UpdateError;
 
     use super::*;
+
+    /// Spec: the error of a write that is in never says that nothing was applied, whichever
+    /// memory stop a later step met.
+    #[test]
+    fn an_installed_writes_error_does_not_say_that_nothing_was_applied() {
+        for stop in [
+            StoreError::ProcessMemoryLimit { limit: 1 << 30 },
+            StoreError::MemoryUnreadable { limit: 1 << 30 },
+        ] {
+            let cause = stop.to_string();
+            let told = StoreError::installed(3, stop).to_string();
+            assert!(told.contains("published at revision 3"), "{told}");
+            assert!(told.contains(&cause), "{told}");
+            assert!(!told.contains("nothing was applied"), "{told}");
+        }
+    }
 
     // Spec R2: a parser's I/O failure is a server error, including for a staged upload.
     #[test]
@@ -493,7 +631,7 @@ mod unread_tests {
         assert!(!unread.is_memory_limit());
         assert!(!unread.is_server_memory_limit());
         assert!(!unread.is_request_error());
-        let told = unread.without_amounts();
+        let told = unread.without_amounts((Some(1 << 20), true));
         assert!(
             matches!(
                 told.evaluation(),

@@ -3,10 +3,10 @@
 //!
 //! - [`upper`]: U1 from `nrese-owl`'s DL-clauses, PAGOdA's datalog strengthening (Zhou et
 //!   al., JAIR 2015, §5.1).
+//! - `tables`: many definitions over one role, compiled once.
 //! - [`program`]: what U1 is: rules over triple patterns with provenance.
 //! - [`gap`]: the gap between the lower bound L (the OWL 2 RL closure) and U1, per
-//!   predicate and per atomic query: what is left for the DL engine.
-//! - [`telemetry`]: times and sizes of a run.
+//!   atomic query: what is left for the DL engine.
 //!
 //! **The representation.** U1 is a [`Program`] of rules over triple patterns, the shape of
 //! `nrese-reasoner`'s rule IR (a body of `(s p o)` atoms over variables and term ids, a
@@ -28,13 +28,12 @@ mod clauses;
 pub mod gap;
 pub mod program;
 mod project;
-pub mod telemetry;
+mod tables;
 pub mod upper;
 
-pub use gap::{Answer, AtomicQuery, Bounds, GapReport, PredicateGap};
+pub use gap::{Answer, AtomicQuery, Bounds};
 pub use program::{
     Approximations, Atom, INVENTED_VALUE, Names, Origin, Program, Provenance, RenderError, Rule,
     Signature, Slot,
 };
-pub use telemetry::{ProgramSize, Telemetry};
 pub use upper::{Options, compile, compile_with, compile_within};

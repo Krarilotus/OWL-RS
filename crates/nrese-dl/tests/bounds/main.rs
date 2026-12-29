@@ -258,9 +258,6 @@ fn pagoda_running_example_gives_the_papers_bound() {
         bounds.answer(AtomicQuery::Fact([grass, rdf_type, plant])),
         Answer::Exact(vec![[grass, rdf_type, plant]])
     );
-    let report = bounds.report();
-    assert_eq!(report.lower_only, 0);
-    assert!(report.gap > 0 && report.clashes == 2);
     // Provenance: every clause rule names its source axioms.
     assert!(e.program.rules.iter().all(|r| match r.provenance.origin {
         Origin::Clause(_) | Origin::Chain | Origin::Key | Origin::Skolem | Origin::Assertion => {
@@ -560,7 +557,7 @@ fn u1_proves_no_consistency_over_a_key_it_did_not_compile() {
     let upper = support::upper(&mut table, &program, &input);
     let clash = upper.facts.iter().any(|f| f[1] == program.names.clash);
     assert!(
-        clash || !program.proves_consistency(),
+        clash || !program.proves_consistency(|_| true),
         "proved consistent; incomplete {:?}",
         program.incomplete
     );
@@ -579,8 +576,13 @@ fn u1_proves_no_consistency_over_a_key_it_did_not_compile() {
 ///   properties outside OWL 2 DL (`d⁻ = r`, `r⁻ = q`: `q` = `d`; F1's review, W1).
 ///
 /// With one, the proof stands: a defined datatype with values (`xsd:integer[≥ 0]`, PR #30),
-/// a datatype in the OWL 2 map (§4), and the forced value where the negative assertion
-/// or the key is on another property (PR #30).
+/// a datatype in the OWL 2 map (§4), one outside it whose values XML Schema or RDF gives (it has
+/// at least one, whatever the map says of it), and the forced value where the negative
+/// assertion or the key is on another property (PR #30). Not where a model may have no value
+/// for the datatype: a name nothing defines, `xsd:error`, which has none, `xsd:NOTATION` and
+/// `xsd:ENTITY`, whose values a schema declares, and the type of complex content `xsd:anyType`.
+/// Nor where an axiom names a datatype of XML Schema or RDF whose impossible literals nothing
+/// notices (`rdf:JSON`): the data may hold one.
 #[test]
 fn a_proof_of_consistency_needs_a_model() {
     let data = ":A a owl:Class . :d a owl:DatatypeProperty . :q a owl:DatatypeProperty . \
@@ -655,10 +657,108 @@ fn a_proof_of_consistency_needs_a_model() {
             ),
             true,
         ),
-        // Like the undefined range in the store's `tests/it/dl/datatypes.rs`, this gives
-        // no proof: OWL 2 Structural Specification §11.2 (w3c2012owl2syntax.txt:4884)
-        // requires a datatype outside the map and distinct from rdfs:Literal to be defined.
-        ("a datatype outside the map", some("xsd:date"), false),
+        ("a datatype outside the map", some("xsd:date"), true),
+        ("a datatype nothing defines", some(":T"), false),
+        (
+            "a datatype nothing defines or uses",
+            format!("{data} :T a rdfs:Datatype ."),
+            true,
+        ),
+        ("a datatype without values", some("xsd:error"), false),
+        ("notations", some("xsd:NOTATION"), false),
+        ("an entity", some("xsd:ENTITY"), false),
+        ("entities", some("xsd:ENTITIES"), false),
+        ("the type of any content", some("xsd:anyType"), false),
+        (
+            "JSON, whose literals aren't judged",
+            some("rdf:JSON"),
+            false,
+        ),
+        (
+            "a name of JSON alone",
+            format!("{data} rdf:JSON a rdfs:Datatype ."),
+            false,
+        ),
+        (
+            "a name of XML Schema's nothing defines",
+            format!("{data} xsd:datetime a rdfs:Datatype ."),
+            false,
+        ),
+        (
+            "a date and a datatype nothing defines",
+            format!("{} :q rdfs:range :T .", some("xsd:date")),
+            false,
+        ),
+        (
+            "two dates",
+            format!(
+                "{data} :A rdfs:subClassOf [ a owl:Restriction ; \
+             owl:onProperty :d ; owl:minQualifiedCardinality \"2\"^^xsd:nonNegativeInteger ; \
+             owl:onDataRange xsd:date ] ."
+            ),
+            false,
+        ),
+        (
+            "a date a negative assertion may exclude",
+            format!(
+                "{} [] a owl:NegativePropertyAssertion ; owl:sourceIndividual :a ; \
+                 owl:assertionProperty :d ; owl:targetValue \"2001-01-01\"^^xsd:date .",
+                some("xsd:date")
+            ),
+            false,
+        ),
+        // Every value of the map, and no date: `:a`'s value has no place.
+        (
+            "a date where the property's range is every datatype of the map",
+            format!(
+                "{} :d rdfs:range [ a rdfs:Datatype ; owl:unionOf ( owl:real xsd:float \
+                 xsd:double rdf:PlainLiteral xsd:boolean xsd:hexBinary xsd:base64Binary \
+                 xsd:anyURI xsd:dateTime rdf:XMLLiteral ) ] .",
+                some("xsd:date")
+            ),
+            false,
+        ),
+        (
+            "a date where the property's range is every value",
+            format!("{} :d rdfs:range rdfs:Literal .", some("xsd:date")),
+            true,
+        ),
+        (
+            "a date where the property's range is a datatype defined as every value",
+            format!(
+                "{} :V a rdfs:Datatype ; owl:equivalentClass rdfs:Literal . \
+                 :W a rdfs:Datatype ; owl:equivalentClass :V . :d rdfs:range :W .",
+                some("xsd:date")
+            ),
+            true,
+        ),
+        (
+            "a date where the property's range is a union with a datatype defined as every value",
+            format!(
+                "{} :V a rdfs:Datatype ; owl:equivalentClass rdfs:Literal . \
+                 :d rdfs:range [ a rdfs:Datatype ; owl:unionOf ( xsd:string :V ) ] .",
+                some("xsd:date")
+            ),
+            true,
+        ),
+        (
+            "a date where the property's range is a datatype defined as a union with itself",
+            format!(
+                "{} :V a rdfs:Datatype ; owl:equivalentClass \
+                 [ a rdfs:Datatype ; owl:unionOf ( xsd:string :V ) ] . :d rdfs:range :V .",
+                some("xsd:date")
+            ),
+            false,
+        ),
+        (
+            "a date where the property's range is a datatype defined by itself",
+            format!(
+                "{} :V a rdfs:Datatype ; owl:equivalentClass :W . \
+                 :W a rdfs:Datatype ; owl:equivalentClass :V . :d rdfs:range :W .",
+                some("xsd:date")
+            ),
+            false,
+        ),
         ("a datatype in the map", some("xsd:dateTime"), true),
         // `xsd:boolean` has two values, so three distinct ones can't exist.
         (
@@ -682,12 +782,13 @@ fn a_proof_of_consistency_needs_a_model() {
         let e = example(&format!(
             "@prefix : <http://example.org/kex#> .
 @prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
 {axioms}"
         ));
         let clash = e.upper.facts.iter().any(|f| f[1] == e.program.names.clash);
-        if (!clash && e.program.proves_consistency()) != proved {
+        if (!clash && e.program.proves_consistency(|_| true)) != proved {
             let unchecked = &e.program.unchecked;
             wrong.push(format!(
                 "{name}: proved {}, clash {clash}, unchecked {unchecked:?}",
@@ -696,6 +797,33 @@ fn a_proof_of_consistency_needs_a_model() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// XML Schema 1.1 and RDF 1.1/1.2 give each of these datatypes outside the OWL 2 map at least one
+/// value, so a class whose members have some value of it has a model. `xsd:anySimpleType` and
+/// `xsd:anyAtomicType` have values too, but an impossible literal of theirs isn't noticed.
+#[test]
+fn each_datatype_with_values_outside_the_map_keeps_the_proof_of_consistency() {
+    let mut wrong = Vec::new();
+    for datatype in "xsd:date xsd:time xsd:gYearMonth xsd:gYear xsd:gMonthDay xsd:gDay xsd:gMonth \
+        xsd:duration xsd:yearMonthDuration xsd:dayTimeDuration xsd:ID xsd:IDREF xsd:IDREFS \
+        xsd:NMTOKENS xsd:QName rdf:HTML rdf:langString"
+        .split_whitespace()
+    {
+        let e = example(&format!(
+            "@prefix : <http://example.org/kex#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+:A a owl:Class . :d a owl:DatatypeProperty . :a a :A .
+:A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ; owl:someValuesFrom {datatype} ] ."
+        ));
+        if !e.program.proves_consistency(|_| true) {
+            wrong.push(datatype);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 /// A value U1 invents makes its answers incomplete, not its proof of consistency: the
@@ -719,7 +847,11 @@ fn an_invented_data_value_alone_keeps_the_proof_of_consistency() {
         "{incomplete:?}"
     );
     assert!(!e.upper.facts.iter().any(|f| f[1] == e.program.names.clash));
-    assert!(e.program.proves_consistency(), "{:?}", e.program.unchecked);
+    assert!(
+        e.program.proves_consistency(|_| true),
+        "{:?}",
+        e.program.unchecked
+    );
 }
 
 /// Where U1 doesn't contain every certain answer, the bounds' answer is never exact. A key
@@ -1009,7 +1141,7 @@ fn a_range_of_the_map_is_proved_only_where_no_value_outside_the_map_reaches_its_
     let name = "an existential over a datatype outside the map";
     for (range, want) in [(EVERY_DATATYPE_OF_THE_MAP, true), ("rdfs:Literal", false)] {
         let e = with_range(range, &some(":T"));
-        let got = e.program.unchecked.iter().any(|&(_, why)| why == RANGE);
+        let got = e.program.unchecked.iter().any(|&(_, why, _)| why == RANGE);
         if got != want {
             wrong.push(format!(
                 "{name}, range {range}: the range's clause unchecked {got}, {}",
@@ -1069,4 +1201,329 @@ fn a_key_compares_every_subproperty_in_any_order_and_no_other_property() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Spec ([`nrese_dl::bounds::Program::leaves_room`]): the exact engines count the map's values
+/// alone, so their proofs hold beside values outside it while the ranges, and their complements,
+/// leave plenty of the map untouched together. Two unrelated tails of `xsd:integer` do, however
+/// far apart they end; every datatype of the map doesn't, nor does its complement.
+#[test]
+fn the_ranges_leave_room_unless_they_take_the_whole_map() {
+    let tail = |facet: &str, end: &str| {
+        format!(
+            "[ a rdfs:Datatype ; owl:onDatatype xsd:integer ; \
+             owl:withRestrictions ( [ xsd:{facet} \"{end}\"^^xsd:integer ] ) ]"
+        )
+    };
+    let far = "100000000000000000000000000000000000000";
+    let largest = i128::MAX.to_string();
+    let outside =
+        format!("[ a rdfs:Datatype ; owl:datatypeComplementOf {EVERY_DATATYPE_OF_THE_MAP} ]");
+    let mut wrong = Vec::new();
+    for (ranges, room) in [
+        (
+            vec!["xsd:integer".to_owned(), "xsd:string".to_owned()],
+            true,
+        ),
+        (
+            vec![
+                tail("maxExclusive", &format!("-{far}")),
+                tail("minExclusive", far),
+            ],
+            true,
+        ),
+        (vec![tail("minExclusive", &largest)], true),
+        (vec![EVERY_DATATYPE_OF_THE_MAP.to_owned()], false),
+        (vec![outside], false),
+    ] {
+        let axioms = ranges
+            .iter()
+            .enumerate()
+            .map(|(i, range)| format!(":p{i} a owl:DatatypeProperty ; rdfs:range {range} . "));
+        let e = with_prefixes(&axioms.collect::<String>());
+        if e.program.leaves_room != room {
+            wrong.push(format!("{ranges:?}: {}", e.program.leaves_room));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Spec (the module docs of `bounds::tables`): the bound says once what many definitions over a
+/// role say, so its work grows with their number and not with its square or cube. A circle of
+/// `n` classes `Cᵢ ≡ ∃p.Dᵢ`, `Dᵢ ⊑ ∃p.Dᵢ₊₁` over a transitive `p`, an individual in each `Dᵢ`:
+/// twice the classes take at most two and a half times the work.
+#[test]
+fn many_definitions_over_one_role_take_work_in_proportion_to_their_number() {
+    let work = |n: usize| {
+        let mut text = String::from(
+            "@prefix : <http://example.org/kex#> .
+             @prefix owl: <http://www.w3.org/2002/07/owl#> .
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+             :p a owl:ObjectProperty , owl:TransitiveProperty .\n",
+        );
+        let part = |i: usize| {
+            format!("[ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :D{i} ]")
+        };
+        for i in 0..n {
+            text.push_str(&format!(
+                ":C{i} a owl:Class ; owl:equivalentClass {} .
+                 :D{i} a owl:Class ; rdfs:subClassOf {} . :a{i} a :D{i} .\n",
+                part(i),
+                part((i + 1) % n)
+            ));
+        }
+        let mut table = Table::default();
+        let input = table.parse(RdfFormat::Turtle, text.as_bytes());
+        let (ontology, normalised) = support::read(&mut table, &input);
+        let program = support::compile(&mut table, &ontology, &normalised);
+        support::upper_work(&mut table, &program, &input)
+    };
+    let (half, whole) = (work(100), work(200));
+    assert!(
+        2 * whole <= 5 * half,
+        "work {half} for 100 definitions, {whole} for 200"
+    );
+}
+
+/// Spec (the module docs of `bounds::tables`): the parts two classes ask for over one role with
+/// one filler are one constant where nothing flows from who asks into the part, and stay two
+/// where something does, so that the bound says of `:b` only what holds of it. `:a` is an `:A`,
+/// `:b` a `:B`, and each class asks for an `:r` that is a `:D`; twenty classes are defined by an
+/// `:r`, enough for a table.
+#[test]
+fn two_parts_are_one_constant_only_where_nothing_flows_into_them() {
+    const ASKED: &str = ":r a owl:ObjectProperty . :s a owl:ObjectProperty .
+        :q a owl:ObjectProperty . :t a owl:ObjectProperty .
+        :A a owl:Class . :B a owl:Class . :D a owl:Class . :K a owl:Class . :W a owl:Class .
+        :X a owl:Class . :a a :A . :b a :B . :a owl:differentFrom :b .
+        :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :D ] .
+        :B rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :D ] .
+        [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :X ] rdfs:subClassOf :W .";
+    const SELF: &str = "[ a owl:Restriction ; owl:onProperty :r ; owl:hasSelf true ] \
+                        rdfs:subClassOf :X .";
+    let others: String = (0..20)
+        .map(|i| {
+            format!(
+                ":X{i} a owl:Class . :W{i} a owl:Class .
+                 [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :X{i} ]
+                   rdfs:subClassOf :W{i} .\n"
+            )
+        })
+        .collect();
+    let only = |class: &str, role: &str| {
+        format!(
+            "{class} rdfs:subClassOf \
+             [ a owl:Restriction ; owl:onProperty {role} ; owl:allValuesFrom :X ] ."
+        )
+    };
+    let mut wrong = Vec::new();
+    for (case, axioms, one) in [
+        ("nothing more", String::new(), true),
+        (
+            "a transitive role",
+            ":r a owl:TransitiveProperty .".into(),
+            true,
+        ),
+        ("what every part is", ":r rdfs:range :X .".into(), true),
+        (
+            "what the part says of who asks",
+            only(":D", "[ owl:inverseOf :r ]"),
+            true,
+        ),
+        ("a universal of one of the two", only(":A", ":r"), false),
+        (
+            "a universal over a role above",
+            format!(":r rdfs:subPropertyOf :s . {}", only(":A", ":s")),
+            false,
+        ),
+        (
+            "a universal along a transitive role",
+            format!(":r a owl:TransitiveProperty . {}", only(":A", ":r")),
+            false,
+        ),
+        (
+            "a role above, transitive and read both ways",
+            ":r rdfs:subPropertyOf :s . :s a owl:TransitiveProperty , owl:SymmetricProperty ."
+                .into(),
+            false,
+        ),
+        (
+            "a number",
+            ":r a owl:InverseFunctionalProperty .".into(),
+            false,
+        ),
+        (
+            "a chain through the part",
+            ":s owl:propertyChainAxiom ( :r [ owl:inverseOf :r ] ) .".into(),
+            false,
+        ),
+        (
+            "a key",
+            ":A rdfs:subClassOf :K . :B rdfs:subClassOf :K . :K owl:hasKey ( :r ) .".into(),
+            false,
+        ),
+        (
+            "a key over a transitive role",
+            ":r a owl:TransitiveProperty . :A rdfs:subClassOf :K . :B rdfs:subClassOf :K .
+             :K owl:hasKey ( :r ) ."
+                .into(),
+            false,
+        ),
+        (
+            "a chain that ends in the part, below another through it",
+            ":a :q :a . :b :q :b . :t owl:propertyChainAxiom ( :q :r ) .
+             :s owl:propertyChainAxiom ( :t [ owl:inverseOf :t ] ) ."
+                .into(),
+            false,
+        ),
+        (
+            "a chain that stays at the part by a reflexive role, below another through it",
+            ":q a owl:ReflexiveProperty . :t owl:propertyChainAxiom ( :r :q ) .
+             :s owl:propertyChainAxiom ( :t [ owl:inverseOf :t ] ) ."
+                .into(),
+            false,
+        ),
+        (
+            "a clash of what the two askers are",
+            "[ a owl:Restriction ; owl:onProperty [ owl:inverseOf :r ] ; owl:someValuesFrom :A ]
+               owl:disjointWith
+             [ a owl:Restriction ; owl:onProperty [ owl:inverseOf :r ] ; owl:someValuesFrom :B ] ."
+                .into(),
+            false,
+        ),
+        (
+            "a part that asks for its like",
+            format!(
+                ":D rdfs:subClassOf \
+                   [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :D ] . {SELF}"
+            ),
+            false,
+        ),
+    ] {
+        let mut e = with_prefixes(&format!("{ASKED} {others} {axioms}"));
+        let [a, b, r, s, w] = ["a", "b", "r", "s", "W"].map(|t| ex(&mut e.table, t));
+        let names = &e.program.names;
+        let (ty, clash) = (names.rdf_type, names.clash);
+        let holds = |fact: Triple| e.upper.facts.binary_search(&fact).is_ok();
+        // Nothing here makes `:b` a `:W` unless every part is an `:X`, no case leads from `:a` to
+        // `:b`, and every case has a model.
+        let every = case == "what every part is";
+        if holds([b, ty, w]) != every
+            || holds([a, r, b])
+            || holds([a, s, b])
+            || e.upper.facts.iter().any(|f| f[1] == clash)
+        {
+            wrong.push(format!("{case}: the bound says too much of `:b`"));
+        }
+        let parts = |of: u64| -> BTreeSet<u64> {
+            let facts = e.upper.facts.iter();
+            facts
+                .filter(|f| f[0] == of && f[1] == r)
+                .map(|f| f[2])
+                .collect()
+        };
+        if parts(a).is_empty() || (parts(a) == parts(b)) != one {
+            wrong.push(format!(
+                "{case}: one part {}, wanted {one}",
+                parts(a) == parts(b)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (*OWL 2 Direct Semantics* §2.3: `owl:topObjectProperty` relates every two individuals,
+/// so a property above it does too): `:a` is an `:A`, whose every `:r` is a `:C`, so `:b` is a
+/// `:C`, which its class `:B` excludes. There is no model, and the bound proves none, though the
+/// ontology states no `:r` edge.
+#[test]
+fn a_property_above_the_universal_one_carries_a_universal_to_everything() {
+    let mut proved = Vec::new();
+    for (case, axioms, role) in [
+        (
+            "above it",
+            "owl:topObjectProperty rdfs:subPropertyOf :r .",
+            ":r",
+        ),
+        (
+            "equivalent to it",
+            ":r owl:equivalentProperty owl:topObjectProperty .",
+            ":r",
+        ),
+        (
+            "an inverse of it",
+            ":r owl:inverseOf owl:topObjectProperty .",
+            ":r",
+        ),
+        (
+            "above a chain with it inside",
+            ":r owl:propertyChainAxiom ( :s owl:topObjectProperty ) . :a :s :c .",
+            ":r",
+        ),
+        (
+            "above such a property",
+            "owl:topObjectProperty rdfs:subPropertyOf :r . :r rdfs:subPropertyOf :t .
+             :t a owl:ObjectProperty , owl:TransitiveProperty .",
+            ":t",
+        ),
+    ] {
+        let e = with_prefixes(&format!(
+            ":r a owl:ObjectProperty . :s a owl:ObjectProperty .
+             :A a owl:Class . :B a owl:Class . :C a owl:Class . :B owl:disjointWith :C .
+             :A rdfs:subClassOf
+               [ a owl:Restriction ; owl:onProperty {role} ; owl:allValuesFrom :C ] .
+             :a a :A . :b a :B . {axioms}"
+        ));
+        if upper_proves_consistency(&e) {
+            proved.push(case);
+        }
+    }
+    assert!(
+        proved.is_empty(),
+        "proved consistent without a model: {proved:?}"
+    );
+}
+
+/// Spec (`by_inclusions` of a clause's flags): the bound leaves out a step of a role's automaton
+/// only where the role's own step is kept beside it, which a minimal automaton needn't have. A
+/// universal over a transitive role above another holds at the end of the lower one's steps, in
+/// the bound of either form of the clauses.
+#[test]
+fn a_universal_reaches_along_a_lower_transitive_role_whichever_automaton_is_compiled() {
+    let some = |role: &str, class: &str| {
+        format!("[ a owl:Restriction ; owl:onProperty {role} ; owl:someValuesFrom {class} ]")
+    };
+    let text = format!(
+        "@prefix : <http://example.org/kex#> .
+         @prefix owl: <http://www.w3.org/2002/07/owl#> .
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+         :r a owl:ObjectProperty , owl:TransitiveProperty .
+         :s a owl:ObjectProperty , owl:TransitiveProperty ; rdfs:subPropertyOf :r .
+         :A a owl:Class ; rdfs:subClassOf {} ,
+           [ a owl:Restriction ; owl:onProperty :r ; owl:allValuesFrom :B ] .
+         :E a owl:Class ; rdfs:subClassOf {} . :F a owl:Class . :B a owl:Class .
+         [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom
+           [ a owl:Class ; owl:intersectionOf ( :F :B ) ] ] rdfs:subClassOf :G .
+         :G a owl:Class . :a a :A .",
+        some(":s", ":E"),
+        some(":s", ":F"),
+    );
+    for exact_provenance in [true, false] {
+        let mut table = Table::default();
+        let input = table.parse(RdfFormat::Turtle, text.as_bytes());
+        let (ontology, _) = support::read(&mut table, &input);
+        let options = nrese_owl::Options {
+            exact_provenance,
+            ..nrese_owl::Options::default()
+        };
+        let normalised = nrese_owl::normalise_with(&ontology, options);
+        let program = support::compile(&mut table, &ontology, &normalised);
+        let upper = support::upper(&mut table, &program, &input);
+        let (a, g) = (ex(&mut table, "a"), ex(&mut table, "G"));
+        let fact = [a, program.names.rdf_type, g];
+        assert!(
+            upper.facts.binary_search(&fact).is_ok(),
+            "exact provenance {exact_provenance}: `:a` is a `:G`"
+        );
+    }
 }

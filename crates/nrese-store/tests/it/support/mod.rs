@@ -106,6 +106,35 @@ pub fn load_past_the_pipeline(store: &StoreService, data: &str) {
         .unwrap();
 }
 
+/// Asserts `quad` by its terms' ids, unchecked: how a store comes to hold what no way of writing
+/// takes any more.
+pub fn assert_by_id(tx: &mut nrese_engine::Transaction<'_>, quad: &nrese_rdf::Quad) -> bool {
+    let encoded = nrese_engine::EncodedQuad {
+        subject: tx.intern(quad.subject.as_ref().into()),
+        predicate: tx.intern(quad.predicate.as_ref().into()),
+        object: tx.intern(quad.object.as_ref()),
+        graph: match &quad.graph_name {
+            nrese_rdf::GraphName::NamedNode(graph) => tx.intern(graph.as_ref().into()),
+            _ => nrese_engine::TermId::DEFAULT_GRAPH,
+        },
+    };
+    tx.insert_encoded(encoded)
+}
+
+/// Copies the directory `from` and all in it to `to`, made if it isn't there.
+pub fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).expect("a directory");
+    for entry in std::fs::read_dir(from).expect("a listing") {
+        let entry = entry.expect("an entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("a type").is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).expect("copied");
+        }
+    }
+}
+
 pub fn catalog_fixture_path(filename: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../benches/nrese-bench-harness/fixtures/catalog-cache")

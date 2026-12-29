@@ -1,4 +1,4 @@
-"""D16-109: a full tier requires cargo-deny in both Cargo workspaces."""
+"""D16-109: a full tier requires cargo-deny in both Cargo workspaces. The Windows tier: when it gives no verdict."""
 import os
 from pathlib import Path
 import re
@@ -67,12 +67,12 @@ def full_gate_root(root: Path, source: Path = ROOT) -> Path:
 
 
 def run_all(root: Path, binaries: Path, state: str, version: str, seen: Path,
-            console_seen: Path) -> subprocess.CompletedProcess:
+            console_seen: Path, tier: str = "all", **more: str) -> subprocess.CompletedProcess:
     env = isolation.inherit("NRESE_", "FLEET_", "CARGO_",
         PATH=binaries.as_posix() + os.pathsep + os.environ["PATH"],
         REAL_PYTHON=Path(sys.executable).as_posix(), NRESE_ON_BUILD_HOST="1",
-        DENY=state, DENY_VERSION=version, SEEN=seen.as_posix(), CONSOLE_SEEN=console_seen.as_posix())
-    return subprocess.run([shutil.which("bash"), "scripts/check.sh", "all"],
+        DENY=state, DENY_VERSION=version, SEEN=seen.as_posix(), CONSOLE_SEEN=console_seen.as_posix(), **more)
+    return subprocess.run([shutil.which("bash"), "scripts/check.sh", tier],
                           cwd=root, env=env, capture_output=True, text=True, timeout=60)
 
 
@@ -133,3 +133,48 @@ class FullGate(unittest.TestCase):
             done = run_all(root, binaries, "ok", "0.20.2", root / "seen", root / "console")
             self.assertEqual(done.returncode, 0, f"SPEC a new step, no fixture edit\n{done.stdout}{done.stderr}")
             self.assertIn("=== a new step: exit 0", done.stdout)
+
+
+# The Windows tier's cargo-guarded.sh: the compiler jobs of each build and clippy noted, then as BUILD says.
+WINDOWS_BUILD = '''#!/bin/sh
+case "$1" in build|clippy) echo "$1 $CARGO_BUILD_JOBS" >> "$BUILDS" ;; esac
+case "$BUILD:$1:$CARGO_BUILD_JOBS" in
+  memory-once:build:4|clippy-once:clippy:4) echo "memory allocation of 25427984 bytes failed" >&2; exit 101 ;;
+  memory-twice:build:*) echo "  = note: LINK : fatal error LNK1102: out of memory" >&2; exit 101 ;;
+  tree-fault:build:*) echo "error[E0308]: mismatched types" >&2
+    echo '12 |     "memory allocation of 8 bytes failed"' >&2; exit 101 ;;
+  guard-stops-tests:nextest:*) exit 75 ;;
+esac
+'''
+
+
+class WindowsTier(unittest.TestCase):
+    def test_what_the_host_cannot_answer_is_no_verdict_and_ends_the_check(self):
+        # Spec (27 Dec 2026: two checks ran on for an hour each after they could pass no more, and one called a
+        # compiler out of memory the tree's failure): out of memory, build and clippy go on with half the compiler jobs,
+        # once; out of memory again, or stopped by the PC's guard in any step, the check ends there with 75, its
+        # summary written. A fault of the tree, whatever source it quotes, is built once and stays one, and the
+        # other steps still run.
+        whole = ["W3C data", "build", "clippy", "test", "doc tests"]
+        for how, code, compiled, ends in (("memory-once", 0, ["build 4", "build 2", "clippy 4"], None),
+                                          ("clippy-once", 0, ["build 4", "clippy 4", "clippy 2"], None),
+                                          ("memory-twice", 75, ["build 4", "build 2"], "build"),
+                                          ("tree-fault", 1, ["build 4", "clippy 4"], None),
+                                          ("guard-stops-tests", 75, ["build 4", "clippy 4"], "test")):
+            with self.subTest(how), tempfile.TemporaryDirectory(prefix="nrese-windows-tier-") as directory:
+                root = Path(directory)
+                binaries = full_gate_root(root)
+                shutil.copy(ROOT / "scripts/lib/gate-key.sh", root / "scripts/lib/gate-key.sh")
+                (root / "scripts/cargo-guarded.sh").write_text(WINDOWS_BUILD, newline="\n")
+                (root / "out").mkdir()
+                done = run_all(root, binaries, "ok", "0.20.2", root / "seen", root / "console", tier="windows",
+                               FLEET_OUT=(root / "out").as_posix(), CARGO_BUILD_JOBS="4", BUILD=how,
+                               BUILDS=(root / "builds").as_posix())
+                said = done.stdout + done.stderr
+                self.assertEqual(done.returncode, code, f"SPEC no-verdict\n{said}")
+                self.assertEqual((root / "builds").read_text().splitlines(), compiled, f"SPEC once-more\n{said}")
+                steps = re.findall(r"(?m)^  \d+  (.+) \(\d+ s\)$", done.stdout.partition("=== summary")[2])
+                if ends:
+                    self.assertEqual(steps, whole[:whole.index(ends) + 1], f"SPEC ends-there\n{said}")
+                else:
+                    self.assertEqual(steps[:5] + steps[-1:], [*whole, "console tests"], f"SPEC goes-on\n{said}")

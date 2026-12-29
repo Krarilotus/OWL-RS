@@ -38,8 +38,6 @@ pub struct Inlined {
     pub eliminated: usize,
     /// Fresh names flipped to their complements.
     pub flipped: usize,
-    pub clauses_before: usize,
-    pub clauses_after: usize,
     /// Clauses with more than one head atom, before and after.
     pub wide_before: usize,
     pub wide_after: usize,
@@ -51,7 +49,6 @@ const PASSES: usize = 4;
 pub fn eliminate(n: &Normalised) -> (Normalised, Inlined) {
     let wide = |cs: &[Clause]| cs.iter().filter(|c| c.head.len() > 1).count();
     let mut stats = Inlined {
-        clauses_before: n.clauses.len(),
         wide_before: wide(&n.clauses),
         ..Inlined::default()
     };
@@ -67,7 +64,6 @@ pub fn eliminate(n: &Normalised) -> (Normalised, Inlined) {
     }
     let (clauses, flipped) = rename(clauses, &blocked, n.fresh.len());
     stats.flipped = flipped;
-    stats.clauses_after = clauses.len();
     stats.wide_after = wide(&clauses);
     let mut out = n.clone();
     out.clauses = clauses;

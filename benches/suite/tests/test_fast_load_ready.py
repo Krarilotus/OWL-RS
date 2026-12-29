@@ -70,16 +70,14 @@ class Ready(unittest.TestCase):
                          {"ready --threads 1": [3200.0], "ready --threads 2": [2200.0]})
         self.assertEqual(got["--threads 1"], [3000.0])
 
-    def test_each_sweep_process_declares_its_own_ready(self):
-        # Spec: a sweep's process reports its load (`_`) and its entry's ready, and
-        # its invocation declares exactly those, not every entry's.
+    def test_each_sweep_process_has_its_own_ready(self):
+        # Spec: a sweep's process reports its load (`_`) and its own entry's ready, not every entry's.
         case = CASES["load-threads"]
-        plan, declared = fast.invocation_plan(case), fast.case_manifest([case])["invocation_series"]["load-threads"]
-        by_entry = {p["sweep"]: d for p, d in zip(plan, declared)}
-        self.assertEqual(by_entry[0], ["_", "ready --threads 1"])
-        self.assertEqual(by_entry[4], ["_", "ready --threads 16"])
-        process = series("load-threads", {"_sweep": "--threads 1", "load_s": 3.0, "statistics_ms": 200.0})
-        self.assertEqual(sorted(process), by_entry[0])
+        entries = {p["sweep"]: " ".join(case["sweep"][p["sweep"]]) for p in fast.invocation_plan(case)}
+        self.assertEqual((entries[0], entries[4]), ("--threads 1", "--threads 16"))
+        for entry in entries.values():
+            process = series("load-threads", {"_sweep": entry, "load_s": 3.0, "statistics_ms": 200.0})
+            self.assertEqual(sorted(process), ["_", f"ready {entry}"])
 
     def test_a_case_not_timed_by_its_load_has_no_ready(self):
         # Spec: ready is a load case's; a query case's statistics build is outside its timing.
@@ -102,7 +100,7 @@ class Family(unittest.TestCase):
         # Spec: "No row against base is to turn into a loss from a step only one side's harness
         # runs": the candidate's build (a third of its load) against base's perf lab, which has none.
         cand, base = side("load-entities", loads(2.0, 1000.0)), side("load-entities", loads(2.0, None))
-        row = rg.compare_case(cand, base, "base", set())
+        row = rg.compare_case(cand, base, "base", set(), names=frozenset({"base"}))
         self.assertNotIn("time/ready", row["dimensions"])
         self.assertIn("not comparable against base", row["not_compared"]["time/ready"])
         self.assertNotEqual(row["dimensions"]["time/_"]["status"], "loss shown")
@@ -110,7 +108,7 @@ class Family(unittest.TestCase):
     def test_against_main_ready_is_compared(self):
         # Spec: against main, whose server has no build, ready is the load the user waits for.
         cand, main = side("load-entities", loads(2.0, 1000.0)), side("load-entities", loads(2.0, None))
-        row = rg.compare_case(cand, main, "main", set())
+        row = rg.compare_case(cand, main, "main", set(), names=frozenset({"main"}))
         self.assertNotIn("time/ready", row["not_compared"])
         self.assertGreater(row["dimensions"]["time/ready"]["ratio"], 1.4)
 

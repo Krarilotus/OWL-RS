@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use nrese_reasoner::rulesets::Ruleset;
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, UserRules};
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::{
     BulkLoadRequest, CancellationToken, GraphTarget, MutationPipeline, QlRewritingMode, ReadScope,
     SparqlQueryRequest, SparqlUpdateRequest, StatementOp, StatementsRequest, StoreConfig,
@@ -529,7 +529,10 @@ fn a_supported_reader_whose_view_uses_another_program_is_refused() {
         Ruleset::Owl2Rl,
     );
     let supported = ReadScope::Graphs(Arc::new(GraphAccess {
-        default_graph: true,
+        patterns: GraphPatterns {
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..GraphAccess::default()
@@ -582,8 +585,11 @@ fn a_reader_of_some_graphs_learns_nothing_from_a_hidden_graph_under_another_prog
     let mut cells = Cells::default();
     let reader = |by_support: bool| {
         ReadScope::Graphs(Arc::new(GraphAccess {
-            graphs: vec![format!("{EX}open")],
-            default_graph: true,
+            patterns: GraphPatterns {
+                graphs: vec![format!("{EX}open")],
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
             inferred: true,
             inferred_by_support: by_support,
             ..GraphAccess::default()

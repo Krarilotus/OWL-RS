@@ -89,6 +89,105 @@ fn ill_formed_shapes_are_errors_that_name_the_shape() {
     }
 }
 
+/// Spec ([`nrese_shacl::ShapeError`]): a problem in a shape without an IRI says where the shape stands: its
+/// path, if that is a property, and the nearest shape above it that has an IRI, whatever stands between.
+#[test]
+fn a_problem_in_a_shape_without_an_iri_says_where_it_stands() {
+    let (p, in_s) = (
+        format!("sh:path {}", ex("p")),
+        format!("in shape {}", ex("S")),
+    );
+    let both = format!("{p}, {in_s}");
+    let long = "n".repeat(300);
+    let bad = "sh:path ex:p ; sh:class \"C\"";
+    for (shapes, place) in [
+        ("ex:S sh:targetNode ex:a ; sh:class \"C\" .".to_owned(), None),
+        (format!("ex:S sh:targetNode ex:a ; sh:property [ {bad} ] ."), Some(&both)),
+        (
+            "ex:S sh:targetNode ex:a ; sh:property [ sh:path [ sh:inversePath ex:p ] ; sh:class \"C\" ] .".to_owned(),
+            Some(&in_s),
+        ),
+        // Below others without an IRI, and in a list.
+        (
+            format!("ex:S sh:targetNode ex:a ; sh:node [ sh:not [ sh:property [ {bad} ] ] ] ."),
+            Some(&both),
+        ),
+        (
+            "ex:S sh:targetNode ex:a ; sh:or ( ex:T [ sh:class \"C\" ] ) . ex:T sh:class ex:D .".to_owned(),
+            Some(&in_s),
+        ),
+        // Below none, also in a ring of shapes.
+        (format!("[] a sh:PropertyShape ; {bad} ."), Some(&p)),
+        ("_:a sh:targetNode ex:a ; sh:node _:b . _:b sh:node _:a ; sh:class \"C\" .".to_owned(), None),
+        // The nearest of two, whichever is read first.
+        (
+            format!("ex:R sh:targetNode ex:a ; sh:node [ sh:property _:b ] . ex:S sh:targetNode ex:a ; sh:property _:b . _:b {bad} ."),
+            Some(&both),
+        ),
+        (
+            format!("ex:S sh:targetNode ex:a ; sh:property _:b . ex:Z sh:targetNode ex:a ; sh:node [ sh:property _:b ] . _:b {bad} ."),
+            Some(&both),
+        ),
+        // A qualified shape stands below its own property shape, not below that one's neighbour.
+        (
+            "ex:S sh:targetNode ex:a ; sh:property ex:N , [ sh:path ex:p ; sh:qualifiedMinCount 1 ;
+                sh:qualifiedValueShape [ sh:class \"C\" ] ] .
+             ex:N sh:path ex:p ; sh:qualifiedValueShape [ sh:class ex:D ] ; sh:qualifiedMinCount 1 ;
+                sh:qualifiedValueShapesDisjoint true .".to_owned(),
+            Some(&in_s),
+        ),
+        // A name as long as this one floods whatever tells it.
+        (format!("ex:{long} sh:targetNode ex:a ; sh:property [ {bad} ] ."), Some(&p)),
+    ] {
+        let engine = engine("ex:a ex:p ex:b .", &shapes);
+        let snapshot = engine.snapshot();
+        let errors = compile(&snapshot, shapes_selection(&snapshot)).expect_err(&shapes);
+        let [error] = &errors[..] else {
+            panic!("one problem: {errors:?}")
+        };
+        assert_eq!(error.place.as_ref(), place, "{shapes}");
+        let told = error.to_string();
+        assert!(place.is_none_or(|place| told.ends_with(&format!(" ({place})"))), "{told}");
+    }
+    // Below two as near: always the same.
+    let shapes = format!(
+        "ex:S sh:targetNode ex:a ; sh:property _:b . ex:T sh:targetNode ex:a ; sh:property _:b . _:b {bad} ."
+    );
+    let engine = engine("ex:a ex:p ex:b .", &shapes);
+    let snapshot = engine.snapshot();
+    let places = [(); 3].map(|()| {
+        let errors = compile(&snapshot, shapes_selection(&snapshot)).expect_err(&shapes);
+        errors[0].place.clone().expect("a place")
+    });
+    let one = ["S", "T"].map(|shape| format!("{p}, in shape {}", ex(shape)));
+    assert!(one.contains(&places[0]), "{places:?}");
+    assert!(places.iter().all(|place| *place == places[0]), "{places:?}");
+}
+
+/// SHACL 1.0 §4.4.3: a value conforms to `sh:pattern` if SPARQL's REGEX with `sh:flags`
+/// matches it, so a flag also holds for the fixed text a pattern ends in.
+#[test]
+fn sh_pattern_matches_under_its_flags() {
+    for (value, flags, conforms) in [
+        ("ABCXYZ", "; sh:flags \"i\"", true),
+        ("ABCXY", "; sh:flags \"i\"", false),
+        ("ABCXYZ", "", false),
+        ("ABCxyz", "", true),
+        ("xyz", "", false),
+    ] {
+        let store = engine(
+            &format!("ex:a ex:p \"{value}\" ."),
+            &format!(
+                "ex:S a sh:NodeShape ; sh:targetNode ex:a ;
+                 sh:property [ sh:path ex:p ; sh:pattern \"\\\\w+xyz\" {flags} ] ."
+            ),
+        );
+        let snapshot = store.snapshot();
+        let report = validate(&snapshot, &compiled(&snapshot), DEFAULT);
+        assert_eq!(report.conforms(), conforms, "{value} {flags}");
+    }
+}
+
 /// SHACL 1.0 §4.1.2: a literal matches `sh:datatype` only if it isn't ill-typed. Which
 /// lexical forms a datatype has is the engine's one datatype map (nrese-xsd's), as OWL
 /// reads it: the same literal isn't ill-typed to one and well-typed to the other. Each row:
@@ -98,10 +197,19 @@ fn ill_formed_shapes_are_errors_that_name_the_shape() {
 /// language-tagged literal against rdf:langString. xsd:string takes XML 1.0's characters, as
 /// the map does (XSD 1.1 leaves XML 1.0 or 1.1 to the implementation): a string holding
 /// U+0001 is ill-typed; a plain string is the control.
+///
+/// Dates, times and durations by XML Schema 1.1 Part 2's productions, whatever the size of
+/// their numbers: a year has any number of digits, but no leading zero past four (`yearFrag`,
+/// 56), 29 February needs a leap year (the day-of-month constraint, §3.3.7.2), 24:00:00 takes
+/// only zeros after its point (`endOfDayFrag`, 62), an offset ends at 14:00 (`timezoneFrag`,
+/// 63); a duration's numbers are any digits (6 to 11), its seconds need one (11), they stand
+/// after a `T` (13), and a yearMonthDuration has no days (42). The seconds' digits may stand on
+/// one side of the point only (49): where the productions and the regular expressions printed
+/// beside them differ, the productions decide. The year 10^11 is the largest represented.
 #[test]
 fn sh_datatype_rejects_what_the_datatype_map_calls_ill_typed() {
     let huge = "9".repeat(200);
-    let rows: [(&str, String, &str, bool); 12] = [
+    let mut rows: Vec<(&str, String, &str, bool)> = vec![
         (
             "string holding U+0001",
             "\"a\\u0001b\"^^xsd:string".into(),
@@ -177,6 +285,64 @@ fn sh_datatype_rejects_what_the_datatype_map_calls_ill_typed() {
             false,
         ),
     ];
+    for (datatype, lexical, result) in [
+        ("xsd:dateTime", "100000000001-01-01T00:00:00Z", false),
+        ("xsd:dateTime", "100000000001-01-01T00:00:00", false),
+        ("xsd:date", "100000000001-01-01", false),
+        ("xsd:gYear", "100000000001", false),
+        ("xsd:gYearMonth", "100000000001-01", false),
+        ("xsd:dateTimeStamp", "100000000001-01-01T00:00:00Z", false),
+        ("xsd:dateTime", "100000000000-01-01T00:00:00Z", false),
+        ("xsd:date", "100000000000-01-01", false),
+        ("xsd:gYear", "100000000000", false),
+        ("xsd:gYearMonth", "100000000000-01", false),
+        ("xsd:dateTime", "100000000001-13-01T00:00:00Z", true),
+        ("xsd:date", "100000000001-13-01", true),
+        ("xsd:gYearMonth", "100000000001-13", true),
+        ("xsd:gYear", "0100000000001", true),
+        ("xsd:dateTime", "-100000000001-01-01T00:00:00Z", false),
+        ("xsd:date", "-100000000001-01-01", false),
+        ("xsd:gYear", "-100000000001", false),
+        ("xsd:gYearMonth", "-100000000001-01", false),
+        ("xsd:dateTime", "100000000400-02-29T00:00:00Z", false),
+        ("xsd:date", "100000000400-02-29", false),
+        ("xsd:date", "-100000000400-02-29+14:00", false),
+        ("xsd:dateTime", "100000000100-02-29T00:00:00Z", true),
+        ("xsd:dateTime", "2001-02-29T00:00:00", true),
+        ("xsd:date", "100000000100-02-29", true),
+        ("xsd:dateTime", "100000000000-12-31T24:00:00Z", false),
+        ("xsd:dateTime", "2026-01-01T24:00:00", false),
+        ("xsd:dateTime", "2026-01-01T24:00:00.000", false),
+        (
+            "xsd:dateTime",
+            "2026-01-01T24:00:00.0000000000000000001",
+            true,
+        ),
+        ("xsd:time", "24:00:00", false),
+        ("xsd:time", "24:00:00.000", false),
+        ("xsd:time", "24:00:00.0000000000000000001", true),
+        ("xsd:dateTime", "2026-01-01T00:00:00+14:01", true),
+        ("xsd:date", "2026-01-01+14:01", true),
+        ("xsd:gDay", "---31+14:01", true),
+        ("xsd:duration", "P9223372036854775808M", false),
+        ("xsd:yearMonthDuration", "P9223372036854775808M", false),
+        ("xsd:duration", "PT200000000000000000000S", false),
+        ("xsd:dayTimeDuration", "PT200000000000000000000S", false),
+        ("xsd:duration", "PT.5S", false),
+        ("xsd:duration", "PT1.S", false),
+        ("xsd:duration", "PT.S", true),
+        ("xsd:duration", "P1S", true),
+        ("xsd:yearMonthDuration", "P1M1D", true),
+        ("xsd:yearMonthDuration", "P9223372036854775808M1D", true),
+    ] {
+        rows.push((
+            lexical,
+            format!("\"{lexical}\"^^{datatype}"),
+            datatype,
+            result,
+        ));
+    }
+    let mut wrong = Vec::new();
     for (row, value, datatype, result) in rows {
         let engine = engine(
             &format!("ex:a ex:v {value} ."),
@@ -188,13 +354,11 @@ fn sh_datatype_rejects_what_the_datatype_map_calls_ill_typed() {
         let snapshot = engine.snapshot();
         let report = validate(&snapshot, &compiled(&snapshot), DEFAULT);
         assert!(report.failures.is_empty(), "{row}: {:?}", report.failures);
-        assert_eq!(
-            report.results.len(),
-            usize::from(result),
-            "{row}: {:?}",
-            report.results
-        );
+        if report.results.len() != usize::from(result) {
+            wrong.push(format!("{row} ({datatype}): {:?}", report.results));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// The selection decides what is validated: one graph or all, with or without the shapes
@@ -694,9 +858,10 @@ fn failure_component(values: usize, named: bool) -> String {
 }
 
 /// The failures a validation keeps are charged once, and the report takes
-/// them over with their charge. 8192 failures of 85 bytes are charged 133 bytes each kept:
-/// 1,089,536 bytes, which a 1.5 MiB envelope affords once (not twice). The report is
-/// returned, with every failure.
+/// them over with their charge. 8192 failures of 85 bytes are charged 133 bytes each kept
+/// (the text's slot twice and the text; no key, as nothing compares them): 1,089,536
+/// bytes, which a 1.5 MiB envelope affords once (not twice). The report is returned, with
+/// every failure.
 #[test]
 fn a_failure_report_that_fits_once_is_returned() {
     let store = engine("ex:b ex:q ex:c .", &failure_component(8192, false));
@@ -710,13 +875,14 @@ fn a_failure_report_that_fits_once_is_returned() {
     assert!(matches!(outcome, Ok((0, 8192))), "{outcome:?}");
 }
 
-/// Incremental: a change's validation keeps the failures of the state after
-/// (charged once, taken over by the report) and drops those of the state before with their
-/// charge. 4096 failures in each state (544,768 bytes each): both states fit a 1.25 MiB
-/// envelope while they are validated; the state after's, charged a second time beside the
-/// state before's, would not.
+/// Incremental: a change's validation keeps the failures of the state after with their keys,
+/// charged once, and matches the state before's against them by key in a charged index,
+/// making none of its own. 4096 failures in each state at the node the change has the walk
+/// evaluate, the same on both sides, so none is the change's: the later ones (277 bytes
+/// each, 1,134,592) and the index (17 bytes each, 69,632) fit a 1.25 MiB envelope at once;
+/// the later ones charged a second time would not.
 #[test]
-fn a_change_s_failures_are_charged_once_and_the_earlier_ones_returned() {
+fn a_change_s_failures_are_charged_once_beside_their_comparison() {
     let store = engine("ex:b ex:q ex:c .", &failure_component(4096, true));
     let before = store.snapshot();
     let compiled_before = compiled(&before);
@@ -742,7 +908,7 @@ fn a_change_s_failures_are_charged_once_and_the_earlier_ones_returned() {
         &resources,
     )
     .map(|report| (report.results.len(), report.failures.len()));
-    assert!(matches!(outcome, Ok((0, 4096))), "{outcome:?}");
+    assert!(matches!(outcome, Ok((0, 0))), "{outcome:?}");
 }
 
 /// RSH-07: a validation runs on its caller's resources, its SHACL-SPARQL queries included,
@@ -821,6 +987,57 @@ fn a_stopped_validation_returns_the_stop_not_a_report() {
     );
 }
 
+/// A pattern past the size limit of a compiled regular expression, and one within it. The value
+/// "a" matches neither.
+const PAST_THE_LIMIT: &str = "^([a-z]{1000}){1000}$";
+const WITHIN_THE_LIMIT: &str = "^b$";
+
+/// A SELECT constraint that the values of `ex:p` on `ex:a` violate by matching `pattern`, and an
+/// ASK validator that they violate by not matching it, each with whether the value "a" conforms.
+fn pattern_constraints(pattern: &str) -> [(String, bool); 2] {
+    let select = format!(
+        "ex:Select a sh:NodeShape ; sh:targetNode ex:a ; sh:sparql ex:Q .
+         ex:Q sh:select '''SELECT $this WHERE {{
+             $this <http://example.com/p> ?v FILTER REGEX(?v, \"{pattern}\") }}''' ."
+    );
+    let ask = format!(
+        "ex:C a sh:ConstraintComponent ; sh:parameter [ sh:path ex:checked ] ;
+           sh:validator [ a sh:SPARQLAskValidator ;
+             sh:ask '''ASK {{ FILTER REGEX($value, \"{pattern}\") }}''' ] .
+         ex:Ask a sh:PropertyShape ; sh:targetNode ex:a ; sh:path ex:p ; ex:checked true ."
+    );
+    [(select, true), (ask, false)]
+}
+
+/// Spec: a SHACL-SPARQL constraint whose query needs a regular expression past this engine's
+/// size limit has no verdict, so the validation has no report: it ends with an error that names
+/// the limit. A constraint within the limit gives its verdict.
+#[test]
+fn a_constraint_past_the_pattern_size_limit_ends_the_validation_with_no_report() {
+    let outcome = |shape: &str| {
+        let engine = engine("ex:a ex:p \"a\" .", shape);
+        let snapshot = engine.snapshot();
+        nrese_shacl::validate(
+            &snapshot,
+            &compiled(&snapshot),
+            DEFAULT,
+            &Resources::default(),
+        )
+    };
+    for (shape, _) in pattern_constraints(PAST_THE_LIMIT) {
+        let outcome = outcome(&shape);
+        assert!(
+            matches!(&outcome, Err(error) if error.to_string().contains("1 MiB")),
+            "{shape}: {outcome:?}"
+        );
+    }
+    for (shape, conforms) in pattern_constraints(WITHIN_THE_LIMIT) {
+        let report = outcome(&shape).expect("a report");
+        assert_eq!(report.conforms(), conforms, "{shape}");
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+    }
+}
+
 /// SHACL §1.5: a shapes graph with `sh:entailment E`, where the processor doesn't support E,
 /// makes the processor signal a failure: the report is no verdict (SYN-56, B-1401). The data
 /// conforms to the shape, so only the failure can make the report not conform.
@@ -844,6 +1061,36 @@ fn an_unsupported_entailment_is_a_failure() {
         report.failures
     );
     assert!(!report.conforms());
+}
+
+/// The same failure has no focus node, so a change's validation reports it whatever the
+/// change reaches: here a change with no statement at all.
+#[test]
+fn an_unsupported_entailment_fails_a_change_that_reaches_nothing() {
+    let engine = engine(
+        "ex:a ex:name \"A\" .",
+        "ex:S sh:entailment <http://www.w3.org/ns/entailment/RDFS> .",
+    );
+    let before = engine.snapshot();
+    let shapes = compiled(&before);
+    let after = engine.snapshot();
+    let report = nrese_shacl::validate_changes(
+        &before,
+        &after,
+        &shapes,
+        DEFAULT,
+        &[],
+        &Resources::default(),
+    )
+    .expect("the change's validation");
+    assert!(
+        report
+            .failures
+            .iter()
+            .any(|failure| failure.contains("http://www.w3.org/ns/entailment/RDFS")),
+        "{:?}",
+        report.failures
+    );
 }
 
 /// Whether anything applies (the vacuous-pass flag) follows what can fail (SYN-56, B-1406): a
@@ -935,6 +1182,41 @@ fn shapes_removed(store: &Engine, removed: &str) -> (Snapshot, Shapes, Snapshot,
     let after = tx.pending_snapshot();
     let shapes_after = compile(&after, selection).expect("shapes");
     (before, shapes_before, after, shapes_after)
+}
+
+/// Spec: shapes that don't compile beside others leave nothing charged for the validation after
+/// them, whether they are ill-formed or one of their patterns has no room.
+#[test]
+fn shapes_that_do_not_compile_beside_others_leave_nothing_charged() {
+    let store = engine(
+        "ex:a ex:p ex:b .",
+        "ex:S sh:targetNode ex:a ; sh:pattern \"^a\" .",
+    );
+    let view = store.snapshot();
+    let many: Vec<String> = (0..20).map(|i| format!("\"^b{i}\"")).collect();
+    let many = format!("ex:S sh:targetNode ex:a ; sh:pattern {}", many.join(", "));
+    for (old, for_memory) in [
+        (format!("{many} ; sh:nodeKind ex:Thing ."), false),
+        (format!("{many}, \"{}\" .", "b".repeat(20 << 10)), true),
+    ] {
+        let resources = Resources {
+            memory: nrese_exec::Envelope::new(Some(16 << 20), None),
+            ..Resources::default()
+        };
+        let shapes = nrese_shacl::compile_within(&view, shapes_selection(&view), &resources);
+        let shapes = shapes.expect("has room").expect("shapes");
+        let charged = resources.memory.used();
+        let store = engine("ex:a ex:p ex:b .", &old);
+        let old = store.snapshot();
+        let selection = shapes_selection(&old);
+        let refused = match nrese_shacl::compile_change_shapes_beside(&old, selection, &shapes) {
+            Err(QueryEvaluationError::MemoryLimit(_)) => Some(true),
+            Ok(Err(_)) => Some(false),
+            _ => None,
+        };
+        assert_eq!(refused, Some(for_memory));
+        assert_eq!(resources.memory.used(), charged, "{for_memory}");
+    }
 }
 
 fn small_envelope() -> Resources {
@@ -2323,4 +2605,37 @@ fn keyed_on_a_stack_of(stack: usize) {
         .expect("a thread")
         .join()
         .unwrap_or_else(|_| panic!("the validation on {stack} bytes of stack ends"));
+}
+
+/// Spec: SHACL §4.4.3: the values of `sh:pattern` are valid patterns of SPARQL's REGEX, and
+/// one that isn't makes the shape ill-formed. A valid pattern past this engine's size limit is
+/// another matter: its shape is refused, and the error names the limit. One within it is
+/// matched.
+#[test]
+fn a_pattern_is_called_invalid_only_where_it_is() {
+    for (pattern, invalid, named) in [
+        ("(", true, "isn't a valid regular expression"),
+        (r"^\\w{1,30}$", false, "1 MiB"),
+        (r"^(\\w{100}){100}$", false, "1 MiB"),
+    ] {
+        let shape = format!("ex:S sh:targetNode ex:a ; sh:pattern \"{pattern}\" .");
+        let engine = engine("ex:a ex:p ex:b .", &shape);
+        let snapshot = engine.snapshot();
+        let errors = compile(&snapshot, shapes_selection(&snapshot)).expect_err(&shape);
+        let [error] = &errors[..] else {
+            panic!("one error: {errors:?}")
+        };
+        assert_eq!(
+            error.message.contains("isn't a valid"),
+            invalid,
+            "{pattern}: {error}"
+        );
+        assert!(error.message.contains("sh:pattern"), "{pattern}: {error}");
+        assert!(error.message.contains(named), "{pattern}: {error}");
+    }
+    let shape = "ex:S sh:targetObjectsOf ex:p ; sh:pattern \"^[A-Za-z0-9_]{1,255}$\" .";
+    let engine = engine("ex:a ex:p \"word\" , \"two words\" .", shape);
+    let snapshot = engine.snapshot();
+    let shapes = compile(&snapshot, shapes_selection(&snapshot)).expect(shape);
+    assert_eq!(validate(&snapshot, &shapes, DEFAULT).results.len(), 1);
 }

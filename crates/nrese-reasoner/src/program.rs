@@ -28,6 +28,8 @@ pub struct UserRules {
     parts: Vec<SemanticPart>,
     /// User rules that could conclude an equality, independently of the built-in rules.
     may_equate_literals: bool,
+    /// [`crate::ReasonerConfig::names_untagged`]
+    pub(crate) untagged: bool,
 }
 
 /// The languages user rules are read in.
@@ -42,18 +44,32 @@ pub enum RuleFormat {
 impl UserRules {
     /// N3 rules, checked now: a mistake is an error at startup, not at the first commit.
     pub fn n3(name: impl Into<String>, text: impl Into<String>) -> Result<Self, ParseError> {
-        Self::new(name, text, RuleFormat::N3)
+        Self::new(name, text, RuleFormat::N3, false)
     }
 
     /// A GraphDB ruleset (`.pie`), checked now.
     pub fn pie(name: impl Into<String>, text: impl Into<String>) -> Result<Self, ParseError> {
-        Self::new(name, text, RuleFormat::Pie)
+        Self::new(name, text, RuleFormat::Pie, false)
+    }
+
+    /// Rules a repository or a server already has: they open with the meaning they had when
+    /// they were accepted. With why they would be refused as new ones, where they would be.
+    pub fn stored(
+        name: &str,
+        text: &str,
+        format: RuleFormat,
+    ) -> Result<(Self, Option<ParseError>), ParseError> {
+        match Self::new(name, text, format, false) {
+            Ok(rules) => Ok((rules, None)),
+            Err(refusal) => Self::new(name, text, format, true).map(|rules| (rules, Some(refusal))),
+        }
     }
 
     fn new(
         name: impl Into<String>,
         text: impl Into<String>,
         format: RuleFormat,
+        stored: bool,
     ) -> Result<Self, ParseError> {
         let mut rules = Self {
             name: name.into(),
@@ -62,9 +78,11 @@ impl UserRules {
             context_relations: Vec::new(),
             parts: Vec::new(),
             may_equate_literals: false,
+            untagged: false,
         };
         let mut vocabulary = LocalVocabulary::default();
-        let compiled = rules.compile(&mut vocabulary)?;
+        let compiled = rules.compile(stored, &mut vocabulary)?;
+        rules.untagged = vocabulary.untagged;
         super::ir::refuse_reserved_names(&compiled.rules)?;
         if format == RuleFormat::Pie {
             rules.context_relations = super::pie::context_relations(&compiled, &vocabulary);
@@ -93,6 +111,11 @@ impl UserRules {
         if named || equality_rules::of(&compiled.rules, same_as).is_some() {
             rules.parts.push(SemanticPart::EqualityRules);
         }
+        let mut names = std::collections::HashSet::new();
+        let mut denials = (compiled.rules.iter()).filter(|r| r.head == Head::Inconsistent);
+        if denials.any(|r| !names.insert(&r.name)) {
+            rules.parts.push(SemanticPart::DenialsOfOneName);
+        }
         Ok(rules)
     }
 
@@ -108,10 +131,14 @@ impl UserRules {
         &self.text
     }
 
-    fn compile(&self, vocabulary: &mut impl Vocabulary) -> Result<N3Program, ParseError> {
+    fn compile(
+        &self,
+        stored: bool,
+        vocabulary: &mut impl Vocabulary,
+    ) -> Result<N3Program, ParseError> {
         match self.format {
             RuleFormat::N3 => n3::compile(&self.name, &self.text, vocabulary),
-            RuleFormat::Pie => super::pie::compile(&self.name, &self.text, vocabulary),
+            RuleFormat::Pie => super::pie::compile(&self.name, &self.text, stored, vocabulary),
         }
     }
 }
@@ -124,6 +151,9 @@ pub struct RuleProgram {
     closure_denials: bool,
     /// Keys bind named individuals only, as under the Direct Semantics (`owl2-dl`).
     pub(crate) named_keys: bool,
+    /// Whether its closure is read under `owl2-dl`, where the reasoner's configuration made it;
+    /// no part of its name or fingerprint.
+    pub dl: Option<bool>,
 }
 
 impl RuleProgram {
@@ -134,6 +164,7 @@ impl RuleProgram {
             user,
             closure_denials: false,
             named_keys: false,
+            dl: None,
         })
     }
 
@@ -143,6 +174,7 @@ impl RuleProgram {
             user: None,
             closure_denials: false,
             named_keys: false,
+            dl: None,
         }
     }
 
@@ -249,7 +281,10 @@ impl RuleProgram {
         };
         let built_in = rules.len();
         if let Some(user) = &self.user {
-            rules.extend(user.compile(vocabulary)?.rules);
+            rules.extend(user.compile(true, vocabulary)?.rules);
+        }
+        for (place, rule) in (0..).zip(&mut rules) {
+            rule.source = Some(place);
         }
         Ok((rules, built_in))
     }
@@ -265,7 +300,7 @@ impl RuleProgram {
             None => Vec::new(),
         };
         if let Some(user) = &self.user {
-            axioms.extend(user.compile(vocabulary)?.facts);
+            axioms.extend(user.compile(true, vocabulary)?.facts);
         }
         Ok(axioms)
     }
@@ -407,6 +442,44 @@ Id: r
             let program = RuleProgram::new(None, Some(user)).unwrap();
             let stored = stored_before(text);
             assert_eq!(program.fingerprint() != stored, rebuilds, "{text}");
+        }
+    }
+
+    /// A user ruleset with two consistency rules of one name no longer matches the state a build
+    /// stored that counted one binding of both as one clash, so the store rebuilds and counts
+    /// again; one whose consistency rules have a name each keeps its state, a derivation of the
+    /// same name beside them too.
+    #[test]
+    fn consistency_rules_of_one_name_make_older_counts_stale() {
+        let rules = |first: &str, second: &str| {
+            format!(
+                "Prefices {{ e : http://e/ }}
+Rules
+{{
+Id: other
+  x <e:p> y
+  ---
+  y <e:r> x
+Consistency: {first}
+  x <e:p> x
+  ---
+Consistency: {second}
+  x <e:q> x
+  ---
+}}
+"
+            )
+        };
+        for (first, second, rebuilds) in [
+            ("denied", "denied", true),
+            ("denied", "refused", false),
+            ("denied", "other", false),
+        ] {
+            let text = rules(first, second);
+            let user = Arc::new(UserRules::pie("rules.pie", text.as_str()).unwrap());
+            let program = RuleProgram::new(None, Some(user)).unwrap();
+            let stale = program.fingerprint() != stored_before(&text);
+            assert_eq!(stale, rebuilds, "{first}, {second}");
         }
     }
 

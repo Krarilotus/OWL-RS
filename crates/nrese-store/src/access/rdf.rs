@@ -19,14 +19,13 @@
 
 use std::collections::BTreeMap;
 
+use nrese_rdf::vocab::xsd;
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term};
 
 use super::{AccessState, DefaultGraphRight, Fallback, Inferred, Level, RoleRule, encode_name};
 
 pub(super) const NS: &str = "https://nrese.dev/ns/access#";
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
-const XSD_BOOLEAN: &str = "http://www.w3.org/2001/XMLSchema#boolean";
-const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 const SETTINGS: &str = "urn:nrese:access:settings";
 const ROLE: &str = "urn:nrese:role:";
 const USER: &str = "urn:nrese:user:";
@@ -45,7 +44,7 @@ fn text(value: &str) -> Term {
 }
 
 fn boolean(value: bool) -> Term {
-    Literal::new_typed_literal(value.to_string(), iri(XSD_BOOLEAN)).into()
+    Literal::new_typed_literal(value.to_string(), xsd::BOOLEAN).into()
 }
 
 fn user_iri(name: &str) -> NamedNode {
@@ -126,18 +125,16 @@ pub(super) fn encode(state: &AccessState, graph: &NamedNode) -> Vec<Quad> {
         "usersCreateWorkspaces",
         boolean(s.users_create_workspaces),
     );
-    let integer = |value: u32| -> Term {
-        Literal::new_typed_literal(value.to_string(), iri(XSD_INTEGER)).into()
-    };
+    let integer =
+        |value: u32| -> Term { Literal::new_typed_literal(value.to_string(), xsd::INTEGER).into() };
     push(
         &settings,
         "minPasswordLength",
         integer(s.min_password_length),
     );
     push(&settings, "sessionHours", integer(s.session_hours));
-    let id = |value: u64| -> Term {
-        Literal::new_typed_literal(value.to_string(), iri(XSD_INTEGER)).into()
-    };
+    let id =
+        |value: u64| -> Term { Literal::new_typed_literal(value.to_string(), xsd::INTEGER).into() };
     for rule in state.roles.values() {
         let subject = iri(&format!("{ROLE}{}", encode_name(&rule.name)));
         push(&subject, "a", term("Role").into());

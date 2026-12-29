@@ -12,6 +12,7 @@ use nrese_exec::{Budget, BudgetExceeded, Grant, IdTable, Reservation, UNDEF};
 use nrese_rdf::vocab::xsd;
 use nrese_rdf::{Literal, Term, Variable};
 use nrese_sparql_syntax::algebra::{AggregateExpression, AggregateFunction, Expression};
+use nrese_sparql_syntax::internal;
 use nrese_xsd::{Decimal, Double, Float, Integer};
 
 use super::expr::Evaluator;
@@ -40,6 +41,8 @@ pub(super) struct Aggregator<'a> {
     pub(super) numbers: RefCell<HashMap<(usize, u64), Number>>,
     /// Where the terms it keeps are charged; `None` where it only evaluates.
     pub(super) kept: Option<&'a Kept>,
+    /// The number of the first row's solution ([`Evaluator::number`]).
+    pub(super) first: u64,
 }
 
 /// The terms an aggregation keeps, charged to the query as they are made, whatever size
@@ -286,6 +289,7 @@ impl Aggregator<'_> {
     }
 
     /// Charges `term` as `kind` of [`Self::kept`]; false once the budget refused anything.
+    #[inline]
     fn hold(&self, kind: Held, term: &Option<Term>) -> bool {
         match (self.kept, term) {
             (Some(kept), Some(term)) => kept.hold(kind, kept_bytes(term)),
@@ -331,7 +335,8 @@ impl Aggregator<'_> {
         // A value drawn per row (RAND, BNODE, ...) is drawn for every row.
         if pushdown::per_solution(expr) {
             for &row in rows {
-                if !push(eval(row)) {
+                let number = self.first + row as u64;
+                if !push(self.evaluator.in_solution(number, || eval(row))) {
                     break;
                 }
             }
@@ -412,11 +417,21 @@ impl Aggregator<'_> {
     ) -> Agg {
         match aggregate {
             AggregateExpression::CountSolutions { distinct } => {
-                let count = if *distinct {
-                    let mut seen: Vec<Vec<u64>> =
-                        rows.iter().map(|&r| solutions.table.row(r)).collect();
-                    seen.sort_unstable();
-                    seen.dedup();
+                let count = if *distinct && rows.len() > 1 {
+                    // A solution is the query's variables (SPARQL 1.1 §18.5): not a blank
+                    // node's column, nor another the engine made.
+                    let columns: Vec<&[u64]> = (solutions.vars.iter())
+                        .zip(solutions.table.columns())
+                        .filter(|(v, _)| !internal::is_variable(v))
+                        .map(|(_, column)| &column[..])
+                        .collect();
+                    let order = |a: usize, b: usize| {
+                        let mut each = columns.iter().map(|column| column[a].cmp(&column[b]));
+                        each.find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
+                    };
+                    let mut seen = rows.to_vec();
+                    seen.sort_unstable_by(|&a, &b| order(a, b));
+                    seen.dedup_by(|a, b| order(*a, *b).is_eq());
                     seen.len()
                 } else {
                     rows.len()
@@ -653,13 +668,16 @@ pub(super) fn aggregate_in_one_pass(
             &mut rows,
         );
     } else {
+        // Each column once, at the first aggregate that reads it.
+        let reads: Vec<(usize, usize)> = (0..plan.len())
+            .filter(|&a| first[a] == a)
+            .filter_map(|a| Some((a, plan[a].0?)))
+            .collect();
         for (row, &group) in group_of.iter().enumerate() {
             let group = group as usize;
             rows[group] += 1;
-            for (a, (column, _)) in plan.iter().enumerate() {
-                if let Some(column) = column.filter(|_| first[a] == a) {
-                    running[group * plan.len() + a].add(solutions.table.get(row, column));
-                }
+            for &(a, column) in &reads {
+                running[group * plan.len() + a].add(solutions.table.get(row, column));
             }
         }
     }
@@ -812,8 +830,9 @@ impl Context<'_> {
         for (row, &group) in group_of.iter().enumerate() {
             members[group as usize].push(row);
         }
+        let first = self.evaluator.number(solutions.table.len());
         for aggregate in aggregates {
-            columns.push(self.aggregate_column(solutions, &members, aggregate)?);
+            columns.push(self.aggregate_column(solutions, &members, aggregate, first)?);
         }
         Ok(columns)
     }
@@ -863,15 +882,17 @@ impl Context<'_> {
     /// `aggregate`'s column over the groups `members` lists, its values interned
     /// ([`Context::id`]). An aggregate at a time: its values and what it remembers of them
     /// ([`Aggregator`]) are held alone, freed before the next, however many aggregates the
-    /// query names.
+    /// query names. The rows are solutions `first` and on ([`Evaluator::number`]); 0 only for an
+    /// aggregate that draws nothing.
     pub(super) fn aggregate_column(
         &self,
         solutions: &Solutions,
         members: &[Vec<usize>],
         aggregate: &(Variable, AggregateExpression),
+        first: u64,
     ) -> NativeResult<Vec<u64>> {
         let (values, charge) =
-            self.aggregate_groups(solutions, members, std::slice::from_ref(aggregate))?;
+            self.aggregate_groups(solutions, members, std::slice::from_ref(aggregate), first)?;
         let ids = self.interned(values.iter().map(|group| &group[0]), members.len());
         // Interned (or refused), the results are let go, then their charge.
         drop(values);

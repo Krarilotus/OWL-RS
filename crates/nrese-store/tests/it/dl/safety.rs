@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::{
     DlConfig, MutationCommand, MutationError, MutationTicket, ReadScope, Requester,
     SparqlUpdateRequest, StoreError, WriteScope,
@@ -123,8 +123,11 @@ fn a_spent_explanation_budget_gives_no_explanation() {
 /// A reader of the default graph and `open` only.
 fn open_reader() -> ReadScope {
     ReadScope::Graphs(Arc::new(GraphAccess {
-        graphs: vec![format!("{EX}open")],
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: vec![format!("{EX}open")],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..GraphAccess::default()
@@ -185,7 +188,10 @@ fn a_rejection_shows_no_axiom_of_a_graph_the_committer_cannot_read() {
     )
     .expect("schema");
     let access = Arc::new(GraphAccess {
-        graphs: vec![format!("{EX}open")],
+        patterns: GraphPatterns {
+            graphs: vec![format!("{EX}open")],
+            ..GraphPatterns::default()
+        },
         ..GraphAccess::default()
     });
     let committer = Requester::new(

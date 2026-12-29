@@ -31,7 +31,7 @@ fn d066_gml_uses_gml32_namespace() {
 fn engine() -> Engine {
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let mut tx = engine.transaction();
-    let wkt = NamedNode::new_unchecked("http://www.opengis.net/ont/geosparql#wktLiteral");
+    let wkt = nrese_rdf::vocab::geosparql::WKT_LITERAL;
     let as_wkt = NamedNode::new_unchecked("http://www.opengis.net/ont/geosparql#asWKT");
     for (name, text) in [
         ("square", "POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))"),
@@ -47,7 +47,7 @@ fn engine() -> Engine {
             Quad::new(
                 NamedNode::new_unchecked(format!("http://example.com/{name}")),
                 as_wkt.clone(),
-                Literal::new_typed_literal(text, wkt.clone()),
+                Literal::new_typed_literal(text, wkt),
                 GraphName::DefaultGraph,
             )
             .as_ref(),
@@ -57,7 +57,7 @@ fn engine() -> Engine {
     engine
 }
 
-fn select(engine: &Engine, query: &str) -> Vec<Vec<Option<Term>>> {
+pub(super) fn select(engine: &Engine, query: &str) -> Vec<Vec<Option<Term>>> {
     let text = format!("{PREFIXES}{query}");
     let query = SparqlParser::new()
         .parse_query(&text)
@@ -114,6 +114,204 @@ fn number(engine: &Engine, expression: &str) -> Option<f64> {
 
 fn wkt(text: &str) -> String {
     format!("\"{text}\"^^geo:wktLiteral")
+}
+
+/// Of the square of one degree at the equator on WGS 84, in square metres (Karney's `Planimeter`).
+const DEGREE: f64 = 12_308_778_361.469;
+
+fn area(engine: &Engine, shape: &str) -> f64 {
+    let area = number(engine, &format!("geof:area({shape}, uom:metre)"));
+    area.unwrap_or_else(|| panic!("no area: {shape}"))
+}
+
+/// A polygon of one ring through `points`, as it is written and the other way round.
+fn both_ways(points: &str) -> [String; 2] {
+    let points: Vec<&str> = points.split(", ").collect();
+    let turned: Vec<&str> = points.iter().rev().copied().collect();
+    [points, turned].map(|p| wkt(&format!("POLYGON(({}, {}))", p.join(", "), p[0])))
+}
+
+/// Spec (OGC 22-047r1, `geof:area`: the area of a geometry): a polygon has one area, whichever way
+/// its rings are written, each by itself, also in a multipolygon, in a collection and with latitude
+/// first. Known areas: the square of one degree, which has a twin south of the equator, and sums and
+/// differences of the two.
+#[test]
+fn an_area_does_not_depend_on_the_direction_of_a_ring() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    // A rectangle's ring, counter-clockwise and clockwise.
+    let ring = |[x, y, right, top]: [i32; 4]| {
+        [
+            format!("({x} {y}, {right} {y}, {right} {top}, {x} {top}, {x} {y})"),
+            format!("({x} {y}, {x} {top}, {right} {top}, {right} {y}, {x} {y})"),
+        ]
+    };
+    let square = ring([0, 0, 1, 1]);
+    let twin = ring([0, -1, 1, 0]);
+    let large = area(
+        &engine,
+        &wkt(&format!("POLYGON({})", ring([-1, -1, 2, 2])[0])),
+    );
+    assert!((large / DEGREE - 9.0).abs() < 0.01, "{large}");
+    let mut wrong = Vec::new();
+    let mut check = |shape: String, expected: f64| {
+        let found = area(&engine, &shape);
+        if (found / expected - 1.0).abs() > 1e-9 {
+            wrong.push(format!("{shape}: {found}, not {expected}"));
+        }
+    };
+    for one in &square {
+        check(wkt(&format!("POLYGON({one})")), DEGREE);
+        let latitude_first = "<http://www.opengis.net/def/crs/EPSG/0/4326>";
+        check(wkt(&format!("{latitude_first} POLYGON({one})")), DEGREE);
+        check(
+            format!("geof:envelope({})", wkt(&format!("POLYGON({one})"))),
+            DEGREE,
+        );
+        for outer in &ring([-1, -1, 2, 2]) {
+            check(wkt(&format!("POLYGON({outer}, {one})")), large - DEGREE);
+        }
+        for other in &twin {
+            check(
+                wkt(&format!("MULTIPOLYGON(({one}), ({other}))")),
+                2.0 * DEGREE,
+            );
+            let nested = format!("GEOMETRYCOLLECTION(MULTIPOLYGON(({other})), POINT(5 5))");
+            check(
+                wkt(&format!("GEOMETRYCOLLECTION(POLYGON({one}), {nested})")),
+                2.0 * DEGREE,
+            );
+        }
+    }
+    let disc = "geof:buffer(\"POINT(0 0)\"^^geo:wktLiteral, 1000, uom:metre)";
+    let disc = area(&engine, disc) / (std::f64::consts::PI * 1e6);
+    assert!((0.98..1.01).contains(&disc), "{disc}");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The areas of `shapes` that aren't the expected ones, to a millionth.
+fn wrong_areas(shapes: impl IntoIterator<Item = (String, f64)>) -> Vec<String> {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let wrong = shapes.into_iter().filter_map(|(shape, expected)| {
+        let found = area(&engine, &shape);
+        ((found / expected - 1.0).abs() > 1e-6).then(|| format!("{shape}: {found}, not {expected}"))
+    });
+    wrong.collect()
+}
+
+/// Spec: the same for rings whose direction in the plane of longitude and latitude isn't theirs on
+/// the globe, or that have none. That a side is a geodesic, which between two points of one latitude
+/// bulges towards the pole, is our reading: the standard names no kind. The areas are those of
+/// Karney's GeographicLib (its Python edition).
+#[test]
+fn an_area_is_the_one_a_ring_encloses_however_flat_or_crossed_it_is() {
+    let shapes = [
+        ("0 60, 50 61, 100 60", 2_460_066_232_591.0),
+        ("0 50, 0.5 50.0002, 1 50", 3_497_905.0),
+        (
+            "0 50, 10 50, 10 50.05, 8 50.05, 6 50.05, 4 50.05, 2 50.05, 0 50.05",
+            1_515_174_074.0,
+        ),
+        ("0 0, 0 1, 6 -2, 6 3", 147_883_406_657.0),
+        ("1 0, 1 1, 0 1, 1 1, 2 1, 2 0", 12_308_778_361.0),
+        ("170 0, 190 0, 190 1, 170 1", 248_716_173_206.0),
+    ];
+    let wrong = wrong_areas(
+        shapes
+            .into_iter()
+            .flat_map(|(points, expected)| both_ways(points).map(|shape| (shape, expected))),
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Rings over more than 180 degrees of longitude, counter-clockwise on the globe, with the areas of
+/// Karney's GeographicLib to their left: belts, crossed, round a pole, and with a side of more than
+/// 180 degrees, which goes the short way round.
+const WIDE: [(&str, f64); 10] = [
+    (
+        "-170 -10, 0 -10, 170 -10, 170 10, 0 10, -170 10",
+        360_577_337_310_959.0,
+    ),
+    (
+        "-170 -10, 0 -10, 170 -10, 170 60, 0 60, -170 60",
+        418_959_527_337_240.0,
+    ),
+    (
+        "-170 -80, 0 -80, 170 -80, 170 80, 0 80, -170 80",
+        481_289_945_438_632.0,
+    ),
+    (
+        "-100 0, -100 1, 0 0, 100 -2, 100 3, 0 0.5",
+        4_212_319_235_858.0,
+    ),
+    (
+        "-180 -90, 180 -90, 180 -70, 90 -70, 0 -70, -90 -70, -180 -70",
+        10_175_187_229_322.0,
+    ),
+    ("0 89, 90 88, 180 89, -90 88", 49_908_258_340.0),
+    ("170 0, -170 0, -170 1, 170 1", 248_716_173_206.0),
+    ("350 0, 10 0, 10 1, 350 1", 248_716_173_206.0),
+    ("130 -80, -130 -80, -130 80, 130 80", 140_448_661_900_197.0),
+    ("-170 -80, 170 -80, 170 80, -170 80", 482_154_356_831_798.0),
+];
+
+/// Spec (OGC 06-103r4, 6.1.11: an exterior ring is counter-clockwise, an interior one clockwise): a
+/// wide polygon written so has the area to the left of its outer ring, less its holes. Which side of
+/// a ring counts on a globe is our reading.
+#[test]
+fn a_wide_polygon_written_counter_clockwise_has_its_area() {
+    let one = |(points, expected)| (both_ways(points)[0].clone(), expected);
+    let holes = [
+        (
+            "POLYGON((-170 -60, 0 -60, 170 -60, 170 60, 0 60, -170 60, -170 -60), \
+             (0 0, 0 1, 1 1, 1 0, 0 0))",
+            477_329_408_585_158.0,
+        ),
+        (
+            "POLYGON((160 0, -160 0, -160 10, 160 10, 160 0), \
+             (175 4, 175 6, -175 6, -175 4, 175 4))",
+            4_857_306_472_255.0,
+        ),
+    ];
+    let holes = holes.map(|(shape, expected)| (wkt(shape), expected));
+    let wrong = wrong_areas(WIDE.into_iter().map(one).chain(holes));
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: a polygon has one area, whichever way its rings are written, also over more than 180 degrees
+/// of longitude. The strip along a parallel runs the other way on the globe than in the plane; the
+/// ocean's island is written as its outer ring is.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_wide_polygon_has_its_area_whichever_way_it_is_written() {
+    let strip = (
+        "-100 50, 0 50, 100 50, 100 50.05, 60 50.05, 20 50.05, -20 50.05, -60 50.05, -100 50.05",
+        9_749_217_911_850.0,
+    );
+    let shapes = WIDE.into_iter().chain([strip]);
+    let rings =
+        shapes.flat_map(|(points, expected)| both_ways(points).map(|shape| (shape, expected)));
+    let ocean = "POLYGON((-170 -60, 0 -60, 170 -60, 170 60, 0 60, -170 60, -170 -60), \
+         (0 0, 1 0, 1 1, 0 1, 0 0))";
+    let wrong = wrong_areas(rings.chain([(wkt(ocean), 477_329_408_585_158.0)]));
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: a box from -180 to 180 degrees is the zone between its two parallels, whose area on the
+/// ellipsoid has a closed form. That such a side is the whole parallel, not nothing, is our reading.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_box_round_the_globe_has_the_area_of_its_zone() {
+    let zones = [
+        (-10, 10, 88_187_925_166_400.0),
+        (0, 90, 255_032_810_862_044.0),
+        (-60, 85, 474_670_616_009_070.0),
+        (-90, 90, 510_065_621_724_088.0),
+    ];
+    let wrong = wrong_areas(zones.into_iter().flat_map(|(low, high, expected)| {
+        both_ways(&format!("-180 {low}, 180 {low}, 180 {high}, -180 {high}"))
+            .map(|shape| (shape, expected))
+    }));
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]
@@ -559,7 +757,7 @@ fn stated_only_reads_the_asserted_relations() {
 fn relations_as_triple_patterns() {
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let mut tx = engine.transaction();
-    let wkt = NamedNode::new_unchecked("http://www.opengis.net/ont/geosparql#wktLiteral");
+    let wkt = nrese_rdf::vocab::geosparql::WKT_LITERAL;
     let geo = |local: &str| {
         NamedNode::new_unchecked(format!("http://www.opengis.net/ont/geosparql#{local}"))
     };
@@ -592,7 +790,7 @@ fn relations_as_triple_patterns() {
             Quad::new(
                 g.clone(),
                 geo("asWKT"),
-                Literal::new_typed_literal(text, wkt.clone()),
+                Literal::new_typed_literal(text, wkt),
                 GraphName::DefaultGraph,
             )
             .as_ref(),
@@ -614,7 +812,7 @@ fn relations_as_triple_patterns() {
         ("empty", "GEOMETRYCOLLECTION EMPTY"),
         ("nowhere", "POINT EMPTY"),
     ] {
-        let literal = Literal::new_typed_literal(text, wkt.clone());
+        let literal = Literal::new_typed_literal(text, wkt);
         let quad = Quad::new(ex(name), geo("asWKT"), literal, GraphName::DefaultGraph);
         tx.insert(quad.as_ref());
     }
@@ -699,7 +897,7 @@ fn relations_as_triple_patterns() {
 fn filter_functions_use_the_index() {
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let mut tx = engine.transaction();
-    let wkt = NamedNode::new_unchecked("http://www.opengis.net/ont/geosparql#wktLiteral");
+    let wkt = nrese_rdf::vocab::geosparql::WKT_LITERAL;
     let as_wkt = NamedNode::new_unchecked("http://www.opengis.net/ont/geosparql#asWKT");
     for i in 0..400u32 {
         let (x, y) = (i % 20, i / 20);
@@ -707,7 +905,7 @@ fn filter_functions_use_the_index() {
             Quad::new(
                 NamedNode::new_unchecked(format!("http://example.com/g{i}")),
                 as_wkt.clone(),
-                Literal::new_typed_literal(format!("POINT({x} {y})"), wkt.clone()),
+                Literal::new_typed_literal(format!("POINT({x} {y})"), wkt),
                 GraphName::DefaultGraph,
             )
             .as_ref(),
@@ -759,6 +957,118 @@ fn filter_functions_use_the_index() {
     assert!(largest < 50, "{:#?}", plan.steps);
 }
 
+/// Spec (docs/limits.md): a WKT literal is read to 128 brackets in each other, a GML one to 128
+/// elements, a GeoJSON one to 127 values; past that it is no geometry, in a function and in the
+/// index alike. Shapes beside each other are no depth.
+#[test]
+fn geometry_literals_are_read_to_a_fixed_depth() {
+    let nested = |[open, inner, close, datatype]: [&str; 4], times: usize| {
+        let (open, close) = (open.repeat(times), close.repeat(times));
+        format!("'{open}{inner}{close}'^^geo:{datatype}")
+    };
+    let wkt_parts = ["GeometryCollection (", "POINT(1 2)", ")", "wktLiteral"];
+    let gml_parts = [
+        "<MultiGeometry><geometryMember>",
+        "<Point><pos>1 2</pos></Point>",
+        "</geometryMember></MultiGeometry>",
+        "gmlLiteral",
+    ];
+    let geojson_parts = [
+        r#"{"type":"GeometryCollection","geometries":["#,
+        r#"{"type":"Point","coordinates":[1,2]}"#,
+        "]}",
+        "geoJSONLiteral",
+    ];
+    let beside = format!(
+        "GEOMETRYCOLLECTION({}POINT(1 2))",
+        "POINT(1 2),".repeat(200)
+    );
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut wrong = Vec::new();
+    for (shape, read) in [
+        (nested(wkt_parts, 127), true),
+        (nested(wkt_parts, 128), false),
+        (nested(gml_parts, 63), true),
+        (nested(gml_parts, 64), false),
+        (nested(geojson_parts, 62), true),
+        (nested(geojson_parts, 63), false),
+        (wkt(&beside), true),
+    ] {
+        let dimension = number(&engine, &format!("geof:dimension({shape})"));
+        if dimension != read.then_some(0.0) {
+            wrong.push(format!("{dimension:?}: {}", &shape[..40]));
+        }
+    }
+    let mut tx = engine.transaction();
+    let as_wkt = NamedNode::new_unchecked("http://www.opengis.net/ont/geosparql#asWKT");
+    for (name, times) in [("plain", 0), ("deep", 127), ("deeper", 128)] {
+        let subject = NamedNode::new_unchecked(format!("http://example.com/{name}"));
+        let [open, inner, close, _] = wkt_parts;
+        let text = format!("{}{inner}{}", open.repeat(times), close.repeat(times));
+        let literal = Literal::new_typed_literal(text, nrese_rdf::vocab::geosparql::WKT_LITERAL);
+        tx.insert(Quad::new(subject, as_wkt.clone(), literal, GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    let rows = select(
+        &engine,
+        "SELECT ?x WHERE { ex:plain geo:sfIntersects ?x } ORDER BY ?x",
+    );
+    let related: Vec<String> = rows
+        .iter()
+        .flatten()
+        .flatten()
+        .map(ToString::to_string)
+        .collect();
+    if related != ["<http://example.com/deep>", "<http://example.com/plain>"] {
+        wrong.push(format!("related: {related:?}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (OGC 22-047r1, 10.8.1.1 and 10.9.39): EPSG:4326 is latitude first under each of its names,
+/// and a shape keeps the name its literal uses.
+#[test]
+fn epsg_4326_is_latitude_first_under_each_of_its_names() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    for name in [
+        "http://www.opengis.net/def/crs/EPSG/0/4326",
+        "http://www.opengis.net/def/crs/EPSG/8.9.2/4326",
+        "urn:ogc:def:crs:EPSG::4326",
+    ] {
+        let there = format!("'<{name}> POINT(52 13)'^^geo:wktLiteral");
+        let rows = select(
+            &engine,
+            &format!(
+                "SELECT (geof:sfEquals({there}, 'POINT(13 52)'^^geo:wktLiteral) AS ?same) \
+                 (STR(geof:getSRID({there})) AS ?system) (STR(geof:asWKT({there})) AS ?text) WHERE {{}}"
+            ),
+        );
+        let found: Vec<_> = rows[0].iter().flatten().map(ToString::to_string).collect();
+        let text = |t: &str| Literal::from(t).to_string();
+        let same = Literal::from(true).to_string();
+        assert_eq!(
+            found,
+            [same, text(name), text(&format!("<{name}> POINT(52 13)"))]
+        );
+    }
+}
+
+/// Spec (OGC 22-047r1, 10.9.25): a length is measured between places. A coordinate that isn't a number
+/// names none, and there is none past a pole: no value, whatever else the shape holds.
+#[test]
+fn a_length_needs_places() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let line = |points: &str| format!("<LineString><posList>{points}</posList></LineString>");
+    let gml = |inside: &str| format!("'<MultiGeometry>{inside}</MultiGeometry>'^^geo:gmlLiteral");
+    let good = format!("<geometryMember>{}</geometryMember>", line("0 0 0 1"));
+    let bad = format!("<geometryMember>{}</geometryMember>", line("0 0 NaN 1"));
+    let length =
+        |shape: String, unit| number(&engine, &format!("geof:length({shape}, uom:{unit})"));
+    assert_eq!(length(gml(&good), "degree"), Some(1.0));
+    assert_eq!(length(gml(&(good + &bad)), "degree"), None);
+    assert_eq!(length(wkt("LINESTRING(0 0, 1 91)"), "metre"), None);
+}
+
 /// GeoJSON and GML literals take part like WKT ones: in relations as triple patterns, in
 /// filters (index-seeded), with GML's EPSG:4326 read latitude first.
 #[test]
@@ -793,7 +1103,7 @@ fn geojson_and_gml_literals() {
             Quad::new(
                 NamedNode::new_unchecked(format!("http://example.com/{name}")),
                 geo(property),
-                Literal::new_typed_literal(text, geo(datatype)),
+                Literal::new_typed_literal(text, nrese_rdf::Datatype::new(geo(datatype)).unwrap()),
                 GraphName::DefaultGraph,
             )
             .as_ref(),

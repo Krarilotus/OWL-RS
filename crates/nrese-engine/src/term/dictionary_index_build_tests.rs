@@ -15,7 +15,7 @@ use crate::term::TextQuery;
 use crate::term::text::test_support::{BuildProbe, Site};
 use crate::term::text::{TextIndex, local_name_text};
 
-/// Entries per kind for parallel builds: above `2 * BUILD_PART` (32,768) so every site runs in
+/// Entries per kind for parallel builds: above `2 * BUILD_PART` so every site runs in
 /// parallel chunks.
 const DOCS_PER_KIND: usize = 36_000;
 
@@ -578,7 +578,7 @@ fn intern_mixed_batch(dictionary: &Dictionary, start: usize, count: usize) {
 fn parallel_index_builds_match_serial_builds_across_batches_and_concurrent_runs() {
     let done_rx = spawn(move || {
         // Use a 90,000-entry batch size so every full batch has ~40,000 literals and ~40,000 IRIs
-        // (above `2 * BUILD_PART` = 32,768 for parallel execution) while crossing batch boundaries.
+        // (above `2 * BUILD_PART` for parallel execution) while crossing batch boundaries.
         let dictionary = Arc::new(Dictionary::default());
         let probe = BuildProbe::new(None, None, Some(90_000));
         *dictionary.build_probe.lock() = Some(probe);

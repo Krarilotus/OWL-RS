@@ -9,7 +9,7 @@ use nrese_rdf::NamedNodeRef;
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
 
 use super::seam::{self, Point};
-use super::{Kinds, listed, lock, route_kept, routed_to_rules_within};
+use super::{Kinds, keeps_record, lock, route_kept, routed_to_rules_within};
 use crate::{
     MutationCommand, MutationPipeline, MutationTicket, Requester, SparqlUpdateRequest, StoreConfig,
     StoreService,
@@ -87,10 +87,9 @@ fn record_difference(store: &StoreService) -> Option<String> {
             .clone()
     };
     // As the bounds read it.
-    let ontology =
-        super::super::source::fold_snapshot(&snapshot, &Default::default(), None, &|| false)
-            .unwrap()
-            .ontology;
+    let ontology = super::super::source::fold_snapshot(&snapshot, &Default::default(), &|| false)
+        .unwrap()
+        .ontology;
     let mut poll = nrese_owl::Poll::unstopped();
     let rules =
         routed_to_rules_within(&ontology, &mut poll).unwrap() && !store.lists_left_out(&snapshot);
@@ -125,7 +124,7 @@ fn record_difference(store: &StoreService) -> Option<String> {
 }
 
 #[test]
-fn the_five_carry_traces_match_a_fresh_read() {
+fn the_carry_traces_match_a_fresh_read() {
     let cases = [
         (
             "directional",
@@ -143,6 +142,11 @@ fn the_five_carry_traces_match_a_fresh_read() {
             "DELETE DATA { :a sh:path :b . }",
         ),
         ("last class", ":a a :C .", "DELETE DATA { :a a :C . }"),
+        (
+            "first label",
+            ":a a :C .",
+            "INSERT DATA { :a <http://www.w3.org/2000/01/rdf-schema#label> \"a\" . }",
+        ),
         (
             "last object property",
             ":a :p :b .",
@@ -485,10 +489,9 @@ fn quad(s: &str, p: &str, o: &str, graph: &str) -> nrese_rdf::Quad {
 /// The kinds a fresh read of `snapshot` gives the RL route.
 fn kinds_at(snapshot: &nrese_engine::Snapshot) -> Arc<Kinds> {
     // As the bounds read it.
-    let ontology =
-        super::super::source::fold_snapshot(snapshot, &Default::default(), None, &|| false)
-            .unwrap()
-            .ontology;
+    let ontology = super::super::source::fold_snapshot(snapshot, &Default::default(), &|| false)
+        .unwrap()
+        .ontology;
     let lookup = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
     Kinds::of(&ontology, &lookup, &mut nrese_owl::Poll::unstopped()).unwrap()
 }
@@ -537,58 +540,76 @@ fn a_cancelled_annotation_row_is_searched_in_bounded_work() {
     assert!(!kept, "a reification search that stopped kept the route");
 }
 
-/// Spec: the short list a read takes its base's record by searches a reification's node in
-/// bounded work. A subject whose own `owl:annotatedSource` row at the base holds many
-/// statements inserted and deleted again, not yet compacted away, costs a pending insert about
-/// it a bounded number of scan steps (counted on this thread), not one per cancelled statement.
+/// Spec: whether a read keeps its base's record is asked in bounded work. A subject whose row
+/// of reifiers at the base (`owl:annotatedSource`) holds many statements inserted and deleted
+/// again, not yet compacted away, costs a pending insert about it a bounded number of scan steps
+/// (counted on this thread), not one per cancelled statement.
 #[cfg(debug_assertions)]
 #[test]
-fn a_cancelled_annotation_row_is_listed_in_bounded_work() {
+fn a_cancelled_row_of_reifiers_is_asked_for_a_plain_change_in_bounded_work() {
     use nrese_engine::witness::{Site, get};
 
     const SOURCES: usize = 20_000;
-    let engine = cancelled_source_row(SOURCES);
+    let engine = cancelled_reifiers(SOURCES);
     let mut tx = engine.transaction();
     assert!(tx.insert(quad("a", "p", "b", "g").as_ref()));
     let before = get(Site::ScanSteps);
-    let _ = listed(&tx, &|| false);
+    let _ = transaction_keeps_record(&tx);
     let steps = get(Site::ScanSteps) - before;
     assert!(
         steps <= (SOURCES / 4) as u64,
-        "{steps} scan steps past {SOURCES} cancelled sources"
+        "{steps} scan steps past {SOURCES} cancelled reifiers"
     );
 }
 
-/// Spec: a lookup of the short list that can't tell declines. Past more cancelled statements in
-/// a subject's `owl:annotatedSource` row than the probe's allowance reads (a unit for each word
-/// of 64 tombstones), the search for a reification's node can't tell, and the change isn't
-/// listed.
+/// Spec: a lookup for a plain change that can't tell declines. Past more cancelled statements in
+/// a subject's row of reifiers than the probe's allowance reads (a unit for each word of 64
+/// tombstones), the search for a reifier can't tell, and the change isn't taken for plain; the
+/// same change about a subject without such a row is.
 #[test]
-fn an_undecided_annotation_row_declines_the_list() {
-    let engine = cancelled_source_row(131_072);
-    let mut tx = engine.transaction();
-    assert!(tx.insert(quad("a", "p", "b", "g").as_ref()));
-    let base = tx.base();
+fn an_undecided_row_of_reifiers_declines_a_plain_change() {
+    let engine = cancelled_reifiers(131_072);
+    let base = engine.snapshot();
     let id = |name: &str| base.lookup(node(name).as_ref().into()).unwrap();
-    let probe = super::carry::Probe::of(base, &|| false);
+    let probe = super::carry::Probe::of(&base, &|| false);
     assert_eq!(
-        probe.exists(base, Some(id("a")), id("owl:annotatedSource"), None),
+        probe.subjects(&base, id("owl:annotatedSource"), id("a"), 1),
         None,
         "setup: the probe can't tell"
     );
-    assert!(
-        !listed(&tx, &|| false),
-        "a reification search that couldn't tell listed the change"
+    let keeps = ["a", "c"].map(|subject| {
+        let mut tx = engine.transaction();
+        assert!(tx.insert(quad(subject, "p", "b", "g").as_ref()));
+        transaction_keeps_record(&tx)
+    });
+    assert_eq!(
+        keeps,
+        [false, true],
+        "about the row's subject, about another"
     );
 }
 
-/// An engine that merges no runs, `:p` declared an object property, and `sources` statements
-/// `:a owl:annotatedSource :r…` inserted and deleted again.
-fn cancelled_source_row(sources: usize) -> nrese_engine::Engine {
+/// [`keeps_record`] of what `tx` has changed so far, never stopped.
+pub(crate) fn transaction_keeps_record(tx: &impl nrese_engine::PendingView) -> bool {
+    let unlimited = std::sync::Arc::new(nrese_exec::Budget::unlimited());
+    let after = tx.pending_snapshot_within(&unlimited).unwrap();
+    let changed: Vec<_> = tx.inserted().chain(tx.deleted()).collect();
+    keeps_record(tx.base(), &after, &changed, &|| false)
+}
+
+/// An engine that merges no runs, `:p` declared an object property, the roles of a reifier
+/// known, and `sources` statements `:r… owl:annotatedSource :a` inserted and deleted again.
+fn cancelled_reifiers(sources: usize) -> nrese_engine::Engine {
     let engine = uncompacted();
-    let source = |i: usize| quad("a", "owl:annotatedSource", &format!("r{i:06}"), "g");
+    let source = |i: usize| quad(&format!("r{i:06}"), "owl:annotatedSource", "a", "g");
     commit(&engine, |tx| {
-        assert!(tx.insert(quad("p", "rdf:type", "owl:ObjectProperty", "g").as_ref()));
+        for q in [
+            quad("p", "rdf:type", "owl:ObjectProperty", "g"),
+            quad("x", "owl:annotatedProperty", "p", "g"),
+            quad("x", "owl:annotatedTarget", "b", "g"),
+        ] {
+            assert!(tx.insert(q.as_ref()));
+        }
         for i in 0..sources {
             assert!(tx.insert(source(i).as_ref()));
         }

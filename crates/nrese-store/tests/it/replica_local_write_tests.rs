@@ -3,14 +3,17 @@
 //! and then applies its primary's next records.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 
 use nrese_reasoner::rulesets::Ruleset;
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+use nrese_store::access::{AccessControl, Change, DefaultGraphRight, Principal, RoleRule};
 use nrese_store::catalog::{Catalog, DEFAULT_REPOSITORY, RepositorySettings};
+use nrese_store::mutation::write_program_hooks::{self, Stage};
 use nrese_store::{
     BulkLoadRequest, GraphTarget, LogExpectation, MutationCommand, MutationPipeline,
-    MutationTicket, SparqlUpdateRequest, StoreConfig, StoreService,
+    MutationTicket, SparqlUpdateRequest, StoreConfig, StoreService, SystemStore,
 };
 
 const PREFIXES: &str = "PREFIX ex: <http://example.com/> \
@@ -55,7 +58,7 @@ fn primary_and_replica(
     update(&primary, &format!("INSERT DATA {{ {data} }}")).expect("the primary's data");
     let manifest = primary.store().backup_image(image_dir).expect("image");
     let image = image_dir.join(&manifest.file);
-    nrese_store::image_backup::place_image(&image, manifest, replica_dir).expect("placed");
+    nrese_store::image_backup::place_image(&image, manifest, replica_dir, None).expect("placed");
     let started = StoreService::new(StoreConfig::on_disk(replica_dir)).expect("a start");
     if let Some(program) = reasoner.materialised_program() {
         started.rematerialise(program).expect("the start's marker");
@@ -89,6 +92,31 @@ fn refused<T: std::fmt::Debug, E: std::fmt::Display>(result: &Result<T, E>) -> b
     matches!(result, Err(error) if error.to_string().contains(REFUSED))
 }
 
+/// A write-program hook's guard: where it's dropped tells whether a launch took it.
+struct Armed(Arc<Mutex<Option<ThreadId>>>);
+
+impl Drop for Armed {
+    fn drop(&mut self) {
+        *self.0.lock().expect("armed") = Some(std::thread::current().id());
+    }
+}
+
+/// Arms the launch observation on this thread ([`launched`]): a ground-program worker's
+/// launch takes this thread's write-program hooks into the worker.
+fn arm() -> Arc<Mutex<Option<ThreadId>>> {
+    let dropped = Arc::new(Mutex::new(None));
+    let armed = Armed(Arc::clone(&dropped));
+    write_program_hooks::set(Stage::BeforeClaim, move || drop(armed));
+    dropped
+}
+
+/// Whether a ground-program worker was launched from this thread since [`arm`] gave
+/// `dropped`: replaced, a hook no launch took is dropped here, on this thread, at once.
+fn launched(dropped: &Mutex<Option<ThreadId>>) -> bool {
+    write_program_hooks::set(Stage::BeforeClaim, || {});
+    *dropped.lock().expect("armed") != Some(std::thread::current().id())
+}
+
 /// Spec: a store opened as a replica, with its catalogue on RDFS, of a primary with no
 /// inferences and of one whose inferences are RDFS's (its directory holding a marker of
 /// RDFS's closure and a second repository): it skips its configured ontology file; it
@@ -96,10 +124,12 @@ fn refused<T: std::fmt::Debug, E: std::fmt::Display>(result: &Result<T, E>) -> b
 /// change and one without, clearing the inferences, a rematerialisation, a change of the
 /// default repository's settings (its title, its reasoning), creating a repository and
 /// removing one; it answers an equality report saying it's available on the primary, and,
-/// over RDFS's closure, refuses an entailment that needs an opposite refuted, saying so.
+/// over RDFS's closure, refuses an entailment that needs an opposite refuted, saying so. The
+/// catalogue's open and the updates launch no ground-program worker, which would take a
+/// writer; an access state kept in a replica's store refuses a change with that sentence.
 /// After each, the same store holds its revision, statements, dictionary entries, reasoning
-/// marker and settings as before, and the catalogue its repositories; then it applies its
-/// primary's next record.
+/// marker and settings as before, and the catalogue its repositories. Forgetting what its
+/// inferences are exact for succeeds; then it applies its primary's next record.
 #[test]
 fn a_replica_refuses_every_local_change_and_applies_its_primarys_next_record() {
     let mut wrong = Vec::new();
@@ -124,6 +154,8 @@ fn a_replica_refuses_every_local_change_and_applies_its_primarys_next_record() {
         let store = StoreService::new(config).expect("replica");
         let primary_quads = primary.store().engine_stats().quads;
         let rdfs = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Rdfs));
+        // The primary's pipelines launched theirs above; from here on, only the replica's could.
+        let armed = arm();
         let catalog = Catalog::open(store, rdfs).expect("catalog");
         let (settings, pipeline) = catalog.default_repository().observe();
         let store = pipeline.store();
@@ -162,6 +194,11 @@ fn a_replica_refuses_every_local_change_and_applies_its_primarys_next_record() {
             let result = update(&pipeline, text);
             check(text, refused(&result), format!("{result:?}"));
         }
+        check(
+            "the ground program's preparation",
+            !launched(&armed),
+            "a worker launched".to_owned(),
+        );
         let result = store.clear_inferred();
         check(
             "clearing the inferences",
@@ -239,6 +276,35 @@ fn a_replica_refuses_every_local_change_and_applies_its_primarys_next_record() {
             catalog.settings(DEFAULT_REPOSITORY).as_ref() == Some(&settings),
             format!("{:?}", catalog.settings(DEFAULT_REPOSITORY)),
         );
+        let system = StoreConfig {
+            replica: true,
+            ..StoreConfig::in_memory()
+        };
+        let system = SystemStore::new(system).expect("a store for the access state");
+        let access = AccessControl::open(system, "urn:nrese:").expect("the access state");
+        let admin = Principal {
+            admin: true,
+            ..Principal::default()
+        };
+        let role = RoleRule {
+            name: "reader".to_owned(),
+            read: Vec::new(),
+            write: Vec::new(),
+            deny: Vec::new(),
+            default_graph: DefaultGraphRight::Read,
+            service: false,
+        };
+        let result = access.apply(&admin, Change::PutRole(role), "a role");
+        check(
+            "a change of the access state",
+            refused(&result),
+            format!("{result:?}"),
+        );
+        if let Err(error) = store.invalidate_reasoning() {
+            wrong.push(format!(
+                "{mode:?}, forgetting the inferences' record: {error}"
+            ));
+        }
         // The primary's next record, with a term the replica doesn't hold, applies to the
         // same store.
         update(&primary, "INSERT DATA { ex:next ex:p ex:new }").expect("the primary's next");

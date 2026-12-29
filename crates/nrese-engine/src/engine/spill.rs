@@ -54,7 +54,7 @@ impl Spill {
         if dir.exists() {
             fs::remove_dir_all(&dir)?;
         }
-        fs::create_dir_all(&dir)?;
+        crate::durability::place::create_last_levels(&dir, 1)?;
         Ok(Self {
             dir,
             chunks: Vec::new(),

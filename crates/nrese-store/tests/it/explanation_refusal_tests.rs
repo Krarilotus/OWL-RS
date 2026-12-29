@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use nrese_rdf::{NamedNodeRef, TermRef};
 use nrese_reasoner::rulesets::Ruleset;
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::reasoning::JustificationMode;
 use nrese_store::{ReadScope, SparqlUpdateRequest, StoreConfig, StoreService};
 
@@ -46,22 +46,34 @@ fn explanation_refusal_precedes_store_work() {
     for grant in [
         GraphAccess::default(),
         GraphAccess {
-            default_graph: true,
+            patterns: GraphPatterns {
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
             inferred: true,
             ..GraphAccess::default()
         },
         GraphAccess {
-            graphs: vec!["urn:visible".into()],
+            patterns: GraphPatterns {
+                graphs: vec!["urn:visible".into()],
+                ..GraphPatterns::default()
+            },
             inferred_by_support: true,
             ..GraphAccess::default()
         },
         GraphAccess {
-            prefixes: vec!["urn:".into()],
+            patterns: GraphPatterns {
+                prefixes: vec!["urn:".into()],
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         },
         GraphAccess {
-            prefixes: vec!["urn:".into()],
-            excluded: vec!["urn:hidden".into()],
+            patterns: GraphPatterns {
+                prefixes: vec!["urn:".into()],
+                excluded: vec!["urn:hidden".into()],
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         },
     ] {

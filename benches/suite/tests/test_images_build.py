@@ -75,7 +75,7 @@ class Labels(unittest.TestCase):
             return build, tree, done.stderr
 
     def test_a_clean_build_names_its_context_tree_and_source_commit(self):
-        for image, commit in (("millenniumdb", "ecbf6dde5a5864f088eee3b0836ad6adba1d623b"), ("gcare", "d603d2b")):
+        for image, commit in (("millenniumdb", "f1141c35b62f64659bdefa1d1fbe2078ad237e60"), ("gcare", "d603d2b")):
             with self.subTest(image):
                 build, tree, _ = self.build(image)
                 self.assertIn(f"--label owlrs.built-from=benches/competitors/{image}@{tree}", build)

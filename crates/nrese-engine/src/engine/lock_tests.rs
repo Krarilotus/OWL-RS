@@ -34,8 +34,8 @@ fn ask_from_the_pool<T: Send + 'static>(what: &str, ask: impl FnOnce() -> T + Se
     })
 }
 
-/// Engine::checkpoint's contract: on a pool thread, a held checkpoint slot is an error
-/// saying so, not a wait (the holder writes the checkpoint on its caller's pool).
+/// Engine::checkpoint's contract: on a pool thread, a held checkpoint slot is `SlotBusy`,
+/// not a wait (the holder writes the checkpoint on its caller's pool).
 #[test]
 fn a_checkpoint_asked_on_a_pool_thread_while_one_runs_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -43,12 +43,12 @@ fn a_checkpoint_asked_on_a_pool_thread_while_one_runs_is_refused() {
     let durable = engine.inner.shared.durable.as_ref().expect("durable");
     let held = durable.checkpoint_slot.lock();
     let asking = engine.clone();
-    let answer = ask_from_the_pool("a checkpoint", move || {
-        asking.checkpoint().map_err(|error| error.to_string())
-    });
+    let answer = ask_from_the_pool("a checkpoint", move || asking.checkpoint());
     drop(held);
-    let error = answer.expect_err("the slot is held: no checkpoint was written");
-    assert!(error.contains("busy"), "says the slot is busy: {error}");
+    assert!(
+        matches!(answer, Err(crate::EngineError::SlotBusy("checkpoint"))),
+        "the slot is held: {answer:?}"
+    );
 }
 
 /// The writer forms on a pool thread: a held writer slot is `SlotBusy` (the infallible forms'

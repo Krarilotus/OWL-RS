@@ -139,6 +139,10 @@ fn body_bytes_within(
         + containers
         + 2 * (class_lists + range_lists)
         + vec(&ontology.diagnostics, ontology.diagnostics.capacity())
+        + vec(
+            &ontology.described_individuals,
+            ontology.described_individuals.capacity(),
+        )
         + literals
         + iris)
 }

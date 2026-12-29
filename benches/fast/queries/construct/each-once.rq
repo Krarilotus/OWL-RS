@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+CONSTRUCT { ?b e:followedBy ?a } WHERE { ?a e:follows ?b }

@@ -163,7 +163,6 @@ mod tests {
                     "http://example.com/Other".to_owned(),
                 ),
             ],
-            removed_triples: Vec::new(),
         };
 
         let attribution = attribute_reject_delta(&reject, &delta).expect("attribution");

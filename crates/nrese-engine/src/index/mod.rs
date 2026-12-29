@@ -771,20 +771,88 @@ impl<R: RunReference> IndexVersion<R> {
     }
 
     /// The smallest named graph with a visible quad whose id is greater than `after`
-    /// (or the smallest overall). A GSPO seek, O(r log n) per call when the graph is not
-    /// fully deleted, so listing g graphs costs O(g·r log n) instead of a full scan.
+    /// (or the smallest overall): a GSPO seek, O(r log n) a graph, so listing g graphs costs
+    /// O(g·r log n) instead of a full scan. The first key of each run answers it, with no merge,
+    /// which would decode a block of each run's keys for one: a run holds a key once, so the
+    /// least of them is visible where the runs' signs for it add up to more than nothing. Where it
+    /// was deleted, the lengths of the graph's ranges mostly say that it holds another; else the
+    /// runs are merged from there, over emptied graphs too, but for no more keys than there are
+    /// tombstone words to count: then these are ([`Self::count_plan`]).
     pub(crate) fn next_named_graph(&self, after: Option<TermId>) -> Option<TermId> {
-        let first = match after {
+        /// At least so many keys are merged: once opened, a merge passes a key for much less
+        /// than the searches for one more graph cost.
+        const KEYS: usize = 1024;
+        let mut first = match after {
             Some(graph) => graph.raw().checked_add(1)?,
             None => TermId::DEFAULT_GRAPH.raw() + 1,
         };
-        let plan = AccessPlan {
-            permutation: Permutation::Gspo,
-            low: [first, 0, 0, 0],
-            high: [u64::MAX; 4],
-            exclude_default_graph: false,
-        };
-        self.scan_plan(&plan).next().map(|quad| quad.graph)
+        loop {
+            let from = |first, last| AccessPlan {
+                permutation: Permutation::Gspo,
+                low: [first, 0, 0, 0],
+                high: [last, u64::MAX, u64::MAX, u64::MAX],
+                exclude_default_graph: false,
+            };
+            let AccessPlan {
+                permutation, low, ..
+            } = self.layout.adapt(&from(first, u64::MAX))?;
+            // No term's id is the largest.
+            let (mut least, mut sign) = ([u64::MAX; 4], 0);
+            for run in self.runs.iter() {
+                #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+                crate::witness::add(crate::witness::Site::RunProbes, 1);
+                let perm = run.permutation(permutation);
+                let at = perm.keys.bound_in(0, perm.keys.len(), &low, false);
+                if at == perm.keys.len() {
+                    continue;
+                }
+                let key = perm.keys.get(at);
+                if key < least {
+                    (least, sign) = (key, 0);
+                }
+                if key == least {
+                    sign += if perm.is_tombstone(at) { -1 } else { 1 };
+                }
+            }
+            if least == [u64::MAX; 4] {
+                return None;
+            }
+            let graph = least[0];
+            if sign > 0 {
+                return Some(TermId::from_raw(graph));
+            }
+            let own = self.layout.adapt(&from(graph, graph))?;
+            // A tombstone cancels an insert of an older run: there are at most as many in a run
+            // as entries before it.
+            let (mut entries, mut most, mut words) = (0, 0, 0);
+            let mut parts = Vec::with_capacity(self.runs.len());
+            for run in self.runs.iter() {
+                let perm = run.permutation(permutation);
+                let (start, end) = perm.range(&own.low, &own.high);
+                let len = end - start;
+                if !perm.tombstones.is_empty() {
+                    most += len.min(entries);
+                    words += len / 64;
+                }
+                entries += len;
+                parts.push((perm, start, perm.keys.len()));
+            }
+            if entries > 2 * most {
+                return Some(TermId::from_raw(graph));
+            }
+            let mut last = graph;
+            for (key, sum) in SignedMerge::new(parts).take(words.max(KEYS)) {
+                last = key[0];
+                if sum > 0 {
+                    return Some(TermId::from_raw(last));
+                }
+            }
+            if last == graph && self.count_plan(&from(graph, graph)) > 0 {
+                return Some(TermId::from_raw(graph));
+            }
+            // Every graph before `last` is empty.
+            first = last.max(graph + 1);
+        }
     }
 
     /// Exact number of visible quads matching `plan`. By the exact-delta invariant each
@@ -902,8 +970,7 @@ impl<R: RunReference> IndexVersion<R> {
             let perm = run.permutation(adapted.permutation);
             let (start, end) = perm.range(&adapted.low, &adapted.high);
             let mut kept = Ok(());
-            perm.keys.groups(start, end, position, |value, i, j| {
-                let count = (j - i) as i64 - 2 * perm.tombstones_in(i, j) as i64;
+            perm.signed_groups(start, end, position, |value, count| {
                 if count > above && kept.is_ok() {
                     kept = out.push((value, count));
                 }
@@ -982,8 +1049,7 @@ impl<R: RunReference> IndexVersion<R> {
                         out: &mut ChargedVec<(u64, i64), &'b Budget>|
              -> Result<(), BudgetExceeded> {
                 let mut refused = None;
-                perm.keys.groups(start, end, position, |value, i, j| {
-                    let count = (j - i) as i64 - 2 * perm.tombstones_in(i, j) as i64;
+                perm.signed_groups(start, end, position, |value, count| {
                     if let Err(group) = out.push_within((value, count)) {
                         grow_then_push(out, group, &mut refused);
                     }
@@ -1026,16 +1092,14 @@ impl<R: RunReference> IndexVersion<R> {
                 let mut block = slots[at].lock().unwrap_or_else(|p| p.into_inner());
                 let block: &mut [(u64, i64)] = &mut block;
                 let (mut len, mut own, mut refusal) = (0, ChargedVec::new(part.budget()), None);
-                perm.keys
-                    .groups(cuts[at], cuts[at + 1], position, |value, i, j| {
-                        let count = (j - i) as i64 - 2 * perm.tombstones_in(i, j) as i64;
-                        if let Some(slot) = block.get_mut(len) {
-                            *slot = (value, count);
-                            len += 1;
-                        } else if let Err(group) = own.push_within((value, count)) {
-                            overflow_then_push(&mut own, block, group, &mut refusal);
-                        }
-                    });
+                perm.signed_groups(cuts[at], cuts[at + 1], position, |value, count| {
+                    if let Some(slot) = block.get_mut(len) {
+                        *slot = (value, count);
+                        len += 1;
+                    } else if let Err(group) = own.push_within((value, count)) {
+                        overflow_then_push(&mut own, block, group, &mut refusal);
+                    }
+                });
                 if let Some(error) = refusal {
                     return Err(PartStop::Refused(error));
                 }
@@ -1182,9 +1246,11 @@ impl<R: RunReference> IndexVersion<R> {
     /// The scan, a block and a column at a time, of `components` (quad components:
     /// subject 0, predicate 1, object 2, graph 3) among the quads matching `plan`, in the
     /// plan's order: its rows are known before anything is decoded, so a caller charges
-    /// them first ([`ColumnScan::rows`], then [`ColumnScan::decode`]). Answers only for a
-    /// version of at most one run without tombstones (`None` otherwise: then quads must be
-    /// merged and cancelled one by one).
+    /// them first ([`ColumnScan::rows`], then [`ColumnScan::decode`]). Answers only where at
+    /// most one run has entries in the plan's range and none of them is a tombstone (`None`
+    /// otherwise: then quads must be merged and cancelled one by one). By the exact-delta
+    /// invariant that run's entries are then the visible quads: a deletion lies in the range
+    /// beside the insert it cancels, in another run.
     pub(crate) fn column_scan(
         &self,
         plan: &AccessPlan,
@@ -1202,15 +1268,21 @@ impl<R: RunReference> IndexVersion<R> {
         if adapted.exclude_default_graph {
             return None;
         }
-        let run = match &*self.runs {
-            [] => return Some(nothing),
-            [run] => run,
-            _ => return None,
-        };
-        let perm = run.permutation(adapted.permutation);
-        if !perm.tombstones.is_empty() {
-            return None;
+        let mut held = None;
+        for run in self.runs.iter() {
+            let perm = run.permutation(adapted.permutation);
+            let (start, end) = perm.range(&adapted.low, &adapted.high);
+            if start == end {
+                continue;
+            }
+            if held.is_some() || perm.tombstones_in(start, end) > 0 {
+                return None;
+            }
+            held = Some((&perm.keys, start, end));
         }
+        let Some((keys, start, end)) = held else {
+            return Some(nothing);
+        };
         let order = adapted.permutation.order();
         let positions: Vec<usize> = components
             .iter()
@@ -1221,9 +1293,8 @@ impl<R: RunReference> IndexVersion<R> {
                     .expect("every component has a key position")
             })
             .collect();
-        let (start, end) = perm.range(&adapted.low, &adapted.high);
         Some(ColumnScan {
-            keys: Some(&perm.keys),
+            keys: Some(keys),
             start,
             end,
             positions,
@@ -1412,12 +1483,48 @@ impl ColumnScan<'_> {
         self.end - self.start
     }
 
-    /// Appends each component's values to the matching vector of `out`, which grows by
-    /// exactly [`Self::rows`]: the capacity a caller charged for them.
-    pub(crate) fn decode(&self, out: &mut [Vec<u64>]) {
-        if let Some(keys) = self.keys {
-            keys.decode_columns(self.start, self.end, &self.positions, out);
+    /// Only the rows `rows` of these.
+    pub(crate) fn narrow(&mut self, rows: std::ops::Range<usize>) {
+        let row = |row: usize| self.start.saturating_add(row).min(self.end);
+        (self.start, self.end) = (row(rows.start.min(rows.end)), row(rows.end));
+    }
+
+    /// Appends each component's values from row `from` on to the matching column of `out`.
+    /// `stop` is asked before each piece of `POLL_UNITS` rows; stopped, `out` is cut short and
+    /// no answer.
+    pub(crate) fn decode(
+        &self,
+        from: usize,
+        out: &mut [impl keys::Column],
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), PartStop> {
+        let Some(keys) = self.keys else {
+            return Ok(());
+        };
+        let piece = nrese_exec::POLL_UNITS as usize;
+        for start in (self.start + from..self.end).step_by(piece) {
+            if stop() {
+                return Err(PartStop::Cancelled);
+            }
+            let end = self.end.min(start + piece);
+            keys.decode_columns(start, end, &self.positions, out);
+            #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+            crate::witness::add(crate::witness::Site::ColumnRows, (end - start) as u64);
         }
+        Ok(())
+    }
+
+    /// [`Self::decode`] of the rows from `from` to the end of their block of the index alone:
+    /// how many there are.
+    pub(crate) fn decode_block(&self, from: usize, out: &mut [Vec<u64>]) -> usize {
+        let start = self.start + from;
+        let end = self.end.min((start / keys::BLOCK + 1) * keys::BLOCK);
+        if let Some(keys) = self.keys {
+            keys.decode_columns(start, end, &self.positions, out);
+        }
+        #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+        crate::witness::add(crate::witness::Site::ColumnRows, (end - start) as u64);
+        end - start
     }
 }
 

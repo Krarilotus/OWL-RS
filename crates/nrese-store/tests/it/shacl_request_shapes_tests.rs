@@ -41,9 +41,9 @@ const STORED_SHAPE: &str = "ex:Aged a sh:NodeShape ; sh:targetNode ex:a ; sh:pro
 /// The data in the default graph: a person with a name, conforming to the request's shapes.
 const DATA: &str = "INSERT DATA { ex:a a ex:Person ; ex:name \"A\" }";
 
-fn pipeline() -> MutationPipeline {
+fn pipeline(config: StoreConfig) -> MutationPipeline {
     MutationPipeline::new(
-        Arc::new(nrese_store::StoreService::new(StoreConfig::in_memory()).expect("store")),
+        Arc::new(nrese_store::StoreService::new(config).expect("store")),
         Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
             ReasoningMode::Disabled,
         ))),
@@ -63,7 +63,12 @@ fn update(pipeline: &MutationPipeline, body: &str) {
 
 /// A store with `DATA`, and `stored` (Turtle statements) in each of `graphs`.
 fn store(graphs: &[&str], stored: &str) -> MutationPipeline {
-    let pipeline = pipeline();
+    store_of(StoreConfig::in_memory(), graphs, stored)
+}
+
+/// [`store`], with `config`.
+fn store_of(config: StoreConfig, graphs: &[&str], stored: &str) -> MutationPipeline {
+    let pipeline = pipeline(config);
     update(&pipeline, DATA);
     for graph in graphs {
         update(
@@ -118,6 +123,66 @@ fn request_shapes_read_stored_default_rows_under_compact_equality() {
         "<http://www.w3.org/ns/shacl#MinCountConstraintComponent>".to_owned(),
     )];
     assert_eq!(findings, [expected.clone(), expected]);
+}
+
+/// Spec (docs/ops/http-api.md, "SHACL validation"): `urn:x-arq:DefaultGraph` and
+/// `urn:x-rdflib:default` name the default graph, as in every request: its data is validated,
+/// against stored shapes and the request's alike. No shapes stand there, so as the shapes'
+/// graph the names are refused. `store.default_graph` says what a query without a dataset reads
+/// (docs/ops/config-reference.md): a store with either value opens with the default shapes
+/// graph, and validates the same graphs.
+#[test]
+fn a_name_of_the_default_graph_is_that_graph() {
+    // The default graph's person has no age.
+    const AGED: &str = "ex:Aged a sh:NodeShape ; sh:targetClass ex:Person ; sh:property [ sh:path ex:age ; sh:minCount 1 ] .";
+    for union_default_graph in [false, true] {
+        let config = StoreConfig {
+            union_default_graph,
+            ..StoreConfig::in_memory()
+        };
+        let shapes_graph = config.shapes_graph.clone();
+        let pipeline = store_of(config, &[&shapes_graph], AGED);
+        // Another without one, whom a validation of every graph would report too.
+        update(&pipeline, "INSERT DATA { GRAPH ex:g { ex:b a ex:Person } }");
+        let validated = |shapes: &ShapesSource, graphs: ValidatedGraphs| {
+            let request = ShaclValidationRequest {
+                shapes: shapes.clone(),
+                graphs,
+                ..ShaclValidationRequest::default()
+            };
+            let token = CancellationToken::new();
+            pipeline
+                .store()
+                .validate_shacl(&ReadScope::All, &request, &token)
+        };
+        let sent = ShapesSource::Payload {
+            format: GraphResultFormat::Turtle,
+            base_iri: None,
+            payload: format!("{PREFIXES}{AGED}").into_bytes(),
+        };
+        for alias in ["urn:x-arq:DefaultGraph", "urn:x-rdflib:default"] {
+            for shapes in [&ShapesSource::Stored, &sent] {
+                for graphs in [
+                    ValidatedGraphs::Default,
+                    ValidatedGraphs::Named(alias.to_owned()),
+                ] {
+                    let name =
+                        format!("{graphs:?} against {shapes:?}, union {union_default_graph}");
+                    let validation = validated(shapes, graphs).expect(&name);
+                    let results = validation.report.results.iter();
+                    let found: Vec<_> = results.map(|r| r.focus_node.to_string()).collect();
+                    assert_eq!(found, ["<http://example.com/a>"], "{name}");
+                }
+            }
+            let refused = validated(
+                &ShapesSource::Graph(alias.to_owned()),
+                ValidatedGraphs::AllData,
+            );
+            let refused = refused.expect_err(alias);
+            assert!(refused.is_request_error(), "{refused:?}");
+            assert!(refused.to_string().contains(alias), "{refused}");
+        }
+    }
 }
 
 fn validate_with(

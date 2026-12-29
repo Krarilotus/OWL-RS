@@ -37,7 +37,7 @@ For every workload tier and every system that can run it, `--runs` times (defaul
 1. load, and reasoning where the system reasons at load (NRESE, Nemo, owlrl, licensed stores); wall time and peak memory
 2. size of the store on disk; restart: the server on the loaded store, until it answers
 3. count of every statement it answers with; lazy reasoners (Jena's rule reasoners) do their work here
-4. queries through the harness's `query-mix`: one warm-up, then `--query-runs` measured runs each (default 3); answer counts checked against the expected ones where the workload has them, and cross-checked between systems within one regime at the end. Each query's first execution on the fresh server is reported apart (`repeat` 0)
+4. queries through the harness's `query-mix`, once as a plain client and once acknowledging at once, each on a fresh server ([PROTOCOL.md](../PROTOCOL.md) §3): one warm-up, then `--query-runs` measured runs each (default 3); answer counts checked against the expected ones where the workload has them, and cross-checked between systems within one regime at the end. Each query's first execution on the fresh server is reported apart (`repeat` 0)
 5. serve: the server's peak memory over the run
 
 Then its containers, store and scratch are removed. The run's `manifest.json` records what it was measured with (`suitekit/manifest.py`). At the end of the run, what the run made is removed too: the datasets it prepared, the NRESE build volume, images it pulled or built. `--keep` (or `NRESE_BENCH_KEEP=1`) keeps them for the next run of a batch; installed tools (`install-tools.sh`) always stay. A dry run prints every command and writes nothing that stays.

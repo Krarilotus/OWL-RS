@@ -19,6 +19,29 @@ use tempfile::tempdir;
 
 const EX: &str = "http://example.com/";
 
+/// Spec (docs/ops/config-reference.md, `shacl.shapes_graph`): shapes stand in a named graph,
+/// so a store opens with any graph's IRI for it but a name of the default graph.
+#[test]
+fn the_shapes_graph_is_a_named_graph() {
+    let opened = |shapes: &str| {
+        StoreService::new(StoreConfig {
+            shapes_graph: shapes.to_owned(),
+            ..StoreConfig::in_memory()
+        })
+        .map(drop)
+    };
+    let aliases = ["urn:x-arq:DefaultGraph", "urn:x-rdflib:default"];
+    for alias in aliases {
+        let refused = opened(alias).expect_err(alias).to_string();
+        // The setting, what it can't be, and what unsetting it gives.
+        let unset = "http://rdf4j.org/schema/rdf4j#SHACLShapeGraph";
+        for said in ["shacl.shapes_graph", aliases[0], aliases[1], unset] {
+            assert!(refused.contains(said), "{said}: {refused}");
+        }
+    }
+    opened("urn:x-arq:shapes").expect("a named graph");
+}
+
 const NQUADS: &str = r#"<http://example.com/s1> <http://example.com/p> "1" <urn:x-arq:DefaultGraph> .
 <http://example.com/s2> <http://example.com/p> "2" <urn:x-rdflib:default> .
 <http://example.com/s3> <http://example.com/p> "3" <http://example.com/g> .
@@ -183,8 +206,11 @@ fn with_context(op: &str, writes: &str) -> String {
     };
     let writable = |graphs: Vec<String>, default_graph| {
         WriteScope::of(Some(std::sync::Arc::new(nrese_sparql::GraphAccess {
-            graphs,
-            default_graph,
+            patterns: nrese_sparql::GraphPatterns {
+                graphs,
+                default_graph,
+                ..nrese_sparql::GraphPatterns::default()
+            },
             ..nrese_sparql::GraphAccess::default()
         })))
     };

@@ -982,7 +982,7 @@ fn build(
                 }
             }
             Disposition::AllDisjointClasses => {
-                let members = match graph
+                let mut members = match graph
                     .one(s, names.members)
                     .ok()
                     .flatten()
@@ -995,6 +995,15 @@ fn build(
                         continue;
                     }
                 };
+                // The operands are a set (*Structural Specification* §2.1): a member written twice
+                // counts once where two remain (`nrese_owl::DisjointReading::Canonical`). By its
+                // term: two expressions the lowering makes one concept stay two operands.
+                let mut distinct = members.clone();
+                distinct.sort_unstable();
+                distinct.dedup();
+                if distinct.len() > 1 {
+                    members = distinct;
+                }
                 let concepts: Vec<Concept> = members
                     .iter()
                     .filter_map(|&m| expr(m, p, &mut skipped))

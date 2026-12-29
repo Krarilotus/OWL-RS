@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::Claim;
 use nrese_store::dl::entailment::Entailed;
 use nrese_store::{
@@ -395,7 +395,10 @@ fn refused_dl_write() {
     let default_graph_only = || {
         let access = || {
             Arc::new(GraphAccess {
-                default_graph: true,
+                patterns: GraphPatterns {
+                    default_graph: true,
+                    ..GraphPatterns::default()
+                },
                 ..GraphAccess::default()
             })
         };

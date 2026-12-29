@@ -174,7 +174,11 @@ def run_args(root: Path | str, owner: str, name: str | None = None, memory: str 
     if declared_c and cpus is not None and _nano_cpus(cpus) != _nano_cpus(declared_c):
         raise ValueError(f"a container asking {cpus} CPUs in a fleet job that declares {declared_c} for its containers")
     cpus = declared_c or cpus
+    # Under a quiet slot every container started is the measurement's own (nrese.quiet, the slot's token), as every
+    # process it runs is: the slot's watcher (scripts/lib/quiet-watch.py) pauses a busy one of the job without it.
+    token = (os.environ if environ is None else environ).get("NRESE_QUIET_TOKEN")
     return ["run", *(name_args(name, root, owner, environ) if name else labels(root, owner, environ)),
+            *(["--label", f"nrese.quiet={token}"] if token else []),
             *(["--memory", memory, "--memory-swap", memory] if memory else []), *(["--cpus", str(cpus)] if cpus else [])]
 
 
@@ -196,6 +200,16 @@ def directory(base: Path, kind: str, root: Path | str, environ: dict | None = No
 def shared(kind: str) -> str:
     variable, default = SHARED[kind]
     return os.environ.get(variable) or default
+
+
+def target_mount(volume_name: str) -> str:
+    """What containers mount as /target: the directory of prebuilt binaries a job names (NRESE_TARGET_VOLUME,
+    absolute), so one harness times any revision's build; else the checkout's own VOLUME_NAME. A volume name from
+    outside is refused: another job's would be its build to time and its volume to remove."""
+    given = os.environ.get("NRESE_TARGET_VOLUME", "")
+    if given and not os.path.isabs(given):
+        raise SystemExit(f"NRESE_TARGET_VOLUME={given}: a directory of binaries (absolute), not a volume name")
+    return given or volume_name
 
 
 def executable() -> str:

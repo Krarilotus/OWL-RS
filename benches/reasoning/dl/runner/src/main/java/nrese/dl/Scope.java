@@ -25,8 +25,6 @@ import org.semanticweb.owlapi.model.OWLNamedIndividual;
 import org.semanticweb.owlapi.model.OWLOntology;
 import org.semanticweb.owlapi.model.OWLOntologyManager;
 import org.semanticweb.owlapi.reasoner.OWLReasoner;
-import org.semanticweb.owlapi.reasoner.OWLReasonerFactory;
-import org.semanticweb.owlapi.reasoner.SimpleConfiguration;
 
 /**
  * The reference answers for the small-scope cases ({@code nrese_owl::scope}, docs/design/owl2-dl.md
@@ -109,7 +107,7 @@ public final class Scope {
                     OWLOntology o = ontology;
                     String failed = parseError;
                     Future<String> future = pool.submit(
-                        () -> failed != null ? failed : answer(o, name, timeout, running));
+                        () -> failed != null ? failed : answer(o, name, running));
                     String code;
                     boolean timedOut = false;
                     try {
@@ -159,18 +157,9 @@ public final class Scope {
         return "e " + what;
     }
 
-    private static OWLReasonerFactory factory(String name) {
-        return switch (name) {
-            case "hermit" -> new org.semanticweb.HermiT.ReasonerFactory();
-            case "openllet" -> openllet.owlapi.OpenlletReasonerFactory.getInstance();
-            default -> throw new IllegalArgumentException("unknown reasoner " + name);
-        };
-    }
-
-    private static String answer(OWLOntology o, String name, long timeout,
-            AtomicReference<OWLReasoner> running) throws Exception {
+    private static String answer(OWLOntology o, String name, AtomicReference<OWLReasoner> running) throws Exception {
         OWLOntologyManager m = o.getOWLOntologyManager();
-        OWLReasoner r = factory(name).createReasoner(o, new SimpleConfiguration(timeout * 1000));
+        OWLReasoner r = Runner.reasoner(name, o);
         running.set(r);
         try {
             if (!r.isConsistent()) {

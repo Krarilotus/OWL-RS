@@ -113,6 +113,9 @@ pub struct DraftLimits {
     pub max_seconds: f64,
     pub max_results: u64,
     pub max_triples: u64,
+    /// The server's [`StoreConfig::pattern_limits`], no part of a request.
+    #[serde(skip)]
+    pub pattern_limits: nrese_sparql::value::PatternLimits,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +260,7 @@ fn store_with(graphs: &[Option<&str>], limits: &DraftLimits) -> Result<SystemSto
     // A classification nobody cancels still ends: the scratch store's DL limit is the smaller
     // of its own and the request's, counted from the classification's own start.
     let mut config = StoreConfig::in_memory();
+    config.pattern_limits = limits.pattern_limits;
     if let Some(request) = request_time(limits) {
         config.dl.timeout = Some(config.dl.timeout.map_or(request, |own| own.min(request)));
     }
@@ -511,6 +515,8 @@ fn check_reasoning(
         // RL clash leave a class list that would describe a consistent one.
         unsatisfiable_classes: match consistent {
             Some(false) => Vec::new(),
+            // A class of an unsound list may have instances, which a draft has no word for.
+            _ if !classification.claim.sound => Vec::new(),
             _ => classification.unsatisfiable,
         },
         ..DraftOutcome::terminal(

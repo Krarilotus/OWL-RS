@@ -26,8 +26,8 @@ from suitekit import adapters, coverage, driver, receipts, runtime, summary  # n
 
 READS = ("benches/suite/suitekit/*",)
 
-DECLARED = "ecbf6dde5a5864f088eee3b0836ad6adba1d623b"  # the fixture Dockerfile's MDB_COMMIT
-OTHER = "ecbf6dd" + "0" * 33  # its first seven characters, another commit
+DECLARED = "f1141c35b62f64659bdefa1d1fbe2078ad237e60"  # the fixture Dockerfile's MDB_COMMIT
+OTHER = "f1141c3" + "0" * 33  # its first seven characters, another commit
 RUST_PIN = "sha256:" + "1" * 64
 QLEVER_PIN = "sha256:" + "2" * 64
 IMAGE_ID = "sha256:" + "3" * 64
@@ -44,7 +44,7 @@ FILES = {
                               f'[[dataset]]\nfile = "univ-bench.nt"\nsha256 = "{UNIV}"\n\n'
                               '[[dataset]]\nfile = "made.nt"\nrdfc_sha256 = "' + "6" * 64 + '"\n'),
     "benches/suite/images.toml": (f'[pins]\n"rust:1.98.1-bookworm" = "{RUST_PIN}"\n'
-                                  f'"adfreiburg/qlever:commit-0998359ab0" = "{QLEVER_PIN}"\n'),
+                                  f'"adfreiburg/qlever:0.7.0" = "{QLEVER_PIN}"\n'),
 }
 SYSTEMS = {"nrese": {"publish": "free"}, "jena": {"publish": "free"}, "qlever": {"publish": "free"},
            "millenniumdb": {"publish": "free"}, "graphdb": {"publish": "permission"},
@@ -90,9 +90,9 @@ class Repo:
         tree = lambda context: git(self.root, "rev-parse", f"HEAD:benches/{context}")  # noqa: E731
         images = {
             "nrese": {"rust:1.98.1-bookworm": f"pulled, pinned {RUST_PIN}"} if kind == "docker" else {},
-            "jena": {"nrese-bench/jena:6.2.0": f"built from benches/competitors/jena@{tree('competitors/jena')}"},
-            "qlever": {"adfreiburg/qlever:commit-0998359ab0": f"pulled, pinned {QLEVER_PIN}"},
-            "millenniumdb": {"nrese-bench/millenniumdb:ecbf6dd": "built from benches/competitors/millenniumdb@"
+            "jena": {"nrese-bench/jena:6.3.0": f"built from benches/competitors/jena@{tree('competitors/jena')}"},
+            "qlever": {"adfreiburg/qlever:0.7.0": f"pulled, pinned {QLEVER_PIN}"},
+            "millenniumdb": {"nrese-bench/millenniumdb:f1141c3": "built from benches/competitors/millenniumdb@"
                              f"{tree('competitors/millenniumdb')}, source commit {DECLARED}"},
         }[system]
         build = {"harness": self.build("harness", False)}
@@ -239,7 +239,7 @@ class Fields(Base):
         """The recorded source commit equals the declared one exactly; a commit sharing its
         first seven characters (the tag's) is another commit; a declaration that isn't one value is
         unqualified, never an empty or the receipt's own value."""
-        tag = "nrese-bench/millenniumdb:ecbf6dd"
+        tag = "nrese-bench/millenniumdb:f1141c3"
         receipt = self.repo.receipt("millenniumdb")
         receipt["images"][tag]["source"] = receipt["images"][tag]["source"].replace(DECLARED, OTHER)
         klass, why = self.judge(receipt, "millenniumdb")

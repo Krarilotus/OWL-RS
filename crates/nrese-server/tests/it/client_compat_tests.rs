@@ -7,10 +7,10 @@ use axum::http::{Method, Request, StatusCode};
 use axum::response::Response;
 use nrese_reasoner::ReasonerConfig;
 use nrese_server::DeploymentPosture;
-use nrese_server::policy::PolicyConfig;
+use nrese_server::policy::{PolicyConfig, SparqlParseErrorProfile};
 use tower::util::ServiceExt;
 
-use crate::support::{body_text, test_app, test_app_with_posture};
+use crate::support::{body_text, test_app, test_app_with_policy, test_app_with_posture};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -705,5 +705,75 @@ async fn an_update_s_where_reads_what_a_query_reads() -> TestResult {
         let read_back = format!("SELECT ?s WHERE {{ <{marker}> <http://e/r> ?s }}");
         assert_eq!(subjects(&app, &read_back).await?, all, "{name}: the update");
     }
+    Ok(())
+}
+
+/// Spec: a document the client asks for in a format that can't hold it is the request's to
+/// change (RFC 9110 §15.5.1), whichever route writes it: 400, with the writer's sentence, as
+/// a problem document under the plain-text profile too, which is for syntax errors
+/// (docs/ops/config-reference.md, `policy.sparql_parse_error_profile`). RDF/XML writes the
+/// end of a predicate's IRI as an XML name (RDF 1.1 XML Syntax §6.1.4), and an IRI that ends
+/// in a slash has none there; XML 1.0 §2.2 has no U+0001.
+#[tokio::test]
+async fn a_format_that_cannot_hold_the_answer_is_a_bad_request() -> TestResult {
+    let plain_text = PolicyConfig {
+        sparql_parse_error_profile: SparqlParseErrorProfile::PlainText,
+        ..PolicyConfig::default()
+    };
+    let apps = [test_app()?, test_app_with_policy(plain_text)?];
+    let data = "INSERT DATA { <urn:s> <http://example.org/> <urn:o> .
+        GRAPH <urn:g> { <urn:c> <urn:p> \"\\u0001\" } }";
+    for app in &apps {
+        update(app, data).await?;
+    }
+    const NAME: &str = "the predicate <http://example.org/> can't be an XML name in RDF/XML";
+    const RESULTS: &str = "U+0001 can't be written in XML 1.0, not even as a character reference";
+    const REPORT: &str = "XML 1.0 can't hold the character U+0001";
+    let rdf = "application/rdf+xml";
+    let query = |text: &str| format!("query={}", encode(text));
+    let construct = query("CONSTRUCT { <urn:s> <http://example.org/> <urn:o> } WHERE {}");
+    let describe = query("DESCRIBE <urn:s>");
+    let select = query("SELECT ?v WHERE { GRAPH <urn:g> { ?c <urn:p> ?v } }");
+    let (xml, shacl) = (
+        "application/sparql-results+xml",
+        "/dataset/shacl".to_owned(),
+    );
+    let mut answers = Vec::new();
+    for (uri, accept, sentence) in [
+        (format!("/dataset/query?{construct}"), rdf, NAME),
+        (format!("/dataset/query?{describe}"), rdf, NAME),
+        (format!("/repositories/nrese?{construct}"), rdf, NAME),
+        (
+            "/repositories/nrese/statements?context=null".to_owned(),
+            rdf,
+            NAME,
+        ),
+        ("/dataset/data?default".to_owned(), rdf, NAME),
+        (format!("/dataset/query?{select}"), xml, RESULTS),
+        (format!("/repositories/nrese?{select}"), xml, RESULTS),
+        (shacl.clone(), rdf, REPORT),
+    ] {
+        // Shapes whose report names the literal as the value that fails.
+        let (method, body) = match uri == shacl {
+            true => (
+                Method::POST,
+                "@prefix sh: <http://www.w3.org/ns/shacl#> .
+                 <urn:S> a sh:NodeShape ; sh:targetSubjectsOf <urn:p> ;
+                   sh:property [ sh:path <urn:p> ; sh:nodeKind sh:IRI ] .",
+            ),
+            false => (Method::GET, ""),
+        };
+        let headers = [("accept", accept), ("content-type", "text/turtle")];
+        for app in &apps {
+            let response = send(app, method.clone(), &uri, &headers, body).await?;
+            let status = response.status();
+            let text = body_text(response).await?;
+            let problem: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            if status != StatusCode::BAD_REQUEST || problem["detail"] != sentence {
+                answers.push(format!("{uri}: {status} {text}"));
+            }
+        }
+    }
+    assert!(answers.is_empty(), "{answers:#?}");
     Ok(())
 }

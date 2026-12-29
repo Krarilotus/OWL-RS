@@ -1,17 +1,18 @@
 //! Incremental validation (C2) against full validation: on random data and random changes,
 //! the results `validate_changes` reports are exactly those full validation finds after
-//! the change and not before.
-
-use std::collections::BTreeSet;
+//! the change and not before, each once, in two orders of the fresh names.
 
 use nrese_engine::{Engine, EngineConfig, GraphSelector, Snapshot, TermId};
 use nrese_rdf::vocab::xsd;
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term};
 use nrese_rdf_io::{RdfFormat, RdfParser};
-use nrese_shacl::{Selection, Shapes, compile, validate, validate_changes};
+use nrese_shacl::{Selection, Shapes, ValidationReport, compile, validate, validate_changes};
 use nrese_sparql::{QueryEvaluationError, Resources};
 
-use super::change_differential::observe::{Observer, ResultKey};
+use super::change_differential::case::{in_reverse, name};
+use super::change_differential::observe::{
+    Deviation, Observation, Observer, ResultTerm, compare, difference,
+};
 
 const EX: &str = "http://example.com/";
 const SHAPES_GRAPH: &str = "http://example.com/shapes";
@@ -36,15 +37,6 @@ ex:S5 a sh:NodeShape ; sh:targetNode ex:n0 , ex:n1 ;
   sh:not [ sh:class ex:C1 ] .
 "#;
 
-/// `seed` varied by `NRESE_FUZZ_SEED` (a number) for bug hunts over many seeds; without
-/// it, the same cases on every run.
-pub(super) fn fuzz(seed: u64) -> u64 {
-    let fuzz: u64 = std::env::var("NRESE_FUZZ_SEED")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(0);
-    seed ^ fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-}
 pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
@@ -92,17 +84,17 @@ const CYCLIC_SHAPES: &str = include_str!("fixtures/cyclic.ttl");
 const SHARED_SHAPES: &str = include_str!("fixtures/shared.ttl");
 
 #[test]
-fn incremental_validation_equals_the_difference_of_full_validations() {
+fn seeded_incremental_validation_equals_the_difference_of_full_validations() {
     differences_agree(SHAPES, 20_261_002);
 }
 
 #[test]
-fn incremental_validation_equals_the_difference_under_shapes_that_refer_back() {
+fn seeded_incremental_validation_equals_the_difference_under_shapes_that_refer_back() {
     differences_agree(CYCLIC_SHAPES, 20_261_122);
 }
 
 #[test]
-fn incremental_validation_equals_the_difference_under_shapes_reached_from_several_targets() {
+fn seeded_incremental_validation_equals_the_difference_under_shapes_reached_from_several_targets() {
     differences_agree(SHARED_SHAPES, 20_261_152);
 }
 
@@ -133,6 +125,139 @@ fn a_deactivated_parent_does_not_hide_a_new_result() {
         result.component.as_str(),
         nrese_shacl::Component::MinCount.iri()
     );
+}
+
+/// Spec (SHACL section 2.3.1: a path selects what the SPARQL path does, and `*` and `?` match the
+/// zero-length path): a node is its own value node under a path that may be empty, so a change
+/// that alters whether it conforms to a nested shape gives it a result, however far from it the
+/// changed statement is. The change's report holds it, as full validation does.
+#[test]
+fn a_change_reaches_the_node_a_path_of_length_zero_starts_from() {
+    // Paths, and whether `ex:n` is its own value node. Else its value node is `ex:v`.
+    const PATHS: [(&str, Option<&str>); 8] = [
+        ("[ sh:zeroOrMorePath ex:p ]", None),
+        ("[ sh:zeroOrOnePath ex:p ]", None),
+        (
+            "( [ sh:zeroOrMorePath ex:p ] [ sh:zeroOrOnePath ex:s ] )",
+            None,
+        ),
+        (
+            "[ sh:alternativePath ( ex:s [ sh:zeroOrOnePath ex:p ] ) ]",
+            None,
+        ),
+        ("[ sh:oneOrMorePath [ sh:zeroOrOnePath ex:p ] ]", None),
+        ("[ sh:oneOrMorePath ex:p ]", Some("p")),
+        ("( [ sh:zeroOrMorePath ex:p ] ex:s )", Some("s")),
+        ("( ex:s [ sh:zeroOrMorePath ex:p ] )", Some("s")),
+    ];
+    // How `ex:S` refers to `ex:N`; what `ex:N` asks of the values of `ex:q`, which the deleted
+    // type decides, and of those of `( ex:q ex:r )`, which the deleted statement does; and the
+    // component of the result that either deletion introduces at `ex:n`.
+    const NESTINGS: [(&str, &str, &str, &str); 3] = [
+        (
+            "sh:node ex:N",
+            "sh:class ex:C",
+            "sh:minCount 1",
+            "NodeConstraintComponent",
+        ),
+        (
+            "sh:not ex:N",
+            "sh:not [ sh:class ex:C ]",
+            "sh:maxCount 0",
+            "NotConstraintComponent",
+        ),
+        (
+            "sh:qualifiedValueShape ex:N ; sh:qualifiedMinCount 1",
+            "sh:class ex:C",
+            "sh:minCount 1",
+            "QualifiedMinCountConstraintComponent",
+        ),
+    ];
+    let link = |s, p, o| Quad::new(ex(s), ex(p), ex(o), GraphName::DefaultGraph);
+    let mut wrong = Vec::new();
+    for (path, step) in PATHS {
+        for (nesting, of_type, of_statement, component) in NESTINGS {
+            for (inner, asks, deleted) in [
+                ("ex:q", of_type, type_quad(ex("o"), ex("C"))),
+                ("( ex:q ex:r )", of_statement, link("o", "r", "x")),
+            ] {
+                let mut start = shape_quads(&format!(
+                    "@prefix ex: <{EX}> . @prefix sh: <http://www.w3.org/ns/shacl#> .
+                     ex:S sh:targetNode ex:n ; sh:path {path} ; {nesting} .
+                     ex:N sh:property [ sh:path {inner} ; {asks} ] ."
+                ));
+                start.extend([type_quad(ex("o"), ex("C")), link("o", "r", "x")]);
+                start.extend(step.map(|step| link("n", step, "v")));
+                start.push(link(if step.is_some() { "v" } else { "n" }, "q", "o"));
+                let reports = reports(&start, &[Change::Remove(deleted)], &[]);
+                let row = format!("{path}, {nesting}, {inner}");
+                let new: Vec<_> = (reports.after.results.keys())
+                    .filter(|key| !reports.before.results.contains_key(key))
+                    .map(|key| (key.focus.clone(), key.component.as_str()))
+                    .collect();
+                let component = format!("http://www.w3.org/ns/shacl#{component}");
+                assert_eq!(
+                    new,
+                    [(ResultTerm::Rdf(ex("n").into()), component.as_str())],
+                    "{row}: full validation"
+                );
+                let deviation = compare(&reports.before, &reports.after, &reports.change);
+                if deviation != Deviation::default() {
+                    wrong.push(format!("{row}: {deviation:?}"));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} rows deviate:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// Spec (docs/design/shacl.md, SHACL-SPARQL: a constraint's query reads the selected graphs as
+/// its default graph and any graph by its name): a change in a graph outside the selection can
+/// bring a result, or a failure, where a constraint names that graph. The change's report holds
+/// it, as full validation does.
+#[test]
+fn a_change_in_a_graph_that_a_constraint_names_is_checked() {
+    let quad = |s, p, o| Quad::new(ex(s), ex(p), ex(o), ex("g"));
+    let result = ("$this", [1, 0]);
+    for (case, shapes, (select, brings)) in [
+        (
+            "a target of its own",
+            "ex:N sh:targetNode ex:n ; sh:sparql ex:Check .",
+            result,
+        ),
+        (
+            "a failure",
+            "ex:N sh:targetNode ex:n ; sh:sparql ex:Check .",
+            ("$this (true AS ?failure)", [0, 1]),
+        ),
+        (
+            "nested, under a path that may be empty",
+            "ex:S sh:targetNode ex:n ; sh:path [ sh:zeroOrOnePath ex:p ] ; sh:node ex:N .
+             ex:N sh:sparql ex:Check .",
+            result,
+        ),
+    ] {
+        let mut start = shape_quads(&format!(
+            r#"@prefix ex: <{EX}> . @prefix sh: <http://www.w3.org/ns/shacl#> .
+               {shapes}
+               ex:Check sh:select "SELECT {select} WHERE {{ GRAPH <{EX}g> {{ $this <{EX}flag> <{EX}on> }} }}" ."#
+        ));
+        start.push(quad("a", "b", "c"));
+        let reports = reports(&start, &[Change::Insert(quad("n", "flag", "on"))], &[]);
+        let found = [&reports.before, &reports.after]
+            .map(|report| [report.results.len(), report.failures.len()]);
+        assert_eq!(found, [[0, 0], brings], "{case}: full validation");
+        assert_eq!(
+            compare(&reports.before, &reports.after, &reports.change),
+            Deviation::default(),
+            "{case}"
+        );
+    }
 }
 
 /// SHACL design §7: if a whole validation or a reverse route search runs out
@@ -199,20 +324,25 @@ fn load(
     shapes_turtle: &str,
     data: impl IntoIterator<Item = Quad>,
 ) -> (Snapshot, Shapes) {
+    let quads: Vec<Quad> = shape_quads(shapes_turtle).into_iter().chain(data).collect();
+    load_quads(engine, &quads)
+}
+
+/// The shapes of `turtle`, in the shapes graph.
+fn shape_quads(turtle: &str) -> Vec<Quad> {
+    RdfParser::from_format(RdfFormat::Turtle)
+        .for_slice(turtle.as_bytes())
+        .map(|quad| {
+            let quad = quad.unwrap();
+            Quad::new(quad.subject, quad.predicate, quad.object, ex("shapes"))
+        })
+        .collect()
+}
+
+/// Commits `quads`, the shapes among them, and compiles these.
+fn load_quads(engine: &Engine, quads: &[Quad]) -> (Snapshot, Shapes) {
     let mut tx = engine.transaction();
-    let shapes_graph = ex("shapes");
-    let parser = RdfParser::from_format(RdfFormat::Turtle);
-    for quad in parser.for_slice(shapes_turtle.as_bytes()) {
-        let quad = quad.unwrap();
-        let quad = Quad::new(
-            quad.subject,
-            quad.predicate,
-            quad.object,
-            GraphName::NamedNode(shapes_graph.clone()),
-        );
-        tx.insert(quad.as_ref());
-    }
-    for quad in data {
+    for quad in quads {
         tx.insert(quad.as_ref());
     }
     tx.commit().unwrap();
@@ -229,9 +359,13 @@ fn load(
 }
 
 /// On random data and random changes, under `shapes`, the results `validate_changes`
-/// reports are exactly those full validation finds after the change and not before.
+/// reports are exactly those full validation finds after the change and not before, each once,
+/// and its failures those of the later validation. Each round runs in two stores, the second
+/// given a second order of the fresh names: every report is the same in both, copy for copy
+/// (SHACL section 3.4: a report is a function of the data graph and the shapes graph).
 fn differences_agree(shapes_turtle: &str, seed: u64) {
-    let mut rng = Rng(fuzz(seed));
+    let mut rng = Rng(nrese_seed::varied(seed));
+    let shapes = shape_quads(shapes_turtle);
     let mut checked = 0;
     let covered = |checked: usize| checked > 20;
     // Draw on (up to ten times as many cases) until the run covers what the assertion
@@ -241,49 +375,90 @@ fn differences_agree(shapes_turtle: &str, seed: u64) {
         if round >= 200 && covered(checked) {
             break;
         }
-        let engine = Engine::new(EngineConfig::default()).unwrap();
-        let data = (0..rng.below(60)).map(|_| random_quad(&mut rng));
-        let (before, shapes) = load(&engine, shapes_turtle, data);
-
-        let mut tx = engine.transaction();
-        for _ in 0..1 + rng.below(6) {
+        let mut data: Vec<Quad> = Vec::new();
+        for _ in 0..rng.below(60) {
             let quad = random_quad(&mut rng);
-            if rng.below(2) == 0 {
-                tx.insert(quad.as_ref());
-            } else {
-                // Remove something that is there, mostly.
-                let existing: Vec<_> = before
-                    .quads_for_pattern(&nrese_engine::QuadPattern::in_graph(TermId::DEFAULT_GRAPH))
-                    .collect();
-                if existing.is_empty() {
-                    tx.insert(quad.as_ref());
-                } else {
-                    let pick = existing[rng.below(existing.len() as u64) as usize];
-                    tx.remove_encoded(pick);
-                }
+            if !data.contains(&quad) {
+                data.push(quad);
             }
         }
-        let changed: Vec<_> = tx.inserted().chain(tx.deleted()).collect();
-        let after = tx.pending_snapshot();
-        let resources = Resources::default();
-        let incremental = validate_changes(&before, &after, &shapes, DATA, &changed, &resources)
-            .expect("nothing stops it");
-        let observer = Observer::new(&before, &after, false);
-        let full_before = observer
-            .observe(&validate(&before, &shapes, DATA, &resources).expect("validated"))
-            .unwrap()
-            .result_set();
-        let full_after = observer
-            .observe(&validate(&after, &shapes, DATA, &resources).expect("validated"))
-            .unwrap()
-            .result_set();
-        let expected: BTreeSet<ResultKey> = full_after.difference(&full_before).cloned().collect();
+        let changes: Vec<Change> = (0..1 + rng.below(6))
+            .map(|_| {
+                let quad = random_quad(&mut rng);
+                if rng.below(2) == 0 || data.is_empty() {
+                    Change::Insert(quad)
+                } else {
+                    // Remove something that is there, mostly.
+                    Change::Remove(data[rng.below(data.len() as u64) as usize].clone())
+                }
+            })
+            .collect();
+        let start: Vec<Quad> = shapes.iter().chain(&data).cloned().collect();
+        let changed = changes.iter().map(|change| match change {
+            Change::Insert(quad) | Change::Remove(quad) => quad,
+        });
+        let reversed = in_reverse(start.iter().chain(changed));
+        let one = reports(&start, &changes, &[]);
+        let other = reports(&start, &changes, &reversed);
         assert_eq!(
-            observer.observe(&incremental).unwrap().result_set(),
-            expected,
-            "round {round}: incremental results differ from the full difference"
+            compare(&one.before, &one.after, &one.change),
+            Deviation::default(),
+            "round {round}: the change's report differs from the full difference"
         );
-        checked += usize::from(!expected.is_empty());
+        for (what, one, other) in [
+            ("full before", &one.before, &other.before),
+            ("full after", &one.after, &other.after),
+            ("the change's report", &one.change, &other.change),
+        ] {
+            assert_eq!(
+                difference(one, other),
+                Deviation::default(),
+                "round {round}, {what}: the second order of names reports otherwise"
+            );
+        }
+        let new = |key| !one.before.results.contains_key(key);
+        checked += usize::from(one.after.results.keys().any(new));
     }
     assert!(covered(checked), "only {checked} rounds introduced results");
+}
+
+enum Change {
+    Insert(Quad),
+    Remove(Quad),
+}
+
+/// The full reports before and after a change, and the change's own.
+struct Reports {
+    before: Observation,
+    after: Observation,
+    change: Observation,
+}
+
+/// The reports of `changes` to a store of `start` that names the terms `first` before any other.
+fn reports(start: &[Quad], changes: &[Change], first: &[Term]) -> Reports {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    name(&engine, first);
+    let (before, shapes) = load_quads(&engine, start);
+    let mut tx = engine.transaction();
+    for change in changes {
+        match change {
+            Change::Insert(quad) => tx.insert(quad.as_ref()),
+            Change::Remove(quad) => tx.remove(quad.as_ref()),
+        };
+    }
+    let changed: Vec<_> = tx.inserted().chain(tx.deleted()).collect();
+    let after = tx.pending_snapshot();
+    let resources = Resources::default();
+    let observer = Observer::new(&before, &after, false);
+    let observe = |report: ValidationReport| observer.observe(&report).unwrap();
+    let full = |snapshot: &Snapshot| {
+        observe(validate(snapshot, &shapes, DATA, &resources).expect("validated"))
+    };
+    let change = validate_changes(&before, &after, &shapes, DATA, &changed, &resources)
+        .expect("nothing stops it");
+    Reports {
+        before: full(&before),
+        after: full(&after),
+        change: observe(change),
+    }
 }

@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+ASK { e:u0 e:follows+ e:apart500 }

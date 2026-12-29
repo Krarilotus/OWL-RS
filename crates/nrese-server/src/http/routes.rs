@@ -5,6 +5,7 @@ use axum::middleware::Next;
 use axum::routing::{MethodRouter, delete, get, post, put};
 
 use crate::http::access_api;
+use crate::http::ai;
 use crate::http::api_v1;
 use crate::http::cache_api;
 use crate::http::cross_site;
@@ -161,25 +162,18 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/diagnostics",
             get(handlers::operator_runtime_diagnostics),
         )
-        .route("/api/v1/ai/status", get(handlers::ai_status))
-        .route(
-            "/api/v1/ai/query-suggestions",
-            post(handlers::ai_query_suggestions),
-        )
+        .route("/api/v1/ai/status", get(ai::status))
+        .route("/api/v1/ai/query-suggestions", post(ai::query_suggestions))
         .route("/ops", get(handlers::operator_ui))
         .route("/ui", get(handlers::operator_ui))
         // The routes of earlier releases, until the next one (ADR-0007).
         .route(
             "/api/ai/status",
-            deprecated(get(handlers::ai_status), "/api/ai/", "/api/v1/ai/"),
+            deprecated(get(ai::status), "/api/ai/", "/api/v1/ai/"),
         )
         .route(
             "/api/ai/query-suggestions",
-            deprecated(
-                post(handlers::ai_query_suggestions),
-                "/api/ai/",
-                "/api/v1/ai/",
-            ),
+            deprecated(post(ai::query_suggestions), "/api/ai/", "/api/v1/ai/"),
         )
         .route(
             "/ops/api/capabilities",

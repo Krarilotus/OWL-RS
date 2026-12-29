@@ -154,9 +154,8 @@ fn a_sequence_in_a_union_branch_after_values_is_joined_along_its_path() {
 /// such relation is computed from the geometries.
 fn regions() -> Engine {
     let g = GraphName::DefaultGraph;
-    let wkt = |text: String| {
-        Literal::new_typed_literal(text, NamedNode::new_unchecked(format!("{GEO}wktLiteral")))
-    };
+    let wkt =
+        |text: String| Literal::new_typed_literal(text, nrese_rdf::vocab::geosparql::WKT_LITERAL);
     let as_wkt = NamedNode::new_unchecked(format!("{GEO}asWKT"));
     let mut quads = Vec::new();
     for i in 0..5_000 {
@@ -210,9 +209,8 @@ fn a_computed_spatial_relation_is_not_taken_as_a_cheap_start() {
 #[test]
 fn a_spatial_relation_of_one_variable_with_itself_keeps_it_one_feature() {
     let g = GraphName::DefaultGraph;
-    let wkt = |text: &str| {
-        Literal::new_typed_literal(text, NamedNode::new_unchecked(format!("{GEO}wktLiteral")))
-    };
+    let wkt =
+        |text: &str| Literal::new_typed_literal(text, nrese_rdf::vocab::geosparql::WKT_LITERAL);
     let as_wkt = NamedNode::new_unchecked(format!("{GEO}asWKT"));
     let engine = engine([
         Quad::new(
@@ -316,11 +314,10 @@ fn a_jena_search_group_is_left_whole() {
 
 /// `local`'s geometry, `wkt`, in the default graph.
 fn geometry(local: &str, wkt: &str) -> Quad {
-    let datatype = NamedNode::new_unchecked(format!("{GEO}wktLiteral"));
     Quad::new(
         iri(local),
         NamedNode::new_unchecked(format!("{GEO}asWKT")),
-        Literal::new_typed_literal(wkt, datatype),
+        Literal::new_typed_literal(wkt, nrese_rdf::vocab::geosparql::WKT_LITERAL),
         GraphName::DefaultGraph,
     )
 }

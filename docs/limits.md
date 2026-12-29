@@ -36,6 +36,31 @@ come with. What is in is on
   Protocol or with `nrese-server load` ([loading data](ops/server-setup.md#loading-data)).
 - `SERVICE` calls only the endpoints `federation.allow` names
   ([configuration](ops/config-reference.md)).
+- A path after a `FILTER`, sent to another server, can make the query fail with an error. This
+  matters only with federation switched on (`federation.allow`), and only for a `SERVICE` inside
+  an `EXISTS` or `NOT EXISTS`, an `EXISTS` inside a `SERVICE` block, or a text search together
+  with a `SERVICE`. It can happen if the part that is sent has a sequence path such as
+  `a/rdfs:subClassOf*` after a `FILTER`, and something other than plain triples earlier in the
+  same group, such as another path, an `OPTIONAL`, `VALUES` or `BIND`. One blank node label on
+  both sides of the `FILTER`, in place of such a path, has the same effect. With
+  `SERVICE SILENT` there is no error, and the rows can be wrong. In our runs it didn't happen
+  with the paths written first and the `FILTER` last, except in the case of the next point.
+  Versions 1.5.0 and 1.5.1 have this too. Not fixed yet.
+- In a `SERVICE` inside an `EXISTS` or `NOT EXISTS`, a sequence path such as
+  `a/rdfs:subClassOf*` makes the query fail where the row being tested has a blank node for the
+  variable the path starts from, with or without a `FILTER`. This too needs federation switched
+  on. With `SERVICE SILENT` there is no error, and the test can come out wrong. Neither the order
+  of the patterns nor a subquery of its own for the path helped in our runs. The path written with
+  brackets, `?x a [ rdfs:subClassOf* ?c ]`, failed there in the same way. Versions 1.5.0 and 1.5.1
+  have this too. Not fixed yet.
+- In a plain `SERVICE` block, such a path after an `OPTIONAL`, `MINUS`, `UNION`, `BIND` or
+  subquery makes the query fail, with or without a `FILTER`. So do brackets with a repeated step
+  and another triple, such as `[ ex:partOf* ?m ; ex:nick ?n ]`, after an `OPTIONAL`. This too
+  needs federation switched on. With `SERVICE SILENT` there is no error, and the rows are wrong.
+  In our runs it didn't happen with every such path written before the `OPTIONAL` or `BIND`; for
+  the other three we haven't tried a way around it. Versions 1.5.0 and 1.5.1 have this too.
+  Queries without `SERVICE` are affected by none of these three faults. In our runs the other
+  server was a second NRESE store. Not fixed yet.
 - `HAVING` may name a `SELECT` alias, in a query and in an update's `WHERE`, an extension
   ([why](ops/http-api.md#sparql)), refused alike in both where the aliases, written out, nest
   too deep or need more than the request's memory. For a query that runs the same on other
@@ -46,24 +71,15 @@ come with. What is in is on
   where SPARQL's RDF merge keeps them apart ([why](ops/http-api.md#sparql)). No setting
   gives the standard merge. Where it matters, read with `GRAPH ?g { … }` and keep `?g` in
   the answer.
-- GeoSPARQL measures in metres only in CRS84 and a listed set of projected systems, and reads
-  no GML arcs or 3D solids: such a measure or literal gives no value. Convert coordinates and
+- GeoSPARQL measures in metres only in CRS84, EPSG:4326 and a listed set of projected systems, and reads
+  no GML arcs or 3D solids, and no literal with more than 128 brackets (WKT), 128 elements
+  (GML) or 127 values (GeoJSON) in each other: such a measure or literal gives no value.
+  Convert coordinates and
   approximate arcs before loading ([GeoSPARQL](ops/http-api.md#sparql)).
 - Full-text query strings drop Lucene's `OR`, `+`, field names and boosts
   ([full-text search](ops/http-api.md#sparql)). Words without `AND` match as any of them, as
   `OR` would. To require words, join them with `AND` (every word is then needed), and to search
   one property, name it in `text:query`'s list.
-- A full-text search in the same group as a spatial relation with a fixed side
-  (`{ ?g geo:sfWithin ex:box . ?g text:query "needle" }`) can miss matches: the search is read
-  there as a stored statement. Not fixed yet.
-- A full-text search joined with a vector search (`SERVICE nrv:search`) can miss its matches
-  when the vector search runs first over many candidates: the search is then read as a stored
-  statement. Not fixed yet.
-- Two groups written side by side, `{ { … } { … } }`, are read as one group, so a full-text
-  search and the other group's triples are taken together. For one,
-  `SELECT ?o ?r { { ?o bds:search "alpha" } { ?o bds:relevance ?r } }` applies the second
-  group's option to the search and gives each match with its relevance, where the groups as
-  written give no row (with no `bds:relevance` statement stored). Not fixed yet.
 - Under `SELECT DISTINCT`, a vector search (`SERVICE nrv:search`) whose query vector comes from
   outside the `SERVICE` (a `VALUES`, say) can fail with an argument error: the vector isn't
   passed in. Not fixed yet.
@@ -115,9 +131,10 @@ come with. What is in is on
 - Notation3 is read in the library only (not over HTTP), and only what RDF can hold. N3
   rules go to the reasoner through `reasoner.rules`
   ([configuration](ops/config-reference.md#reasoner)).
-- Blank nodes are scoped to one write, so every request gets fresh ones
+- Blank nodes are scoped to one write by default, so every request gets fresh ones
   ([storage](spec/02-storage-and-transactions.md#data-model)). Give a node an IRI where a
-  later write must name it.
+  later write must name it, or send RDF4J statement writes with `preserveNodeId=true`, which
+  keeps the labels N-Triples can write ([RDF4J protocol](ops/http-api.md#rdf4j-protocol)).
 - <a id="triple-term-nesting"></a>A triple term nests at most 128 levels deep, and this limit
   has no unlimited value: the server walks a term by recursion, so
   [`rdf.max_triple_term_depth`](ops/config-reference.md#rdf.max_triple_term_depth) can only
@@ -127,10 +144,37 @@ come with. What is in is on
   update applied. A triple term pattern only matches stored terms, so it matches none deeper
   and refuses nothing. Another server's refusal over `SERVICE` follows SERVICE's own rules,
   `SILENT` included. A query or update is refused even where the deeper term is only built for
-  a row a later step drops. RDF 1.2 sets no such limit: the refusal is this server's. The SPARQL
-  results readers (XML, TSV, JSON) read a triple term to about 64 levels only: a deeper
+  a row a later step drops, but not for one that a `LIMIT` or an `ASK` never reaches. RDF 1.2
+  sets no such limit: the refusal is this server's. The SPARQL
+  results readers (XML, TSV, JSON) read a triple term to the same 128 levels: a deeper
   binding returned by another server over `SERVICE` fails the call, and under `SERVICE SILENT`
   its bindings are dropped.
+- <a id="language-datatypes"></a>`"x"^^rdf:langString` is no literal: a literal has
+  `rdf:langString` only with a language tag, and `rdf:dirLangString` only with a tag and a base
+  direction. Every RDF format, every results format, and a constant in a query, an update or a
+  new rule refuses one without, and `STRDT` gives no value for the two. A file an earlier
+  version exported still loads: a restore, `load --replace`, a load or import of RDF/XML,
+  JSON-LD or Binary RDF, and the configured ontology file in one of these three read the plain
+  string `"x"` and say so ([older exports](ops/backups.md#older-exports)). A repository's stored
+  GraphDB ruleset, or the server's configured one, that names one, or a literal with a malformed
+  language tag (`"x"@`), still opens and matches as it did, and the log warns of it at each
+  start: correct the rule. A store written by an earlier version can hold such a literal. The open
+  that [upgrades such a store](ops/server-setup.md#upgrading) makes each the plain string `"x"`,
+  inside triple terms too, once, and keeps the originals
+  ([the quarantine's directory](design/quarantine.md#3-where-it-is-kept)). A store whose GraphDB
+  ruleset, its own or the server's configured one, names such a literal isn't converted, so that its
+  rules match as before ([upgrading](ops/server-setup.md#upgrading)). A shape that asks for
+  `rdf:langString` stops nothing: the log names the violation. One in a triple term nested more than
+  128 levels deep stays. A replica gets
+  the change with a new image of its primary, and `print-query` and `backup` don't convert and give the
+  count. Until then the literal is answered as it was stored, and an update whose `INSERT` template
+  takes it from the data writes the plain string `"x"`. `DELETE DATA` can't name it: remove it with
+  `DELETE { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(DATATYPE(?o) = rdf:langString && LANG(?o) = "") }`.
+  A stored ruleset that names such a
+  literal keeps its meaning and can still derive it. An application that embeds the store derives
+  the inferences again after such an open, as after an ontology preload
+  (`MutationPipeline::open` does it): until then, reads see
+  the old ones, not certified.
 - N3 has no form for a triple term, so the library's two N3 writers (`n3::N3Serializer`,
   and `RdfSerializer` for `RdfFormat::N3`) refuse a graph that holds one, and the error names
   the term. N-Triples, N-Quads, Turtle and TriG write and read triple terms.
@@ -289,14 +333,28 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
 - Under `owl2-dl`, a commit whose consistency check isn't decided
   (a budget or the timeout) goes through, and `dl.consistency` reads `unknown`. No answer is then
   complete ([consistency](spec/reasoning-semantics.md#consistency)). Raise `dl.timeout`
-  and the `dl.*` budgets ([configuration](ops/config-reference.md#reasoner)).
+  and the `dl.*` budgets ([configuration](ops/config-reference.md#reasoner)). At the defaults a
+  SPARQL update over HTTP has 60 s (`budgets.update_timeout`), its OWL 2 DL check included,
+  while the check's own limit (`dl.timeout`) is 30 min: an update whose time runs out during
+  the check is answered `408`, and nothing is written. To let such an update finish, raise
+  `budgets.update_timeout` or lower `dl.timeout`, leaving time for the rest of the update;
+  where the check runs out of its own time without a decision, the update can go through, with
+  `dl.consistency` reading `unknown`.
 - Under `owl2-dl`, the datatypes of the standard vocabularies outside the OWL 2 datatype map
   (`xsd:date`, `xsd:gYear`, `xsd:duration` and the like) have no values the checks read.
   Where such a value can decide a clash (under a range, a functional property or a
   cardinality, or compared), the consistency is `unknown` and no read is `complete`; a date
   nothing reads changes nothing. Use `xsd:dateTime`, which is in the map, where you can
   ([`owl2-dl`](spec/reasoning-semantics.md#owl2-dl-owl-2-dl-answers-with-their-completeness)).
-- Under `reasoner.equality = "compact"`, three cases are checked less than under the default
+- <a id="outside-datatype-map"></a>Under `owl2-dl`, the exact engines count only the values of the OWL 2
+  datatype map, so where an ontology's data ranges leave out every datatype of the map, neither
+  `complete` nor `sound-only` can be relied on: an answer or a report can hold what doesn't
+  follow, and a write that is consistent can be refused.
+- <a id="unnamed-unions-changed"></a>With `reasoner.unnamed_classes = "skip"`, a write that changes which
+  unnamed unions are left out is judged with the memberships from before it: a write that
+  contradicts the data can be accepted, and the store says so only after the inferences are
+  rebuilt.
+- Under `reasoner.equality = "compact"`, two cases are checked less than under the default
   (`representatives`) and `replicate`. Where they matter, use the default
   ([`reasoner.equality`](ops/config-reference.md#reasoner.equality)).
   - A commit that makes two different data values the same can be accepted where one value
@@ -306,9 +364,6 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   - A full rebuild doesn't check a literal against a datatype it reaches only through an
     `owl:sameAs` alias of the datatype's IRI, so it finds such data consistent. Commits refuse
     that data in every setting, and the other settings' rebuilds find it.
-  - After a full rebuild, a key whose list is reached through `owl:sameAs rdf:nil`
-    (`:C owl:hasKey :l . :l owl:sameAs rdf:nil`) doesn't make two instances of `:C` the same,
-    where a commit, and `owl:hasKey rdf:nil` written directly, do in every setting.
 - A store whose ontology uses an inverse property expression (`ObjectInverseOf`, written
   `_:x owl:inverseOf :p`) rebuilds its inferences at every commit that changes its data, so a
   commit's time grows with the store: at 100,000 individuals, a one-fact commit takes about 40
@@ -369,12 +424,12 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   applies; a stored `owl:sameAs`, or an equality an OWL 2 RL schema concludes (a functional
   property, a key). Where an equality outside the profile, or an axiom left out for the user,
   reaches every term, such a path is given a reason. Version 1.5.0 has the same gap. A fix is
-  planned for 1.5.2.
+  planned for a later 1.5 release.
 - Under `owl2-ql`, a data `someValuesFrom` whose range is one value
   (`:A rdfs:subClassOf [ owl:onProperty :d ; owl:someValuesFrom [ owl:oneOf ("1"^^xsd:integer) ] ]`,
   `:x a :A`) gives no row for `?x :d ?v`, where `(:x, "1")` follows. With
   `reasoner.ql_consistency = "on"` the read is told `complete`; by default it is `sound-only`,
-  for the consistency check being off. A fix is planned for 1.5.2.
+  for the consistency check being off. A fix is planned for a later 1.5 release.
 - Some texts follow the order the data was loaded in. The reason for an unresolved `owl:imports`
   names one import, and with two, load order decides which; a blank-node import is named by a
   label that differs from load to load. This holds under `owl2-rl`, `owl2-dl` and `owl2-ql`, with
@@ -420,7 +475,8 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   super-property of an annotation property, or another kind of property made its
   sub-property; `rdfs:label`, `rdfs:comment` and the other built-in ones count without a
   declaration), a punned name (one IRI as a class or
-  property and as an individual), or an empty intersection or union (`owl:intersectionOf
+  property and as an individual, or one blank node as the description of a class, property or
+  data range and as an individual), or an empty intersection or union (`owl:intersectionOf
   rdf:nil`, used or not) leaves the rules-only route: reads that were `complete` by the rules
   alone lose that or take a slower way. Where none of the SHACL properties used as predicates also
   has an OWL use, their statements are read as SHACL content, with no OWL meaning: a shape's
@@ -492,7 +548,8 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   the other disjointness axioms: the repeated operand is empty. Under the Direct Semantics the
   operands are a set, so an ontology consistent under that reading can be refused here; the
   reader's report names the repeat. Under `owl2-dl` the operands are read as a set, and a repeat
-  counts once. A list with only one distinct operand is still refused once it has a member
+  counts once, except where the EL classifier answers (the report's `engine` says `el`): it still
+  reads a repeat by position. A list with only one distinct operand is still refused once it has a member
   (`owl:AllDisjointClasses ( :A :A )` with `:x a :A`, or `owl:AllDifferent ( :a :a )`), and
   `owl:disjointUnionOf ( :A :A )` makes its class empty.
 - A negative property assertion through an inverse property, committed after the statement it
@@ -558,7 +615,10 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   ([what a commit does](what-it-covers.md#what-a-commit-does),
   [storage](spec/02-storage-and-transactions.md#bulk-loads)), so neither SHACL nor the OWL 2 DL
   consistency check runs. To have the checks, load over HTTP (Graph Store), or validate after
-  the load with `GET /dataset/shacl`.
+  the load with `GET /dataset/shacl`. When a bulk load publishes a new revision, the store's
+  `consistency` reads `unknown` and reasoned answers are `not-certified` until the next rebuild
+  of the inferences; the rebuild applies the rules, and under `owl2-dl` it records no verdict
+  of the full OWL 2 DL check.
 - Under `owl2-dl`, a large `owl:sameAs` class is proven member by member, which can be slow. At a budget the answer
   is `sound-only` and partial. Proofs per class are planned for v1.6. Raise `dl.timeout` and the `dl.*` budgets.
 - Under `owl2-dl`, a read whose candidates the exact services must each refute (all members of
@@ -650,8 +710,13 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   their inferences without checking them against the shapes, and
   later commits are checked only for what they introduce. Validate with `GET /dataset/shacl`
   after one.
-- With no shapes stored, `enforce` with the default `gates.undecided = mark` can publish a write
-  unchecked. With `refuse`, the gate refuses a write it cannot check. Imports have no check yet.
+- While the shapes check nothing (no active shape has a target and there is no `sh:entailment`),
+  `enforce` with the default `gates.undecided = mark` can publish a write unchecked. With
+  `refuse`, the gate refuses a data write then, and a shapes change after which the shapes check
+  nothing where before they checked something. A change of shapes that checked nothing before and
+  check nothing after it is admitted, marked,
+  [unless memory is too short to tell](ops/http-api.md#shapes-that-check-nothing). Imports have no
+  check yet.
   To permit an unchecked import, use `gates.undecided = mark` (`NRESE_GATES_UNDECIDED=mark`).
   An upload of shapes that
   fails (one that runs past its timeout, say) stores none. The repository's info says which
@@ -668,11 +733,14 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   update that removes the shapes and adds data is checked against none. It needs the right to
   write the shapes graph.
 - When a target reaches a recursive shape (one that refers to itself through `sh:node` or
-  `sh:property`, inside `sh:or` too), every data commit under the gate validates the whole
-  store, after the commit and, if that finds results, before it too. The cost grows with the
-  store. With LUBM 10's asserted data (1.27 million statements) and one recursive shape, a commit
-  of one new node took 87 ms and peaked at 12 MB on 4 cores. Without the recursive shape, it
-  took 5 ms and 1.7 MB.
+  `sh:property`, inside `sh:or` too), every data commit under the gate validates the whole store,
+  after the commit and, if that finds results or failures at focus nodes, before it too. The cost
+  grows with the store. With LUBM 10's asserted data (1.27 million statements) and one recursive
+  shape, a commit of one new node took 87 ms and peaked at 12 MB on 4 cores. Without the recursive
+  shape, it took 5 ms and 1.7 MB.
+- While a SPARQL constraint fails at a focus node, every data commit under the gate validates the
+  targets that reach a SPARQL constraint whole, after the commit and before it, to tell a new
+  failure from one that was there.
 - With the gate set to `report` or `enforce`, a write that leaves an uncompilable shapes graph
   unchanged is refused (a bulk load can store such shapes; the info's `shacl` then says why
   they aren't counted). Repair or replace the shapes graph to restore writes. A validation
@@ -708,7 +776,7 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   request's memory budget. Only the process-wide memory limit and the reasoning timeout stop it. It is much smaller
   than in 1.5.0: on a test corpus of about 1.3 million statements (the LUBM benchmark at 10 universities, with its
   schema), the read holds about 30 MB. In 1.5.0 it held about 610 MB, of which about 100 MB was counted. Counting it
-  fully is planned for 1.5.2.
+  fully is planned for a later 1.5 release.
 - A query's computed triple terms can take more memory than is counted for them. In one measurement, taken before
   triple-term nesting was bounded, a process held about 1.4 times what its query was charged. The cause isn't
   confirmed.
@@ -731,8 +799,36 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   header already sent, and its body is cut: on HTTP/1.1 the chunked body never gets its last chunk. Treat a body without its end as no answer, whatever its status and header say.
   Over HTTP/1.0, SPARQL query, EXPLAIN, Graph Store and RDF4J statements reads return `426 Upgrade Required` for readers without access to every graph, so set the proxy's upstream protocol to HTTP/1.1 if it defaults to HTTP/1.0 (as nginx does before 1.29.7).
 - Some phases run to their end after a stop: the executor's selection and sorting (seconds at 10 M rows on a term
-  key), one call of a regular expression (seconds for adversarial megabyte literals), and the graph kernel's
-  sorts and set-up arrays.
+  key), one call of a regular expression (seconds for adversarial megabyte literals), the compilation of one (under
+  a second at the defaults of `budgets.pattern_text` and `budgets.pattern_work`, by measurement; longer with higher
+  limits, and without them for as long as the pattern takes), and the graph
+  kernel's sorts and set-up arrays.
+- A regular expression (`REGEX`, `REPLACE`, `sh:pattern`) is refused by name where its text is longer than
+  [`budgets.pattern_text`](ops/config-reference.md#budgets.pattern_text) (by default 256 KiB, a list of about 29,000
+  words), its parts nest more than 250 deep, or it compiles to more than 1 MiB. In a text of more than 128 bytes the
+  work for its classes (`\W`, `\p{L}`, `[…]`) and alternatives is estimated in two ways before it is done, both
+  rather too high, and it is refused where either is past
+  [`budgets.pattern_work`](ops/config-reference.md#budgets.pattern_work), by default 134 million steps:
+  - **Its ranges of characters,** every other case under the flag `i` counted as one: 128 steps for each, beyond 16
+    ranges for each byte of the text. Some 1,400 times `\W` are refused, or 400 times `\p{L}` under `i`.
+  - **The characters looked up for another case,** a step for each, again at each bracket around them: 41 times
+    `[\S&&[^,]]`, or 6,000 times `\d` in 180 nested brackets, are refused under `i`. **And the joining of classes:** for
+    each class with a name or in brackets, each `&&`, `--` or `~~`, and each alternative at each level of alternatives
+    it stands in, at least twice the number of different characters and ranges in the whole pattern, with their other
+    cases and the ranges of `\w` and its like. 16,000 characters, no two adjacent, beside 4,500 times `\s` are
+    refused, with `i` or without, and so is a plain list of some 400,000 words of 40 different letters in all, where
+    `budgets.pattern_text` allows it.
+- Compiled patterns count toward the memory of their request. While it compiles one, a request needs about 5 MiB
+  free, 10 MiB for a text of more than 128 bytes or one that compiles to more than 128 KiB, and about 1 KiB for each
+  byte of its text; many large classes take up to 30 MiB more, and more with a higher `budgets.pattern_work`. With
+  plenty of memory free it can take the 10 MiB for
+  a short text too, until the pattern is compiled.
+- The tables that the searches of a regular expression fill don't count against the memory of their request: some 20
+  to 100 KiB for an ordinary pattern and at most about 9 MiB, for each place where a pattern stands in a query or in
+  shapes, and each thread that has searched there. One that starts with a run and a fixed text that the run could
+  also be (`\w+ing\s`) may keep twice the usual. A query can hold those of up to 16 patterns until it ends. A
+  replacement that refers to groups (`$1`) can be charged for the places of its pattern's groups; such a pattern then
+  serves one thread at a time.
 
 ## Storage and transactions
 
@@ -753,6 +849,12 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   other, so a check made inside one of them (is this item still unclaimed?) can pass in both. A read, then a write
   that depends on it, fits in one SPARQL update (`DELETE … INSERT … WHERE`), which is one
   commit.
+- The [quarantine](design/quarantine.md#2-what-is-kept) keeps the first 1 MiB of a statement's text, or what
+  [`store.quarantine_text_bytes`](ops/config-reference.md#store.quarantine_text_bytes) says; a longer statement is re-admitted
+  with its text given again. It keeps at most 256 MiB of contexts (prefixes, a JSON-LD `@context`) for one load, or
+  what [`store.quarantine_context_bytes`](ops/config-reference.md#store.quarantine_context_bytes) says. A statement
+  quarantined past that keeps its text without its context, and re-admitting it takes a corrected text that needs none or
+  brings its own.
 - A stop signal during start-up acts as a kill, and on Windows a service stop or
   `taskkill /F` ends the server without letting its requests finish. Acknowledged commits
   are kept either way ([stopping](ops/server-setup.md#stopping)). On Windows, stop it

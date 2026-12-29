@@ -280,13 +280,7 @@ read_memory() {
   done < "${NRESE_MEMINFO:-/proc/meminfo}"
   FREE_MB=${available:-$free}
 }
-# A process's identity, <pid>@<start time>; nothing for one that doesn't run.
-identity_of() {
-  local stat
-  { read -r -a stat < "/proc/$1/stat"; } 2> /dev/null && printf '%s@%s\n' "$1" "${stat[21]}"
-  return 0
-}
-# Whether the process an identity names still runs: the same pid, started at the same time.
+# Whether the process an identity, <pid>@<start time>, names still runs: the same pid, started at the same time.
 holds() {
   local stat
   [ -n "$1" ] && { read -r -a stat < "/proc/${1%@*}/stat"; } 2> /dev/null && [ "${1%@*}@${stat[21]}" = "$1" ]
@@ -456,11 +450,17 @@ guard_notices() {
     }' "$killed" 2> /dev/null || true
 }
 started=$EPOCHSECONDS
+# A run of tests says how many ran, and fails on none (scripts/tests-ran.sh, a pipe: a terminal's colours asked for).
+run=(cargo) args=" $* "
+if [[ "${args%% -- *} " =~ \ (test|nextest\ (.*\ )?run)\  && ! $args =~ \ (--no-run|--\ (.*\ )?--list)\  ]]; then
+  run=(bash "$ROOT/scripts/tests-ran.sh" cargo)
+  [ ! -t 1 ] || [ -n "${NO_COLOR:-}" ] || export CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-always}"
+fi
 set +e
 if command -v nice >/dev/null 2>&1; then
-  nice -n 15 cargo "$@"
+  nice -n 15 "${run[@]}" "$@"
 else
-  cargo "$@"
+  "${run[@]}" "$@"
 fi
 code=$?
 set -e

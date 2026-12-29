@@ -17,9 +17,10 @@ use nrese_exec::{Budget, BudgetExceeded, ChargedVec, Envelope, Reservation};
 use nrese_rdf::{GraphName, NamedNode, NamedNodeRef, Term};
 use nrese_shacl::{
     PropertyPath, Selection, ShapeError, Shapes, SparqlFreeShapes, StoredRead, ValidationReport,
-    ValidationResult, ValidationView, compile, compile_change_shapes_until, compile_until,
-    validate, validate_changes, validate_shapes_change_with_outcome,
+    ValidationResult, ValidationView, compile_change_shapes_beside, compile_change_shapes_within,
+    compile_within, validate, validate_changes, validate_shapes_change_with_outcome,
 };
+use nrese_sparql::compat::{JENA_DEFAULT_GRAPH, RDFLIB_DEFAULT_GRAPH, names_default_graph};
 use nrese_sparql::{CancellationToken, QueryEvaluationError, ReadView, Resources};
 
 use crate::ShaclCause;
@@ -35,6 +36,14 @@ use crate::service::StoreService;
 #[cfg(test)]
 #[path = "shacl_gate_state_tests.rs"]
 pub(crate) mod gate_state_tests;
+
+#[cfg(test)]
+#[path = "shacl_obligations_tests.rs"]
+mod obligations_tests;
+
+#[cfg(test)]
+#[path = "shacl_projection_tests.rs"]
+mod projection_tests;
 
 /// Where a request's shapes stay while it runs (never committed): this graph, or the first
 /// of `…-1`, `…-2`, … that holds no statement ([`request_shapes_graph`]).
@@ -84,6 +93,17 @@ pub enum ValidatedGraphs {
     AllData,
     Default,
     Named(String),
+}
+
+impl ValidatedGraphs {
+    /// With another store's name for the default graph read as that graph, as in every
+    /// graph name of a request ([`nrese_sparql::compat`]).
+    fn resolved(&self) -> &Self {
+        match self {
+            Self::Named(iri) if names_default_graph(iri) => &Self::Default,
+            graphs => graphs,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,6 +268,16 @@ fn graph_iri(iri: &str) -> StoreResult<NamedNode> {
     NamedNode::new(iri).map_err(|_| StoreError::InvalidGraphIri(iri.to_owned()))
 }
 
+/// Why shapes can't stand in the graph `iri`, where it is a name of the default graph.
+pub(crate) fn no_shapes_graph(iri: &str) -> Option<String> {
+    names_default_graph(iri).then(|| {
+        format!(
+            "'{iri}': shapes need a named graph, and {JENA_DEFAULT_GRAPH} and \
+             {RDFLIB_DEFAULT_GRAPH} name the default graph"
+        )
+    })
+}
+
 fn shapes_error(errors: Vec<ShapeError>) -> StoreError {
     StoreError::ShaclShapes(errors.iter().map(ToString::to_string).collect())
 }
@@ -276,12 +306,13 @@ fn validate_view<V: ReadView + Sync>(
     let Some(shapes_graph) = shapes else {
         return Ok((ValidationReport::default(), 0, false));
     };
-    let shapes: Shapes = compile(
+    let shapes: Shapes = compile_within(
         view,
         Selection::asserted(GraphSelector::Exact(shapes_graph)),
-    )
+        resources,
+    )?
     .map_err(shapes_error)?;
-    let mut data = match &request.graphs {
+    let mut data = match request.graphs.resolved() {
         ValidatedGraphs::AllData => {
             let data = Selection::of(GraphSelector::Any).excluding(shapes_graph);
             also_excluded.map_or(data, |graph| data.excluding(graph))
@@ -312,14 +343,20 @@ fn changes_graph(tx: &Transaction<'_>, graph: TermId) -> bool {
 /// whether or not the SHACL gate is on ([`StoreError::ShaclShapes`], one message per
 /// problem, as `view`'s committer may be told them: [`EvidenceView::shapes_error`]).
 /// Where it changes them, the shapes it leaves: their number, nested ones included, and
-/// whether they can report nothing ([`Shapes::is_vacuous`]), kept with the publication.
+/// whether they check nothing ([`Shapes::has_active_obligations`]), kept with the publication.
 ///
 /// [`EvidenceView::shapes_error`]: crate::mutation::evidence::EvidenceView::shapes_error
 pub(crate) fn managed_shapes(
     tx: &Transaction<'_>,
     shapes_graph: &str,
+    resources: &Resources,
     ticket: &MutationTicket,
 ) -> StoreResult<Option<Shapes>> {
+    // The shapes graph is a named one (`StoreConfig::validate`).
+    let mut graphs = tx.inserted().chain(tx.deleted()).map(|quad| quad.graph);
+    if graphs.all(TermId::is_default_graph) {
+        return Ok(None);
+    }
     let iri = graph_iri(shapes_graph)?;
     let Some(shapes_id) = tx.lookup(iri.as_ref().into()) else {
         return Ok(None);
@@ -327,10 +364,11 @@ pub(crate) fn managed_shapes(
     if !changes_graph(tx, shapes_id) {
         return Ok(None);
     }
-    compile(
+    compile_within(
         &tx.pending_snapshot(),
         Selection::asserted(GraphSelector::Exact(shapes_id)),
-    )
+        resources,
+    )?
     .map(Some)
     .map_err(|errors| commit_shapes_error(ticket, errors, shapes_error))
 }
@@ -387,7 +425,9 @@ pub(crate) fn introduced(
 }
 
 /// [`introduced`] over the views `before` and `after` of the commit in `tx`, with the
-/// `changed` quads of the views; `None` also for shapes `validated` refuses.
+/// `changed` quads of the views. `None` where the gate has nothing left to check with: a data
+/// write into shapes without active obligations ([`Shapes::has_active_obligations`]), a
+/// shapes change that takes away the last of them, and shapes `validated` refuses.
 fn introduced_in<V: ValidationView>(
     tx: &Transaction<'_>,
     before: &V,
@@ -404,7 +444,6 @@ fn introduced_in<V: ValidationView>(
     };
     let data = Selection::of(GraphSelector::Any).excluding(shapes_id);
     let shapes_selection = Selection::asserted(GraphSelector::Exact(shapes_id));
-    let cancellation = resources.cancellation.as_ref();
     let shapes_changed = tx
         .inserted()
         .chain(tx.deleted())
@@ -412,8 +451,7 @@ fn introduced_in<V: ValidationView>(
         .any(|quad| quad.graph == shapes_id);
     resources.check()?;
     let compiled = |view: &V| {
-        compile_change_shapes_until(view, shapes_selection, cancellation)
-            .ok_or(QueryEvaluationError::Cancelled)
+        compile_change_shapes_within(view, shapes_selection, resources)
             .map(|result| result.map(&validated))
     };
     if shapes_changed {
@@ -421,10 +459,31 @@ fn introduced_in<V: ValidationView>(
             Some(shapes) => Some(shapes),
             None => compiled(after)?.map_err(compile_error)?,
         };
-        // Shapes that didn't compile before had no results.
-        let shapes_before = compiled(before)?.ok();
         let Some(shapes_after) = shapes_after else {
             return Ok(None);
+        };
+        if !shapes_after.borrow().has_active_obligations() {
+            // Validating against these can find nothing, so they give their room to the ones
+            // before. Those there is no room for even so may have checked something.
+            drop(shapes_after);
+            let disarms = match compiled(before) {
+                Err(QueryEvaluationError::MemoryLimit(_)) => true,
+                before => before?.is_ok_and(|shapes| {
+                    shapes.is_none_or(|shapes| shapes.borrow().has_active_obligations())
+                }),
+            };
+            resources.check()?;
+            let nothing = (ValidationReport::default(), Some(ShaclCause::NoShapes));
+            return Ok((!disarms).then_some(nothing));
+        }
+        // Shapes that didn't compile before had no results. Those there is no room for beside
+        // the ones after are missed only where these have results to tell apart: a write that
+        // leaves none can always take patterns away.
+        let shapes_before =
+            compile_change_shapes_beside(before, shapes_selection, shapes_after.borrow());
+        let (shapes_before, no_room) = match shapes_before {
+            Err(QueryEvaluationError::MemoryLimit(refused)) => (None, Some(refused)),
+            compiled => (compiled?.ok().map(&validated), None),
         };
         if matches!(shapes_before, Some(None)) {
             return Ok(None);
@@ -438,20 +497,17 @@ fn introduced_in<V: ValidationView>(
             data,
             resources,
         )?;
-        let cause = if shapes_after.borrow().is_vacuous() {
-            Some(ShaclCause::NoShapes)
-        } else if !clean {
-            Some(ShaclCause::ShapesChange)
-        } else {
-            None
-        };
-        return Ok(Some((report, cause)));
+        if let Some(refused) = no_room.filter(|_| !clean) {
+            return Err(QueryEvaluationError::MemoryLimit(refused).into());
+        }
+        // A check that ran to completion is the receipt's claim, whatever the state still
+        // holds; its difference decides refusal and what is reported.
+        return Ok(Some((report, None)));
     }
     let Some(shapes) = compiled(before)?.map_err(compile_error)? else {
         return Ok(None);
     };
-    // A shapes graph with only `sh:entailment` still makes every validation fail.
-    if shapes.borrow().is_vacuous() {
+    if !shapes.borrow().has_active_obligations() {
         return Ok(None);
     }
     let changed = changed();
@@ -761,8 +817,8 @@ pub(crate) fn view_reason(
         }
     };
     resources.check().ok()?;
-    let allows_before = |graph| access.allows_id(tx.base(), graph);
-    let allows_after = |graph| access.allows_id(pending, graph);
+    let allows_before = |graph| access.patterns.allows_id(tx.base(), graph);
+    let allows_after = |graph| access.patterns.allows_id(pending, graph);
     let stopped = || resources.check().is_err();
     let (report, _) = introduced_in(
         tx,
@@ -791,17 +847,26 @@ pub struct ShaclGateState {
     /// The number of shapes, nested ones included (as a validation counts them); `None`
     /// where a count isn't available ([`Self::not_counted`]).
     pub shapes: Option<usize>,
-    /// Whether the shapes can report nothing: no shape and no `sh:entailment`. An enforcing
-    /// gate then has no validation decision. `None` where a count isn't available.
+    /// Whether the shapes check nothing: no active shape with a target and no
+    /// `sh:entailment` ([`Shapes::has_active_obligations`]). An enforcing gate then has no
+    /// validation decision. `None` where a count isn't available.
     pub vacuous: Option<bool>,
     /// Why the shapes weren't counted.
     pub not_counted: Option<String>,
 }
 
-/// The result of compiling the watched graph, without the compiled shapes.
+/// The result of compiling the watched graph, without the compiled shapes: their number and
+/// whether they are vacuous ([`ShaclGateState::vacuous`]).
 pub(crate) struct ShapesCounted(pub(crate) Result<(usize, bool), Box<str>>);
 
-/// A display bound for the info response and its startup log. Validation reports all errors.
+impl ShapesCounted {
+    pub(crate) fn of(shapes: &Shapes) -> Self {
+        Self(Ok((shapes.len(), !shapes.has_active_obligations())))
+    }
+}
+
+/// A display bound for the info response and its startup log, and for each problem in a refused
+/// write's log line. Validation reports all errors.
 pub(crate) const SHAPES_DIAGNOSTIC_BYTES: usize = 512;
 const SHAPES_DONT_COMPILE: &str = "the stored shapes don't compile";
 
@@ -849,13 +914,11 @@ fn not_compiled(errors: &[ShapeError]) -> Box<str> {
     let mut why = String::from(SHAPES_DONT_COMPILE);
     let limit = SHAPES_DIAGNOSTIC_BYTES - suffix.len() - '…'.len_utf8();
     if let Some(first) = errors.first() {
-        for part in [": shape ", &first.shape, ": ", &first.message] {
-            let end = part.floor_char_boundary(limit - why.len());
-            why.push_str(&part[..end]);
-            if end < part.len() {
-                why.push('…');
-                break;
-            }
+        let first = format!(": {first}");
+        let end = first.floor_char_boundary(limit - why.len());
+        why.push_str(&first[..end]);
+        if end < first.len() {
+            why.push('…');
         }
     }
     why.push_str(&suffix);
@@ -892,27 +955,32 @@ impl StoreService {
                 return;
             }
             let cancel = stop.flag().map(CancellationToken::from);
-            let result = compile_until(
+            let resources = self.resources(cancel);
+            let result = compile_within(
                 view,
                 Selection::asserted(GraphSelector::Exact(graph)),
-                cancel.as_ref(),
+                &resources,
             );
             match result {
-                Some(Ok(shapes)) => Ok((shapes.len(), shapes.is_vacuous())),
-                Some(Err(errors)) => Err(not_compiled(&errors)),
-                None => {
+                Ok(Ok(shapes)) => ShapesCounted::of(&shapes),
+                Ok(Err(errors)) => ShapesCounted(Err(not_compiled(&errors))),
+                Err(QueryEvaluationError::MemoryLimit(_)) => {
+                    defer(&self.shapes_deferred.memory, cell.changed_at());
+                    return;
+                }
+                Err(_) => {
                     defer(&self.shapes_deferred.stopped, cell.changed_at());
                     return;
                 }
             }
         } else {
-            Ok((0, true))
+            ShapesCounted(Ok((0, true)))
         };
         if stop.check().is_err() {
             defer(&self.shapes_deferred.stopped, cell.changed_at());
             return;
         }
-        cell.keep(std::sync::Arc::new(ShapesCounted(counted)));
+        cell.keep(std::sync::Arc::new(counted));
     }
 
     /// The SHACL gate's state ([`ShaclGateState`]): its policy and the shapes as kept,
@@ -953,21 +1021,28 @@ impl StoreService {
     }
 
     /// Logs the SHACL gate of `repository` at its start: its policy and its shapes. Warns
-    /// when a gate that is on checks nothing: no shapes are compiled from the shapes graph
-    /// (every write passes it), or its shapes don't compile (every write is refused until
-    /// the shapes graph is repaired or replaced).
+    /// when a gate that is on checks nothing ([`ShaclGateState::vacuous`]), telling no shapes
+    /// from none that is active with a target, and when its shapes don't compile (every write
+    /// is refused until the shapes graph is repaired or replaced).
     pub fn log_shacl_gate_state(&self, repository: &str) {
         let state = self.shacl_gate_state();
         let gate = state.gate.name();
         let severity = state.gate.severity().map(crate::GateSeverity::name);
         let on = state.gate != crate::ShaclGate::Off;
         match (state.shapes, state.vacuous) {
-            (_, Some(true)) if on => tracing::warn!(
+            (Some(0), Some(true)) if on => tracing::warn!(
                 repository,
                 gate,
                 severity,
                 shapes = state.shapes,
                 "SHACL gate: no shapes are compiled from the shapes graph, so it checks nothing"
+            ),
+            (_, Some(true)) if on => tracing::warn!(
+                repository,
+                gate,
+                severity,
+                shapes = state.shapes,
+                "SHACL gate: no active shape has a target, so it checks nothing"
             ),
             (None, _)
                 if on
@@ -1018,16 +1093,15 @@ impl StoreService {
         cancellation: &CancellationToken,
     ) -> StoreResult<ShaclValidation> {
         scope.require_all("validation")?;
-        let resources = Resources {
-            cancellation: Some(cancellation.clone()),
-            memory: self.envelope(None),
-            ..Resources::default()
-        };
+        let resources = self.resources(Some(cancellation.clone()));
         let stored = graph_iri(&self.config().shapes_graph)?;
         match &request.shapes {
             ShapesSource::Stored | ShapesSource::Graph(_) => {
                 let shapes_graph = match &request.shapes {
-                    ShapesSource::Graph(iri) => graph_iri(iri)?,
+                    ShapesSource::Graph(iri) => match no_shapes_graph(iri) {
+                        Some(why) => return Err(StoreError::InvalidGraphIri(why)),
+                        None => graph_iri(iri)?,
+                    },
                     _ => stored.clone(),
                 };
                 let snapshot = self.engine().snapshot();
@@ -1060,7 +1134,7 @@ impl StoreService {
                 let reads = std::sync::Arc::new(resources.memory.part());
                 let mut tx = self.engine().speculative(std::sync::Arc::clone(&reads));
                 let revision = tx.base().revision();
-                let validated = match &request.graphs {
+                let validated = match request.graphs.resolved() {
                     ValidatedGraphs::Named(iri) => Some(graph_iri(iri)?),
                     ValidatedGraphs::AllData | ValidatedGraphs::Default => None,
                 };
@@ -1094,3 +1168,7 @@ impl StoreService {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "shacl_witness_tests.rs"]
+mod witness_tests;

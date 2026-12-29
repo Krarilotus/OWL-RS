@@ -47,13 +47,32 @@ use nrese_sparql_syntax::algebra::{
     AggregateExpression, AggregateFunction, Expression, GraphPattern,
 };
 use nrese_sparql_syntax::internal;
-use nrese_sparql_syntax::term::{TermPattern, TriplePattern};
+use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 
 use super::{
     Context, NativeResult, Solutions, as_path, bound_variables, expression_variables, pushdown,
-    search, triple_variables,
+    search, triple_variables, vectors,
 };
 use crate::QueryEvaluationError;
+
+/// Whether `part` is a vector search or a call whose endpoint the rows beside it name: alone, the one
+/// ranks every vector there is and the other has no endpoint.
+fn asks_its_rows(part: &GraphPattern) -> bool {
+    matches!(part, GraphPattern::Service { name, .. }
+        if matches!(name, NamedNodePattern::Variable(_)) || vectors::is_search(name))
+}
+
+/// Whether `pattern` joins such a part, or braces with a search, which then isn't evaluated apart from the
+/// others: its rows are those of the query that keeps duplicates.
+fn joins_a_search(pattern: &GraphPattern) -> bool {
+    match pattern {
+        GraphPattern::Join { inputs } => {
+            (inputs.iter()).any(|p| asks_its_rows(p) || pushdown::ranks(p))
+        }
+        GraphPattern::LeftJoin { right, .. } => asks_its_rows(right),
+        _ => false,
+    }
+}
 
 /// The variables each aggregate reads, if none of the aggregates counts duplicate rows.
 pub(super) fn insensitive_arguments(
@@ -215,6 +234,7 @@ impl Context<'_> {
         needed: &[Variable],
     ) -> NativeResult<Solutions> {
         let solutions = match pattern {
+            _ if joins_a_search(pattern) => self.eval(pattern)?,
             // Paths joined to triple patterns: ordered with them (`path_joins`).
             GraphPattern::Join { .. }
                 if !self.as_written && super::path_joins::PathJoin::of(pattern).is_some() =>
@@ -315,13 +335,13 @@ impl Context<'_> {
                 let mut solutions = self.eval_set(inner, &keep)?;
                 for ((variable, expression), read) in bindings.iter().zip(read) {
                     if read {
-                        solutions = self.extend(solutions, variable, expression)?;
+                        solutions = self.extend(solutions, variable, expression, 0)?;
                     }
                 }
                 solutions
             }
             GraphPattern::Filter { expr, inner }
-                if !pushdown::per_solution(expr) && joins(inner) =>
+                if !pushdown::per_solution(expr) && joins(inner) && !joins_a_search(inner) =>
             {
                 let mut keep = needed.to_vec();
                 add(&mut keep, expression_variables(expr));
@@ -406,6 +426,8 @@ impl Context<'_> {
                     ordered: false,
                 })
             })?;
+            // Only their column is read from here on: the other patterns have the groups' room.
+            drop(groups);
             let rest: Vec<TriplePattern> = patterns
                 .iter()
                 .enumerate()
@@ -446,8 +468,8 @@ impl Context<'_> {
             base = left;
         }
         branches.reverse();
-        // What each OPTIONAL reads (its pattern's variables and its condition's) and what
-        // it introduces.
+        // What each OPTIONAL reads (its pattern's variables, its condition's and the one that names its
+        // endpoint) and what it introduces.
         let mut scope = in_scope(base);
         // An OPTIONAL that shares a variable which may be unbound on its left binds it
         // where it is: it changes rows, and stays in the core.
@@ -465,19 +487,30 @@ impl Context<'_> {
                 &mut read,
                 expression.iter().flat_map(|e| expression_variables(e)),
             );
+            if let GraphPattern::Service { name, .. } = right
+                && let NamedNodePattern::Variable(endpoint) = name
+            {
+                add(&mut read, [endpoint.clone()]);
+            }
             add(&mut scope, new.iter().cloned());
             reads.push(read);
             introduces.push(new);
         }
-        let mut detached: Vec<bool> = (0..branches.len())
-            .map(|i| {
-                !introduces[i].is_empty()
-                    && joins_bound[i]
-                    && !shares(&introduces[i], variables)
-                    && !branches[i].1.is_some_and(pushdown::per_solution)
-                    && (i + 1..branches.len()).all(|j| !shares(&introduces[i], &reads[j]))
-            })
-            .collect();
+        // From the last: what is read only by one that is left out, detached and with nothing an aggregate reads,
+        // nobody reads.
+        let used = |new: &Vec<Variable>| arguments.iter().any(|a| shares(new, a));
+        let used: Vec<bool> = introduces.iter().map(used).collect();
+        let mut detached = vec![false; branches.len()];
+        for i in (0..branches.len()).rev() {
+            let reads_it =
+                |j: usize| (!detached[j] || used[j]) && shares(&introduces[i], &reads[j]);
+            detached[i] = !(asks_its_rows(branches[i].0) && used[i])
+                && !introduces[i].is_empty()
+                && joins_bound[i]
+                && !shares(&introduces[i], variables)
+                && !branches[i].1.is_some_and(pushdown::per_solution)
+                && !(i + 1..branches.len()).any(reads_it);
+        }
         // An aggregate over two detached OPTIONALs needs their product: both stay.
         for argument in arguments {
             let touched: Vec<usize> = (0..branches.len())
@@ -561,9 +594,8 @@ impl Context<'_> {
                        values: &mut Vec<Option<Vec<u64>>>|
          -> NativeResult<()> {
             for &a in selected {
-                held.charge(group_count.saturating_mul(8))
-                    .map_err(QueryEvaluationError::MemoryLimit)?;
-                values[a] = Some(self.aggregate_column(solutions, members, &aggregates[a])?);
+                self.charge(held, group_count.saturating_mul(8))?;
+                values[a] = Some(self.aggregate_column(solutions, members, &aggregates[a], 0)?);
             }
             Ok(())
         };

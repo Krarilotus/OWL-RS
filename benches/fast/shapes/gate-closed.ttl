@@ -1,0 +1,8 @@
+# gate-1's shape, closed: a student has a type and notes beside what it names, and nothing else.
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix e: <http://example.org/fast/> .
+@prefix s: <http://example.org/fast/shapes#> .
+
+s:S0 a sh:NodeShape ; sh:targetClass e:GraduateStudent ; sh:closed true ; sh:ignoredProperties ( rdf:type e:note ) ; sh:property [ sh:path e:advisor ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] , [ sh:path e:memberOf ; sh:minCount 1 ; sh:nodeKind sh:IRI ] , [ sh:path e:nick ; sh:maxCount 3 ; sh:datatype xsd:string ] .

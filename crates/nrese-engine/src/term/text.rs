@@ -186,8 +186,10 @@ pub fn words(text: &str) -> impl Iterator<Item = String> + '_ {
 /// and a prefix reads one.
 const SHARDS: usize = 256;
 
-/// Documents tokenised per parallel part of a build.
-const BUILD_PART: usize = 1 << 14;
+/// Documents tokenised per parallel part of a build. Fewer than two parts are indexed on one
+/// thread, so a part is small beside a batch of dictionary entries: a batch in which few
+/// entries are texts still runs in parallel.
+const BUILD_PART: usize = 1 << 12;
 
 /// One shard's entries from one tokenised part: word, document, count.
 type ShardEntries = Vec<(Box<str>, u64, u16)>;

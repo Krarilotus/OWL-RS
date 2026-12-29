@@ -7,18 +7,28 @@ The terms come only from the private overlay NRESE_BENCH_PRIVATE names (benches/
 - and the patterns of the optional publish-deny.txt beside it (one extended regular expression per line, matched
   ignoring case by `grep -E -i` itself, the push guard's matcher, so a pattern means here what it means there),
   which may stay git-ignored there, so a private name need be committed nowhere.
+- and, in the optional publish-deny-added.txt, the marks (a Python regular expression per line, ignoring case) of records
+  that aren't public. Older published lines hold some, so only a change that brings more of one than it takes away is
+  refused, in lines and in the names of files: at commit the staged change, at push all the commits as one change since
+  they left BASE (and SHOWN). So is any message with one, and a branch's name. A mark names nobody: it is printed, with
+  the files that add it, but for a name a term matches.
 A derived term matches as a whole word. One shorter than SHORTEST can't be matched safely that way: it is counted
 and named by its field, never matched alone (a pattern in the list can cover it). Every term is matched line by
 line: a pattern's ^ and $ are a line's ends.
 
 It prints where a term was found, never the term or the line. Exit 0: none found; 1: found; 2: could not check
-(an overlay that is set and can't be read, a list that can't be used, a failed git read: never "clean").
+(an overlay that is set and can't be read, a list that can't be used, a failed git read: never "clean"). It counts the
+terms and the kinds of marks it has. An overlay with none of either is told in a line of its own; a push is refused then.
 
     python scripts/lib/private_terms.py commit
-    python scripts/lib/private_terms.py push BASE HEAD [REF]
+    python scripts/lib/private_terms.py quick BASE HEAD [REF]
+        as push, for the quick check, which goes on where the overlay lacks a list
+    python scripts/lib/private_terms.py push BASE HEAD [REF [SHOWN]]
         the commits in HEAD that BASE doesn't hold (the hook's BASE: the remote's own head for a branch it has):
         each commit's message, and what it adds to its parent; a merge's, what none of its parents holds
-        (merged), so a merge of the published line brings nothing of the line's into the push
+        (merged), so a merge of the published line brings nothing of the line's into the push. SHOWN: the commit the
+        remote the push goes to shows on its refactor/engine-v2 now; what that holds is left out too. Where it isn't
+        a commit here by its full id, or can't be read, nothing is, and the output says so
 """
 from __future__ import annotations
 
@@ -29,10 +39,12 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from collections import Counter, defaultdict
 from pathlib import Path
 
 PRIVATE = "NRESE_BENCH_PRIVATE"
 LIST = "publish-deny.txt"
+MARKS = "publish-deny-added.txt"
 SHORTEST = 3
 
 WHOLE, SSH, HOMES, NOT = "whole", "the user and host of user@host[:port]", "home-directory user names", "none"
@@ -58,7 +70,7 @@ HOME = re.compile(r"(?:/home/|/Users/|[A-Za-z]:[/\\](?i:users)[/\\])([^/\\\s'\"]
 # and the objects as stored: no replace ref or graft stands in for what a push sends (suitekit/checkout.py's
 # STORED_OBJECTS).
 GIT_ENV = {**os.environ, "GIT_LITERAL_PATHSPECS": "1", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull}
-DIFF = ("--no-color", "--no-ext-diff", "--no-textconv", "--text", "--no-renames")
+DIFF = ("--no-color", "--no-ext-diff", "--no-textconv", "--text", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/")
 
 
 class Unreadable(Exception):
@@ -266,6 +278,66 @@ def numbered(patch: str) -> dict[int, str]:
     return lines
 
 
+def by_file(patch: str) -> list[tuple[str, str, str]]:
+    """Each file of a patch without renames: its path, what it gains and what it loses, the name of a new or deleted
+    file among them. Its header names the path twice, alike but for the prefix (DIFF)."""
+    files, in_hunk = [], False
+    for line in patch.split("\n"):
+        if line.startswith("diff --git "):
+            both = line[len("diff --git "):]
+            files.append((both[:len(both) // 2].strip('"')[2:], [], []))
+            in_hunk = False
+        elif files and line.startswith("@@"):
+            in_hunk = True
+        elif files and (in_hunk and line[:1] in ("+", "-") or line.startswith(("new file mode", "deleted file mode"))):
+            path, gains, losses = files[-1]
+            (gains if line[0] in "+n" else losses).append(line[1:] if in_hunk else path)
+    return [(path, "\n".join(gains), "\n".join(losses)) for path, gains, losses in files]
+
+
+class Marks:
+    """The overlay's marks, and those said in messages."""
+
+    def __init__(self, folder: str):
+        listed, lines = Path(folder) / MARKS, []
+        try:
+            if listed.exists() or listed.is_symlink():
+                lines = [line for line in listed.read_text(encoding="utf-8-sig").splitlines() if line]
+            self.kinds = [re.compile(line, re.IGNORECASE | re.MULTILINE) for line in lines]  # alone: one can't open the next
+        except (OSError, ValueError, re.error) as error:
+            raise Unreadable(f"the overlay's {MARKS}") from error
+        self.said = []
+
+    def found(self, value: str) -> list[str]:
+        return [m[0].upper() for kind in self.kinds for m in kind.finditer(value)]
+
+    def more(self, *patches: str) -> dict[str, set[str]]:
+        """The marks each of PATCHES, one change seen from several commits, brings more of than it takes away, with the
+        files that add them."""
+        new = []
+        for patch in patches:
+            net, files = Counter(), defaultdict(set)
+            for path, gains, losses in by_file(patch) if self.kinds else []:
+                for mark in self.found(gains):
+                    net[mark] += 1
+                    files[mark].add(path)
+                net.subtract(self.found(losses))
+            new.append({mark: files[mark] for mark, n in net.items() if n > 0})
+        return {mark: files for mark, files in new[0].items() if all(mark in other for other in new[1:])}
+
+    def message(self, commit: str, message: str):
+        if marks := sorted(set(self.found(message))):
+            self.said.append(f"commit {commit[:9]}: message has the mark {', '.join(marks)}")
+
+    def told(self, terms: Terms, more: dict[str, set[str]]) -> list[str]:
+        def shown(path: str) -> str:  # one git writes with a backslash isn't the name a term would match
+            hidden = "\\" in path or terms.hits([path, path.rpartition("/")[0]])
+            return "a file whose name is not shown" if hidden else path
+
+        return [f"the change adds the mark {mark}, in {', '.join(sorted(set(map(shown, files))))}"
+                for mark, files in sorted(more.items())] + self.said
+
+
 def scan(label: str, paths: list[str], everything: str, of, terms: Terms, fresh: set[str] | None = None) -> list[str]:
     """What matches of what a commit publishes: PATHS, the changed files (of those, FRESH the ones whose names it
     publishes: all if None), and EVERYTHING, the lines it adds (OF: one path's, to locate them)."""
@@ -288,22 +360,65 @@ def scan(label: str, paths: list[str], everything: str, of, terms: Terms, fresh:
     return found
 
 
-def staged(terms: Terms) -> tuple[list[str], int]:
+def staged(terms: Terms, marks: Marks) -> tuple[list[str], int, list[str]]:
     paths = [p for p in text(git("diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=d"))
              .split("\0") if p]
     patch = text(git("diff", "--cached", *DIFF))
-    return scan("", paths, added(patch), lambda p: added(text(git("diff", "--cached", *DIFF, "--", p))), terms), 0
+    # A merge brings only what is new to every side. Git names the others to the hook by its environment where it commits
+    # the merge itself, else in MERGE_HEAD.
+    others = [name[8:].lower() for name in os.environ
+              if re.fullmatch(r"GITHEAD_([0-9a-f]{40}|[0-9a-f]{64})", name, re.IGNORECASE)]
+    merging = Path(text(git("rev-parse", "--git-path", "MERGE_HEAD")).strip())
+    others += merging.read_text(encoding="utf-8").split() if merging.exists() else []
+    more = marks.more(patch)
+    if more and others:
+        more = marks.more(patch, *(text(git("diff", "--cached", *DIFF, other)) for other in others))
+    return (scan("", paths, added(patch), lambda p: added(text(git("diff", "--cached", *DIFF, "--", p))), terms), 0,
+            marks.told(terms, more))
 
 
-def pushed(terms: Terms, base: str, head: str, ref: str) -> tuple[list[str], int]:
+def is_commit(shown: str) -> bool:
+    """Whether SHOWN is a commit here by its full id: any other name could be a ref's here."""
+    try:
+        return (re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", shown) is not None
+                and bool(git("rev-parse", "-q", "--verify", f"{shown}^{{commit}}")))
+    except Unreadable:
+        return False
+
+
+def unshown(base: str, head: str, shown: str) -> list[list[str]]:
+    """The commits in HEAD that neither BASE nor SHOWN (if given) holds, each with its parents."""
+    def without(*held: str) -> list[list[str]]:
+        rows = text(git("rev-list", "--reverse", "--parents", head, *(f"^{commit}" for commit in held), "--"))
+        return [row.split() for row in rows.splitlines()]
+
+    commits = without(base)
+    if not shown:
+        return commits
+    try:
+        if not is_commit(shown):
+            raise Unreadable("no commit here")
+        new = without(base, shown)
+    except Unreadable:
+        print("private terms: the remote isn't the project's own repository, or what its refactor/engine-v2 shows "
+              "can't be told: every commit is read")
+        return commits
+    print(f"private terms: {len(commits) - len(new)} commits left out: the remote's refactor/engine-v2 shows them")
+    return new
+
+
+def pushed(terms: Terms, marks: Marks, base: str, head: str, ref: str, shown: str) -> tuple[list[str], int, list[str]]:
     found = []
     if ref and terms.search(ref.removeprefix("refs/heads/")):
         found.append("the branch name matches")
-    commits = [line.split() for line in text(git("rev-list", "--reverse", "--parents", head, f"^{base}", "--"))
-               .splitlines()]
+    if named := sorted(set(marks.found(ref))):
+        marks.said.append(f"the branch's name has the mark {', '.join(named)}: rename the branch")
+    commits = unshown(base, head, shown)
     for commit, *parents in commits:
         short = commit[:9]
-        if terms.search(text(git("show", "-s", "--format=%B", commit))):
+        message = text(git("show", "-s", "--format=%B", commit))
+        marks.message(commit, message)
+        if terms.search(message):
             found.append(f"commit {short}: message matches")
         if len(parents) > 1:
             found += merged(f"commit {short}: ", commit, parents, terms)
@@ -316,15 +431,17 @@ def pushed(terms: Terms, base: str, head: str, ref: str) -> tuple[list[str], int
         found += scan(f"commit {short}: ", paths, added(patch),
                       lambda p: added(text(git("diff-tree", "-r", "-p", "--no-commit-id", *DIFF, *trees, "--", p))),
                       terms)
-    return found, len(commits)
+    left = [text(git("merge-base", held, head)).strip() for held in [base, *[shown] * is_commit(shown)]]
+    more = marks.more(*(text(git("diff", *DIFF, commit, head)) for commit in left)) if marks.kinds else {}
+    return found, len(commits), marks.told(terms, more)
 
 
 def merged(label: str, commit: str, parents: list[str], terms: Terms) -> list[str]:
     """What a merge publishes itself: the lines it adds against every one of its PARENTS (each the same line of the
     merge's file, by its number there, in an ordinary diff against each parent) and the paths new to every parent.
-    A line or path it takes from a parent is that parent's, so it is published already when the push's base holds
-    the parent, and read at the commit that brought it when that commit is in the range (every commit the base
-    doesn't hold is: rev-list's own rule). Ordinary diffs, not git's combined diff, which can leave a binary file's
+    A line or path it takes from a parent is that parent's, so it is published already when the push's base (or
+    SHOWN) holds the parent, and read at the commit that brought it when that commit is in the range (every commit
+    neither holds is: rev-list's own rule). Ordinary diffs, not git's combined diff, which can leave a binary file's
     lines out and loses hunks past a word's bits of parents."""
     changed = []  # per parent: {path: status}
     for parent in parents:
@@ -354,26 +471,36 @@ def main(argv: list[str]) -> int:
     if not folder:
         print(f"private terms: no overlay configured ({PRIVATE}), nothing to check")
         return 0
-    if argv[:1] != ["commit"] and not (argv[:1] == ["push"] and len(argv) in (3, 4)):
-        print("usage: private_terms.py commit | push BASE HEAD [REF]", file=sys.stderr)
+    if len(argv) not in {"commit": range(1, 99), "quick": (3, 4), "push": (3, 4, 5)}.get(argv[0] if argv else "", ()):
+        print("usage: private_terms.py commit | quick BASE HEAD [REF] | push BASE HEAD [REF [SHOWN]]", file=sys.stderr)
         return 2
     try:
+        marks = Marks(folder)
         terms, held = matcher(folder)
+        lacks = [f"private names: the overlay's hosts.toml and {LIST} give none"] * (not terms.words and not terms.listed)
+        lacks += [f"marks of internal records: the overlay's {MARKS} is missing or empty"] * (not marks.kinds)
         try:
-            found, commits = (staged(terms) if argv[0] == "commit"
-                              else pushed(terms, argv[1], argv[2], (argv[3:] or [""])[0]))
+            found, commits, marked = (staged(terms, marks) if argv[0] == "commit"
+                                      else pushed(terms, marks, *(argv[1:] + ["", ""])[:4]))
         finally:
             terms.close()
     except Unreadable as error:
         print(f"private terms: could not check: {error}: refused")
         return 2
-    print(f"private terms: {held}" + (f"; {commits} commits" if argv[0] == "push" else ""))
-    for line in found:
+    print(f"private terms: {held}; {len(marks.kinds)} kinds of marks from {MARKS}"
+          + (f"; {commits} commits" if argv[0] != "commit" else ""))
+    for line in [f"NOT CHECKED: {what}" for what in lacks] + found + marked:
         print(f"private terms: {line}")
     if found:
         print("private terms: refused: a private bench name would be published")
         return 1
-    print("private terms: none found")
+    if marked:
+        print("private terms: refused: a mark of an internal record would be published: say what it stands for")
+        return 1
+    if lacks and argv[0] == "push":
+        print("private terms: could not check everything: refused: what lands is read for both")
+        return 2
+    print("private terms: none found" + (" of what was checked" if lacks else ""))
     return 0
 
 

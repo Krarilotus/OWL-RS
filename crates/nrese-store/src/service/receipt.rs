@@ -15,7 +15,6 @@ use crate::mutation::{MutationError, MutationTicket, evidence};
 #[serde(rename_all = "kebab-case")]
 pub enum ShaclCause {
     NoShapes,
-    ShapesChange,
     Import,
     Rebuild,
     Ungated,
@@ -25,7 +24,6 @@ impl ShaclCause {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NoShapes => "no-shapes",
-            Self::ShapesChange => "shapes-change",
             Self::Import => "import",
             Self::Rebuild => "rebuild",
             Self::Ungated => "ungated",
@@ -37,6 +35,9 @@ impl ShaclCause {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", content = "cause", rename_all = "snake_case")]
 pub enum ReceiptKind {
+    /// The gate's check of this write ran to completion: what it introduced was compared
+    /// with the shapes before where they compiled; where they didn't, they contribute no
+    /// earlier result, and the check covers the whole later validation.
     Checked,
     Marked(ShaclCause),
     NotAWrite,
@@ -89,6 +90,34 @@ struct Install {
     receipt: OnceLock<Receipt>,
     revision: AtomicU64,
     ready: AtomicBool,
+    /// The route told its result by it ([`RecordPublication::told`]).
+    told: AtomicBool,
+}
+
+impl Install {
+    fn effect(&self) -> WriteEffect {
+        if self.ready.load(Ordering::Acquire) {
+            WriteEffect::Published {
+                revision: self.revision.load(Ordering::Relaxed),
+                receipt: *self.receipt.get().expect("the install note has a receipt"),
+            }
+        } else {
+            WriteEffect::NothingPublished
+        }
+    }
+}
+
+/// A route that never reads its record tells a failure after its install as if nothing had
+/// changed. So any test that runs one fails, whether or not the route failed there.
+impl Drop for Install {
+    fn drop(&mut self) {
+        debug_assert!(
+            !self.ready.load(Ordering::Relaxed)
+                || self.told.load(Ordering::Relaxed)
+                || std::thread::panicking(),
+            "a write route installed a publication and never read its record"
+        );
+    }
 }
 
 impl Publication {
@@ -98,18 +127,7 @@ impl Publication {
     }
 
     pub fn effect(&self) -> WriteEffect {
-        if self.0.ready.load(Ordering::Acquire) {
-            WriteEffect::Published {
-                revision: self.0.revision.load(Ordering::Relaxed),
-                receipt: *self
-                    .0
-                    .receipt
-                    .get()
-                    .expect("the install note has a receipt"),
-            }
-        } else {
-            WriteEffect::NothingPublished
-        }
+        self.0.effect()
     }
 }
 
@@ -128,6 +146,18 @@ impl RecordPublication {
         })
     }
 
+    /// `result` as its route tells it, called once at the route's end, whether or not anybody
+    /// waits for the answer: an error after the install says so.
+    pub(crate) fn told<T>(&self, result: crate::StoreResult<T>) -> crate::StoreResult<T> {
+        self.0.told.store(true, Ordering::Relaxed);
+        let installed = self.0.effect().revision();
+        result.map_err(|error| match installed {
+            Some(revision) => StoreError::installed(revision, error),
+            None => error,
+        })
+    }
+
+    /// Whether the install happened, for a step before the route's end ([`Self::told`]).
     pub(crate) fn installed(&self) -> bool {
         self.0.ready.load(Ordering::Acquire)
     }
@@ -159,7 +189,7 @@ impl StoreService {
         self.make_receipt(ReceiptKind::Marked(ShaclCause::Rebuild))
     }
 
-    pub(super) fn ungated_receipt(&self) -> Receipt {
+    pub(crate) fn ungated_receipt(&self) -> Receipt {
         self.make_receipt(ReceiptKind::Marked(ShaclCause::Ungated))
     }
 
@@ -220,7 +250,13 @@ impl StoreService {
             return Ok((self.make_receipt(ReceiptKind::NotAWrite), None));
         }
         let shapes_graph = &self.config().shapes_graph;
-        let compile_error = |error, managed| {
+        let compile_error = |error: StoreError, managed: bool| {
+            // Stored shapes that don't compile refuse every write until an operator repairs
+            // them: the log names them, also where the committer may not be told.
+            if !managed && let StoreError::ShaclShapes(problems) = &error {
+                let problems = crate::error::shacl_shapes_logged(problems);
+                tracing::error!("{problems} (SHACL gate: write refused)");
+            }
             if gate != ShaclGate::Off
                 && matches!(error, StoreError::ShaclShapes(_))
                 && !view.reads_graph(shapes_graph)
@@ -236,11 +272,14 @@ impl StoreService {
                 error => MutationError::Gate(error.to_string()),
             }
         };
-        let candidate = crate::shacl::managed_shapes(tx, shapes_graph, ticket)
-            .map_err(|error| compile_error(error, true))?;
-        let count = candidate
-            .as_ref()
-            .map(|shapes| crate::shacl::ShapesCounted(Ok((shapes.len(), shapes.is_vacuous()))));
+        let candidate =
+            crate::shacl::managed_shapes(tx, shapes_graph, resources, ticket).map_err(|error| {
+                match error {
+                    error @ StoreError::SparqlEvaluation(_) => store_error(error),
+                    error => compile_error(error, true),
+                }
+            })?;
+        let count = candidate.as_ref().map(crate::shacl::ShapesCounted::of);
         if gate == ShaclGate::Off {
             return Ok((self.make_receipt(ReceiptKind::Off), count));
         }
@@ -256,12 +295,10 @@ impl StoreService {
         let (kind, difference) = match report {
             Introduced::Checked(report, pending) => (ReceiptKind::Checked, Some((report, pending))),
             Introduced::Unchecked(cause, difference) => {
-                let disposition = if difference.is_some() {
-                    crate::ShaclCause::ShapesChange
-                } else {
-                    cause
-                };
-                if let Some(kind) = self.dispose(Route::Shacl(disposition)).refusal() {
+                // With a report, nothing was checked before either: the write disarms nothing.
+                if difference.is_none()
+                    && let Some(kind) = self.dispose(Route::Shacl(cause)).refusal()
+                {
                     ticket.claim_error()?;
                     if !view.reads_graph(shapes_graph) {
                         return Err(view.hidden_shacl());

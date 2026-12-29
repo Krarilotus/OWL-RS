@@ -3,11 +3,13 @@ measured repeats, cache off and on), from a suite results CSV. Prints locally on
 
 Usage: python benches/suite/summarise.py <results.csv>"""
 import csv
+import os
 import statistics
 import sys
 from collections import defaultdict
 
 path = sys.argv[1]
+print("times:", "acknowledging at once" if os.path.basename(path).startswith("prompt") else "plain client")
 rows = list(csv.DictReader(open(path, encoding="utf-8")))
 load = {}
 peak = {}

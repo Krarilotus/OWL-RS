@@ -386,7 +386,8 @@ mod tests {
                 .into(),
                 _ => Literal::new_typed_literal(
                     text.clone(),
-                    NamedNode::new_unchecked("http://e/Semantic"),
+                    nrese_rdf::Datatype::new(NamedNode::new_unchecked("http://e/Semantic"))
+                        .unwrap(),
                 )
                 .into(),
             };
@@ -510,6 +511,7 @@ mod tests {
             dictionary.intern(Literal::new_simple_literal("ael").as_ref().into()),
         ];
         let datatype = NamedNode::new_unchecked("http://e/michael/\u{0130}/\u{212A}");
+        let datatype = nrese_rdf::Datatype::new(datatype).unwrap();
         for text in [
             "",
             "MiChAeL",

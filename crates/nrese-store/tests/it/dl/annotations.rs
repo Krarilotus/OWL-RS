@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use nrese_reasoner::{ReasonerConfig, ReasoningMode};
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::Claim;
 use nrese_store::{
     CancellationToken, MutationPipeline, ReadScope, SparqlQueryRequest, StatementOp, StoreConfig,
@@ -155,7 +155,10 @@ fn a_copied_annotation_read_is_unsound_on_every_owl2_dl_path() {
 #[test]
 fn a_reader_who_cant_see_the_declaration_is_told_as_without_it() {
     let reader = ReadScope::Graphs(Arc::new(GraphAccess {
-        default_graph: true,
+        patterns: GraphPatterns {
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         ..GraphAccess::default()
     }));

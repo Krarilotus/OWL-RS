@@ -64,8 +64,8 @@ pub struct Blocking {
     /// rechecked harmlessly).
     blocked_by: HashMap<u32, Vec<u32>>,
     /// The pass a node was last queued in.
-    queued: Vec<u32>,
-    pass: u32,
+    queued: Vec<u64>,
+    pass: u64,
     /// The nodes the ≥-rule must look at again (checked or changed since its last pass):
     /// these, and every node from `expand_from` on.
     pub expand: Vec<u32>,
@@ -209,17 +209,17 @@ impl Engine<'_> {
         if !self.config.incremental_blocking {
             floor = touched.iter().copied().fold(floor, u32::min);
         }
-        self.blocking.pass = self.blocking.pass.wrapping_add(1);
+        self.blocking.pass += 1;
         if self.blocking.cache.len() < len as usize {
             self.blocking.cache.resize(len as usize, Cached::default());
         }
         let mut heap = BinaryHeap::new();
         let floor = floor.min(len);
         if floor < len || floor < self.blocking.extent {
-            // Everything from `floor` on, including what a cut removed since.
+            // The last pass's nodes from `floor` on, including what a cut removed since.
             let upto = (self.blocking.extent as usize).min(self.blocking.cache.len());
             let (cache, table) = (&mut self.blocking.cache, &mut self.blocking.table);
-            for (n, c) in cache[floor as usize..upto].iter_mut().enumerate() {
+            for (n, c) in cache[upto.min(floor as usize)..upto].iter_mut().enumerate() {
                 if let Some(hash) = c.listed.take()
                     && let Some(bucket) = table.get_mut(&hash)
                 {
@@ -277,7 +277,6 @@ impl Engine<'_> {
             } else {
                 self.stats.blocking_tests += 1;
                 let hash = self.refresh(n, pairwise);
-                self.g.nodes[n as usize].blocking_hash = hash;
                 let cache = &self.blocking.cache;
                 let sig = &cache[n as usize].sig;
                 let found = self.blocking.table.get(&hash).and_then(|cands| {
@@ -337,7 +336,6 @@ impl Engine<'_> {
         } else {
             self.stats.blocking_tests += 1;
             let hash = self.refresh(n, pairwise);
-            self.g.nodes[n as usize].blocking_hash = hash;
             let cache = &self.blocking.cache;
             let sig = &cache[n as usize].sig;
             let found = self.blocking.table.get(&hash).and_then(|cands| {
@@ -417,10 +415,15 @@ impl Engine<'_> {
         }
     }
 
-    /// Recomputes every node's blocking status from scratch.
+    /// Recomputes every node's blocking status from scratch, to read a finished graph: the
+    /// ≥-rule's list stays as it is.
     pub fn recompute_blocking(&mut self) {
+        let expand = std::mem::take(&mut self.blocking.expand);
+        let from = self.blocking.expand_from;
         self.g.full_from = 0;
         self.update_blocking();
+        self.blocking.expand = expand;
+        self.blocking.expand_from = from;
     }
 
     /// The oracle: every node's status as a recomputation from scratch has it (panics on
@@ -467,5 +470,51 @@ impl Engine<'_> {
 
     pub fn indirectly_blocked(&self, n: u32) -> bool {
         self.g.nodes[n as usize].flags & flag::INDIRECTLY_BLOCKED != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nrese_owl::{Axiom, ClassExpr, ExprId, ObjProp, Ontology, normalise};
+
+    use super::super::depset::DepSetId;
+    use super::super::engine::{Engine, proof};
+    use super::super::program::Program;
+    use super::super::search::{End, Seed};
+    use super::super::{Config, engine::Lit};
+
+    /// Spec (JAIR 2009, Definition 9): a node is blocked by one with the same labels, however
+    /// many passes there were. Two individuals have a `p`-neighbour in `A` each, and the
+    /// first blocks the second until that one is in `B` too.
+    #[test]
+    fn a_changed_node_is_looked_at_in_every_pass() {
+        let mut o = Ontology::default();
+        let a = ExprId(o.classes.intern(ClassExpr::Class(1)));
+        let b = ExprId(o.classes.intern(ClassExpr::Class(2)));
+        let some = ExprId(o.classes.intern(ClassExpr::Some(ObjProp::Named(10), a)));
+        for (class, individual) in [(some, 100), (some, 101), (b, 102)] {
+            o.axioms.push(Axiom::ClassAssertion(class, individual));
+        }
+        o.sources.resize_with(o.axioms.len(), Vec::new);
+        let poll = &mut nrese_owl::Poll::unstopped();
+        let program = Program::compile_within(&o, &normalise(&o), poll).expect("never stops");
+        let mut engine = Engine::new(&program, &Config::default());
+        assert_eq!(engine.run(&Seed::none()), End::Model);
+        let nodes = engine.g.nodes.len() as u32;
+        let second = (0..nodes).find(|&n| engine.blocked(n)).expect("one is");
+        let label = engine.g.labels(engine.roots[2]).last();
+        let in_b = label.expect("it is in B").concept;
+
+        // The passes go on from the last a 32-bit count has, up to the node's own stamp.
+        let stamp = engine.blocking.queued[second as usize];
+        engine.blocking.pass = u32::MAX.into();
+        for _ in 0..stamp {
+            engine.update_blocking();
+        }
+        let more = Lit::Concept(in_b, second);
+        let done = engine.assert(more, DepSetId::EMPTY, proof::ASSERTED);
+        assert!(done.is_ok());
+        engine.update_blocking();
+        assert!(!engine.blocked(second), "its labels are its own now");
     }
 }

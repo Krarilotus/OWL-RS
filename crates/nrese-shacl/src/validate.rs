@@ -7,7 +7,7 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 
 use nrese_engine::{TermId, TermKind};
-use nrese_exec::{Budget, Reservation};
+use nrese_exec::{Budget, POLL_UNITS, Reservation};
 use nrese_rdf::{BlankNode, NamedNode, NamedOrBlankNode, Term, Triple};
 use nrese_sparql::value::{Value, compare, lang_matches};
 use nrese_sparql::{QueryEvaluationError, ReadView, Resources};
@@ -20,7 +20,11 @@ use crate::model::{
 };
 use crate::sparql;
 
+mod failures;
 mod nesting;
+
+use failures::{FailureKey, KeptFailures, failure_bytes, key_bytes, lock};
+pub(crate) use failures::{Failures, Matches, subtract};
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
@@ -177,14 +181,6 @@ fn path_bytes(path: &Path) -> usize {
     }
 }
 
-/// A validation's failures with their charge, which goes where they go: the report takes
-/// both, nothing is charged twice. The fields drop in this order: the strings are freed,
-/// then their charge returned.
-pub(crate) struct Failures {
-    pub(crate) list: Vec<String>,
-    pub(crate) held: Reservation,
-}
-
 /// What a validation keeps ([`Validator::into_failures`]): its results, its failures with
 /// their charge, and the results' charge (free the results, then drop it).
 pub(crate) type Kept = (Vec<RawResult>, Failures, Reservation);
@@ -221,42 +217,61 @@ impl TaskResults {
     }
 }
 
+/// What a full validation is for.
+#[derive(Clone, Copy)]
+pub(crate) enum Purpose {
+    /// It is the answer to who asked ([`Validator::taken`]).
+    Answer,
+    /// A change is judged by it: its results are compared with each other and with those of the
+    /// state before ([`Validator::comparing`]), its focus-node failures only where that state
+    /// has shapes (`failures_too`, [`Validator::keyed`]).
+    Change { failures_too: bool },
+}
+
 /// Validates the data in `data` against every targeted shape: the results, and the
 /// failures (SPARQL-based constraints that couldn't be evaluated), with their charge to
 /// `resources`' envelope. Focus nodes are validated in parallel; the results keep the
 /// sequential order. A stop of `resources` is the outcome instead
-/// ([`Validator::into_failures`]). `compares`: the results will be compared with another
-/// state's ([`Validator::comparing`]).
+/// ([`Validator::into_failures`]).
 pub(crate) fn validate_raw<V: ReadView + Sync>(
     view: &V,
     shapes: &Shapes,
     data: Selection,
     resources: &Resources,
-    compares: bool,
+    purpose: Purpose,
 ) -> Result<Kept, QueryEvaluationError> {
     resources.check()?;
     let mut validator = Validator::new(view, shapes, data, resources);
-    if compares {
-        validator = validator.comparing();
+    match purpose {
+        Purpose::Answer => validator.reports = true,
+        Purpose::Change { failures_too } => {
+            validator = validator.comparing();
+            if failures_too {
+                validator = validator.keyed();
+            }
+        }
     }
     let results = validate_every_focus(&validator, shapes);
     let (failures, held) = validator.into_failures()?;
     Ok((results, failures, held))
 }
 
-/// [`validate_raw`]'s results alone, with their charge, for a validation whose failures are
-/// thrown away (the state before a change, compared with the state after): its failures
-/// are neither kept nor charged, so they can't refuse it. Its terms are told stored or
-/// computed against `frontier`, the state after's dictionary ([`ResultTerm`]).
+/// [`validate_raw`]'s results, with their charge, for the state before a change, compared
+/// with the state after: its failures are not kept, so they can't refuse it; each focus-node
+/// one is matched in `matches` (the state after's), and none is made where there are none.
+/// Its terms are told stored or computed against `frontier`, the state after's dictionary
+/// ([`ResultTerm`]).
 pub(crate) fn validate_raw_results<'a, V: ReadView + Sync>(
     view: &'a V,
     shapes: &'a Shapes,
     data: Selection,
     resources: &'a Resources,
     frontier: &'a Frontier<'a>,
+    matches: Option<&'a Matches>,
 ) -> Result<(Vec<RawResult>, Reservation), QueryEvaluationError> {
     resources.check()?;
-    let validator = Validator::discarding_failures(view, shapes, data, resources)
+    let kept = matches.map_or(KeptFailures::None, KeptFailures::Matching);
+    let validator = Validator::build(view, shapes, data, resources, kept)
         .with_frontier(frontier)
         .comparing();
     let results = validate_every_focus(&validator, shapes);
@@ -396,7 +411,8 @@ pub(crate) struct Validator<'a, V: ReadView> {
     /// charge. From then on work returns without results, and the stop is the validation's
     /// outcome, whatever the work returned.
     stop: OnceLock<QueryEvaluationError>,
-    failures: std::sync::Mutex<Vec<String>>,
+    /// The failures' texts, and the focus-node ones' keys ([`Failures`]).
+    failures: std::sync::Mutex<(Vec<String>, Vec<FailureKey>)>,
     /// The charge, to the request's envelope, for the failures kept: made before each is
     /// kept; it goes with them ([`Failures`]). Declared after them: freed, then returned.
     held_failures: std::sync::Mutex<Reservation>,
@@ -405,18 +421,45 @@ pub(crate) struct Validator<'a, V: ReadView> {
     held_results: std::sync::Mutex<Reservation>,
     /// The budget the results are charged to (`held_results`' and the tasks').
     results_budget: Arc<Budget>,
-    /// Whether failures are kept: not where they are thrown away ([`validate_raw_results`]),
+    /// Which failures are kept: none where they are thrown away ([`validate_raw_results`]),
     /// so they are neither made nor charged there.
-    keep_failures: bool,
+    keep_failures: KeptFailures<'a>,
+    /// How many of the failures are graph-wide: those made as the validator is built.
+    graph_wide: usize,
     /// The view whose dictionary decides whether a term a query bound is stored or computed
     /// ([`ResultTerm`]); `None`: this validator's own.
     frontier: Option<&'a Frontier<'a>>,
     /// Whether its results are compared with another state's ([`Validator::comparing`]): only
     /// then do blank nodes a query bound need their comparison form.
     compares: bool,
+    /// Whether its report is the answer to who asked, not a commit gate's
+    /// ([`Validator::taken`]).
+    reports: bool,
     rdf_type: Option<TermId>,
     /// Each class the shapes name, with its subclasses (itself included).
     classes: HashMap<TermId, BTreeSet<TermId>>,
+    /// Whether each shape nests none: as a `sh:property` it is checked in place, without a
+    /// frame of the walk ([`nesting`]).
+    leaves: Vec<bool>,
+    /// Whether a shape has a SHACL-SPARQL constraint ([`Shapes::uses_sparql`]).
+    queries: bool,
+}
+
+/// The focus nodes of a task, at least.
+const TASK_NODES: usize = 32;
+
+/// How `len` focus nodes are cut into tasks, and task `i`'s part: halved as long as each half
+/// keeps its least ([`TASK_NODES`]), as a parallel iterator halves them.
+fn cut(len: usize) -> (usize, impl Fn(usize) -> std::ops::Range<usize>) {
+    let tasks = 1_usize << (len / TASK_NODES).max(1).ilog2();
+    let begin = move |i: usize| i * (len / tasks) + i.min(len % tasks);
+    (tasks, move |i| begin(i)..begin(i + 1))
+}
+
+thread_local! {
+    /// Whether focus nodes whose shapes ask queries are being validated on this thread
+    /// ([`Validator::validate_all`]).
+    static VALIDATES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A frontier view's lookup ([`ResultTerm`]): the id of a term it knows.
@@ -458,7 +501,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
         data: Selection,
         resources: &'a Resources,
     ) -> Self {
-        Self::build(view, shapes, data, resources, true)
+        Self::build(view, shapes, data, resources, KeptFailures::All)
     }
 
     /// A validator whose failures are thrown away: none is made or charged.
@@ -468,7 +511,25 @@ impl<'a, V: ReadView> Validator<'a, V> {
         data: Selection,
         resources: &'a Resources,
     ) -> Self {
-        Self::build(view, shapes, data, resources, false)
+        Self::build(view, shapes, data, resources, KeptFailures::None)
+    }
+
+    /// A validator of the state before a change whose focus-node failures are matched in
+    /// `matches`, the state after's, and not kept ([`validate_raw_results`]).
+    pub(crate) fn matching(
+        view: &'a V,
+        shapes: &'a Shapes,
+        data: Selection,
+        resources: &'a Resources,
+        matches: &'a Matches,
+    ) -> Self {
+        Self::build(
+            view,
+            shapes,
+            data,
+            resources,
+            KeptFailures::Matching(matches),
+        )
     }
 
     fn build(
@@ -476,7 +537,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
         shapes: &'a Shapes,
         data: Selection,
         resources: &'a Resources,
-        keep_failures: bool,
+        keep_failures: KeptFailures<'a>,
     ) -> Self {
         let graph = GraphView::new(view, data);
         let results_budget = Arc::new(resources.memory.part());
@@ -493,9 +554,20 @@ impl<'a, V: ReadView> Validator<'a, V> {
             held_results: std::sync::Mutex::new(Reservation::new(Arc::clone(&results_budget))),
             results_budget,
             keep_failures,
+            graph_wide: 0,
             frontier: None,
             compares: false,
+            reports: false,
             classes: HashMap::new(),
+            leaves: (shapes.shapes.iter())
+                .map(|shape| {
+                    !shape
+                        .constraints
+                        .iter()
+                        .any(|c| matches!(c, Constraint::Nested(_)))
+                })
+                .collect(),
+            queries: shapes.uses_sparql(),
         };
         let sub_class_of = graph.iri(RDFS_SUB_CLASS_OF);
         for shape in &shapes.shapes {
@@ -519,7 +591,10 @@ impl<'a, V: ReadView> Validator<'a, V> {
         }
         // The shapes graph's `sh:entailment` values are failures of every validation (SHACL
         // §1.5: no entailment regime is supported), the first ones, charged as the others are.
-        if validator.keep_failures {
+        if matches!(
+            validator.keep_failures,
+            KeptFailures::All | KeptFailures::Keyed
+        ) {
             for &regime in &shapes.entailments {
                 let regime = graph
                     .decode(regime)
@@ -531,13 +606,12 @@ impl<'a, V: ReadView> Validator<'a, V> {
                 if charge_to(
                     &validator.held_failures,
                     &validator.stop,
-                    2 * std::mem::size_of::<String>() + failure.len(),
+                    failure_bytes(&failure),
                 ) {
-                    validator
-                        .failures
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(failure);
+                    let failures = validator.failures.get_mut();
+                    let failures = failures.unwrap_or_else(std::sync::PoisonError::into_inner);
+                    failures.0.push(failure);
+                    validator.graph_wide = failures.0.len();
                 }
             }
         }
@@ -560,6 +634,15 @@ impl<'a, V: ReadView> Validator<'a, V> {
     /// [`validate_shapes_change`]: crate::validate_shapes_change
     pub(crate) fn comparing(mut self) -> Self {
         self.compares = true;
+        self
+    }
+
+    /// The validator, keeping each focus-node failure's key beside its text, charged with it,
+    /// for a comparison with another state's failures ([`Matches`]); without it none is made.
+    pub(crate) fn keyed(mut self) -> Self {
+        if matches!(self.keep_failures, KeptFailures::All) {
+            self.keep_failures = KeptFailures::Keyed;
+        }
         self
     }
 
@@ -676,7 +759,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
         if let Some(stop) = self.stop.into_inner() {
             return Err(stop);
         }
-        let list = self
+        let (list, keys) = self
             .failures
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -688,7 +771,28 @@ impl<'a, V: ReadView> Validator<'a, V> {
             .held_results
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok((Failures { list, held }, results))
+        let graph_wide = self.graph_wide;
+        Ok((
+            Failures {
+                list,
+                keys,
+                held,
+                graph_wide,
+            },
+            results,
+        ))
+    }
+
+    /// How many focus-node failures it has made.
+    pub(crate) fn focus_failures(&self) -> usize {
+        lock(&self.failures).1.len()
+    }
+
+    /// Indexes its focus-node failures' keys in `matches` ([`Matches::index`]), which holds
+    /// them from then on; they keep their charge, which [`subtract`] returns.
+    pub(crate) fn index_failures(&self, matches: &Matches) -> Result<(), QueryEvaluationError> {
+        let keys = std::mem::take(&mut lock(&self.failures).1);
+        matches.index(keys, self.resources)
     }
 
     /// Whether a stop was met: the results made are then dropped before the validator (and
@@ -763,27 +867,47 @@ impl<'a, V: ReadView> Validator<'a, V> {
     /// The results of validating each `(shape, focus node)` of `work`, in that order: in
     /// parallel, a few dozen nodes per task. Each task reuses its walk and charges results
     /// to its own reservation, taken over by the validation's when it ends
-    /// ([`Validator::adopt`]).
+    /// ([`Validator::adopt`]). The fold hands its value on at every node: boxed, that is a
+    /// pointer, not the walk's few hundred bytes.
+    ///
+    /// Where shapes ask queries, one task at a time stands on a thread ([`nrese_exec::aside`]):
+    /// a query waits for parallel loops of its own, and its thread would start other nodes'
+    /// queries on top of it. A validation that an embedding program starts as a job of its own
+    /// pool can come to such a thread whole; it runs there, on top.
     pub(crate) fn validate_all(&self, work: &[(ShapeRef, TermId)]) -> Vec<RawResult>
     where
         V: Sync,
     {
         use rayon::prelude::*;
+        if self.queries {
+            let (tasks, part) = cut(work.len());
+            let stopped = || self.stopped();
+            let parts = nrese_exec::aside::run(tasks, &VALIDATES, stopped, |i| {
+                let mut results = TaskResults::new(&self.results_budget);
+                let mut walk = nesting::Walk::new(&self.results_budget);
+                for &(shape, focus) in &work[part(i)] {
+                    self.validate_node(shape, focus, &mut results, &mut walk);
+                }
+                self.adopt(results)
+            });
+            return parts.into_iter().flatten().collect();
+        }
         work.par_iter()
-            .with_min_len(32)
+            .with_min_len(TASK_NODES)
             .fold(
                 || {
-                    (
+                    Box::new((
                         TaskResults::new(&self.results_budget),
                         nesting::Walk::new(&self.results_budget),
-                    )
+                    ))
                 },
-                |(mut task, mut walk), &(shape, focus)| {
-                    self.validate_node(shape, focus, &mut task, &mut walk);
-                    (task, walk)
+                |mut task, &(shape, focus)| {
+                    let (results, walk) = &mut *task;
+                    self.validate_node(shape, focus, results, walk);
+                    task
                 },
             )
-            .map(|(task, _)| self.adopt(task))
+            .map(|task| self.adopt(task.0))
             .flat_map_iter(|list| list)
             .collect()
     }
@@ -828,11 +952,14 @@ impl<'a, V: ReadView> Validator<'a, V> {
     }
 
     /// Results at a source shape and focus, sorted for membership checks. In acyclic
-    /// shapes the validation at this pair is independent of its callers.
+    /// shapes the validation at this pair is independent of its callers. One task alone on its
+    /// thread, as [`Self::validate_all`]'s are.
     pub(crate) fn results_at(&self, shape: ShapeRef, focus: TermId) -> TaskResults {
         let mut task = TaskResults::new(&self.results_budget);
         let mut walk = nesting::Walk::new(&self.results_budget);
-        self.validate_node(shape, focus, &mut task, &mut walk);
+        nrese_exec::aside::alone(&VALIDATES, || {
+            self.validate_node(shape, focus, &mut task, &mut walk);
+        });
         task.list.sort_unstable();
         task
     }
@@ -876,7 +1003,12 @@ impl<'a, V: ReadView> Validator<'a, V> {
         }
     }
 
-    fn has_datatype(&self, node: TermId, datatype: &str) -> bool {
+    fn has_datatype(
+        &self,
+        node: TermId,
+        datatype: &str,
+        of_the_map: Option<nrese_xsd::owl::Datatype>,
+    ) -> bool {
         if !node.kind().is_literal() {
             return false;
         }
@@ -887,7 +1019,8 @@ impl<'a, V: ReadView> Validator<'a, V> {
                 } else {
                     literal.datatype().as_str()
                 };
-                actual == datatype && well_formed(datatype, literal.value(), literal.language())
+                actual == datatype
+                    && well_formed(datatype, of_the_map, literal.value(), literal.language())
             }
             _ => false,
         }
@@ -915,8 +1048,10 @@ impl<'a, V: ReadView> Validator<'a, V> {
             Constraint::Class(class) => {
                 each(Component::Class, &mut |v| self.is_instance(v, *class));
             }
-            Constraint::Datatype(datatype) => {
-                each(Component::Datatype, &mut |v| self.has_datatype(v, datatype));
+            Constraint::Datatype(datatype, of_the_map) => {
+                each(Component::Datatype, &mut |v| {
+                    self.has_datatype(v, datatype, *of_the_map)
+                });
             }
             Constraint::NodeKind(kind) => each(Component::NodeKind, &mut |v| {
                 let (iri, blank) = (v.kind() == TermKind::Iri, v.kind() == TermKind::BlankNode);
@@ -968,7 +1103,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
                     .is_some_and(|s| s.chars().count() as u64 <= *max)
             }),
             Constraint::Pattern(regex) => each(Component::Pattern, &mut |v| {
-                self.string(v).is_some_and(|s| regex.is_match(&s))
+                self.stopped() || self.string(v).is_some_and(|s| regex.is_match(&s))
             }),
             Constraint::LanguageIn(ranges) => each(Component::LanguageIn, &mut |v| {
                 self.language(v)
@@ -1013,9 +1148,14 @@ impl<'a, V: ReadView> Validator<'a, V> {
                     .into_iter()
                     .map(|other| self.value(other))
                     .collect();
+                let mut pairs = 0_u64;
                 for &value in values {
                     let left = self.value(value);
                     for right in &others {
+                        if pairs.is_multiple_of(u64::from(POLL_UNITS)) && self.stopped() {
+                            return;
+                        }
+                        pairs += 1;
                         let order = left
                             .as_ref()
                             .zip(right.as_ref())
@@ -1077,6 +1217,20 @@ impl<'a, V: ReadView> Validator<'a, V> {
         }
     }
 
+    /// `problem` as this validation takes it. A pattern past the size limit stops one that
+    /// answers with a report: it has no verdict to give. A commit gate decides on failures
+    /// too: there it is a failure of its constraint.
+    fn taken(&self, problem: sparql::Problem) -> sparql::Problem {
+        match problem {
+            sparql::Problem::Stopped(refused @ QueryEvaluationError::Pattern(_))
+                if !self.reports =>
+            {
+                sparql::Problem::Failed(refused.to_string())
+            }
+            problem => problem,
+        }
+    }
+
     /// A SHACL-SPARQL check for `focus` ([`sparql`]): its results, or a failure, or the
     /// validation's stop.
     fn sparql(
@@ -1100,27 +1254,59 @@ impl<'a, V: ReadView> Validator<'a, V> {
             source: check.source,
             messages,
         };
-        let failure = |problem: &str| {
-            // Where failures are thrown away, none is made.
-            if !self.keep_failures {
-                return;
-            }
+        let failure = |problem: &str, parameters: &[(nrese_rdf::Variable, TermId)]| {
+            // Charged before its parameters are collected. A stop while they are sorted is the
+            // validation's.
+            let key = || {
+                let bytes = key_bytes(parameters.len());
+                if !charge_to(&self.held_failures, &self.stop, bytes) {
+                    return None;
+                }
+                match check.constraint(parameters, self.resources) {
+                    Ok(parameters) => Some(FailureKey {
+                        shape: shape.node,
+                        focus,
+                        source: check.source,
+                        component: check.component,
+                        parameters,
+                    }),
+                    Err(stop) => {
+                        let _ = self.stop.set(stop);
+                        None
+                    }
+                }
+            };
+            let key = match self.keep_failures {
+                // Where failures are thrown away, none is made.
+                KeptFailures::None => return,
+                // The state before's is matched by its key, its text never made.
+                KeptFailures::Matching(matches) => {
+                    if matches.indexed()
+                        && let Some(key) = key()
+                    {
+                        matches.matched(&key);
+                        drop(key);
+                        lock(&self.held_failures).release(key_bytes(parameters.len()));
+                    }
+                    return;
+                }
+                KeptFailures::All => None,
+                KeptFailures::Keyed => match key() {
+                    Some(key) => Some(key),
+                    None => return,
+                },
+            };
             let at = self
                 .graph
                 .decode(focus)
                 .map_or_else(String::new, |term| term.to_string());
             let failure = format!("a SPARQL constraint at focus node {at}: {problem}");
-            // Charged first (twice its slot, for the vector's growth), to the failures' own
-            // charge, which the report takes over with them.
-            if charge_to(
-                &self.held_failures,
-                &self.stop,
-                2 * std::mem::size_of::<String>() + failure.len(),
-            ) {
-                self.failures
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(failure);
+            // Charged first, to the failures' own charge, which the report takes over with
+            // them.
+            if charge_to(&self.held_failures, &self.stop, failure_bytes(&failure)) {
+                let mut failures = lock(&self.failures);
+                failures.0.push(failure);
+                failures.1.extend(key);
             }
         };
         // Each combination of the parameters' values is a constraint of its own (SHACL §6.2),
@@ -1129,6 +1315,8 @@ impl<'a, V: ReadView> Validator<'a, V> {
             if self.stopped() {
                 return ControlFlow::Break(());
             }
+            #[cfg(test)]
+            let _query = tests::Query::starts();
             let outcome = sparql::run(
                 view,
                 data,
@@ -1140,12 +1328,12 @@ impl<'a, V: ReadView> Validator<'a, V> {
                 self.shapes.graph,
                 self.resources,
             );
-            match outcome {
+            match outcome.map_err(|problem| self.taken(problem)) {
                 Err(sparql::Problem::Stopped(stop)) => {
                     let _ = self.stop.set(stop);
                     return ControlFlow::Break(());
                 }
-                Err(sparql::Problem::Failed(error)) => failure(&error),
+                Err(sparql::Problem::Failed(error)) => failure(&error, parameters),
                 Ok(sparql::Outcome::Failed(failed)) => {
                     // An ASK validator's solution is `$this` and `$value` (SHACL §6.3).
                     for value in failed {
@@ -1181,7 +1369,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
                         if self.stopped() {
                             return ControlFlow::Break(());
                         }
-                        let solution = match solution.map_err(sparql::Problem::from) {
+                        let solution = match solution.map_err(|error| self.taken(error.into())) {
                             Ok(solution) => solution,
                             Err(sparql::Problem::Stopped(stop)) => {
                                 let _ = self.stop.set(stop);
@@ -1189,7 +1377,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
                             }
                             Err(sparql::Problem::Failed(error)) => {
                                 results.truncate(start);
-                                failure(&error);
+                                failure(&error, parameters);
                                 break;
                             }
                         };
@@ -1197,7 +1385,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
                         // `?failure` row's are dropped unread.
                         let found = sparql::found(solution, check);
                         if found.failure {
-                            failure("the query reported ?failure");
+                            failure("the query reported ?failure", parameters);
                             continue;
                         }
                         // The bound value and path are the result's (SHACL §5.3.2), stored or

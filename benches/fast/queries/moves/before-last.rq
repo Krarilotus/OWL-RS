@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT (COUNT(?p) AS ?n) WHERE { ?p e:at ?stage . ?stage e:next ?last FILTER NOT EXISTS { ?last e:next ?later } }

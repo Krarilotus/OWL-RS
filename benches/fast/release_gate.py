@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import fnmatch
+import functools
 import hashlib
 import json
 import math
@@ -45,7 +46,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "benches" / "suite"))
 from suitekit import cases as cases_registry  # noqa: E402
-from suitekit import driver, gatestats, manifest  # noqa: E402
+from suitekit import driver, gatestats, manifest, paired  # noqa: E402
 from suitekit.compare import counter_changes  # noqa: E402
 from suitekit import hosts as hosts_registry  # noqa: E402
 from suitekit.hosts import run_identity  # noqa: E402
@@ -335,7 +336,8 @@ def evidence(passes: list[dict], case: str) -> dict:
            "samples": [], "blocks": [], "layouts": [],
            "process": [], "estimator": set(), "lifetime": [], "anon_kernel": [], "live": [], "kinds": set(),
            "phases": [], "cgroup": [], "qps": [],
-           "client_peaks": [], "cache_peaks": [], "rows": [], "counters": {}, "batched": {}}
+           "client_peaks": [], "cache_peaks": [], "counters": {}, "batched": {},
+           "digits": set(), "taxonomies": set(), "counts": {}, "judged": []}
     for p in passes:
         if case not in (p["report"].get("planned_cases") or [case]):
             continue  # a later block's pass, without this case (its noise needs no more)
@@ -347,9 +349,8 @@ def evidence(passes: list[dict], case: str) -> dict:
             out["expected"].append("ok")
             out["declared"].append(False)
             for key in ("samples", "process", "lifetime", "anon_kernel", "live", "phases", "cgroup", "qps",
-                        "client_peaks", "cache_peaks", "rows"):
-                out[key].append({} if key in ("samples", "process", "phases", "qps", "client_peaks", "cache_peaks",
-                                              "rows") else None)
+                        "client_peaks", "cache_peaks"):
+                out[key].append({} if key in ("samples", "process", "phases", "qps", "client_peaks", "cache_peaks") else None)
             continue
         observations = record.get("observations") or []
         out["status"].append(record.get("status"))
@@ -372,6 +373,7 @@ def evidence(passes: list[dict], case: str) -> dict:
                          for c in items if c.get("ok") is False and
                          f"{c.get('path')}: expected {c.get('expected')}, got {c.get('got')}" not in out[key]]
         out["unchecked"] += sum(c.get("ok") is None for c in checks + routes)
+        out["judged"].append(any(c.get("ok") is True for c in checks))
         out["notes"] += [n for n in record.get("notes", []) if n not in out["notes"]]
         out["estimator"] |= {o.get("estimator", "samples") for o in observations} or {"samples"}
         # A sample the perf lab didn't report is null (fast.py asks each run for the series the case
@@ -414,15 +416,18 @@ def evidence(passes: list[dict], case: str) -> dict:
         out["client_peaks"].append(clients)
         out["cache_peaks"].append({mode: [v for v in values if v] for mode, values in
                                    (record.get("cache_peaks") or {}).items()})
-        rows = {}
         for o in observations:
-            rows.update({q: n for q, n in (o.get("rows") or {}).items() if n is not None})
+            out["digits"] |= {process.get("time_digits") for process in o.get("processes") or [o]}
+            out["taxonomies"] |= set(o.get("taxonomies") or [])
+            # Every process's count of a query's rows, by sweep entry (an entry may change the answer).
+            for q, n in (o.get("rows") or {}).items():
+                if n is not None:
+                    out["counts"].setdefault((q, (o.get("identity") or {}).get("sweep", 0)), set()).add(n)
             # A series batched in every observation: its smallest batch (perf_lab --batch).
             for q, k in (o.get("batched") or {}).items():
                 out["batched"][q] = min(out["batched"].get(q, k), k)
         for q in [q for q in out["batched"] if not all(q in (o.get("batched") or {}) for o in observations)]:
             del out["batched"][q]
-        out["rows"].append(rows)
         for path, value in (record.get("counters") or {}).items():
             out["counters"].setdefault(path, []).append(value)
     return out
@@ -482,17 +487,44 @@ def per_pass(values: list, key: str | None = None) -> list[list[float]]:
 def quantum(sides: list[list[list[float]]]) -> float:
     """The coarsest step every value of a series is a whole multiple of (1, 0.1, 0.01 ms; else
     0): a tool that reports milliseconds to one decimal (the EL classifier's phases), or a time
-    derived from seconds to three (an older perf lab's open_s), moves in such steps."""
-    values = [v for side in sides for vs in side for v in vs]
+    derived from seconds to three (an older perf lab's open_s), moves in such steps. A reading of 0 is a
+    whole multiple of every step, so it shows none, and fewer than four others may be whole by chance."""
+    values = [v for side in sides for vs in side for v in vs if v]
     for q in (1.0, 0.1, 0.01):
-        if values and all(abs(v / q - round(v / q)) < 1e-6 for v in values):
+        if len(values) >= 4 and all(abs(v / q - round(v / q)) < 1e-6 for v in values):
             return q
     return 0.0
 
 
-def compare_case(cand: dict, base: dict, side: str, checked_queries: set[str], floor: dict | None = None) -> dict:
-    """The candidate's case against one baseline's, dimension by dimension, by blocks; `floor`:
-    the case's A-A' noise floor on this host, per dimension (read_floor()). `not_compared`: each
+def printed_step(entry: dict, key: str, series: str, e: dict) -> float:
+    """What one side's times of a series move in, in ms: what its tool says it prints, or is known to (paired.step_of(),
+    by the case's catalogue entry). A perf lab that says nothing may be an older, coarser one: then what its readings
+    show too (quantum())."""
+    digits = next(iter(e["digits"])) if len(e["digits"]) == 1 else None
+    unit = paired.step_of(entry, f"time/{series}", digits, series in e["batched"], 0).unit
+    known = digits is not None or entry.get("tool", "perf_lab") != "perf_lab"
+    return unit if known else max(unit, quantum([per_pass(e[key], series)]))
+
+
+def differing_rows(cand: dict, base: dict, side: str) -> dict[str, str]:
+    """The queries two sides answered with different numbers of rows in any process, and what each counted: times of
+    different work."""
+    out = {}
+    for q, entry in sorted(set(cand["counts"]) & set(base["counts"])):
+        here, there = (sorted(e["counts"][(q, entry)]) for e in (cand, base))
+        if here != there:
+            out[q] = f"{q}: rows {here} here, {there} on {side}"
+    return out
+
+
+NO_READING = "reports none (unsupported by this baseline)"
+
+
+def compare_case(cand: dict, base: dict, side: str, checked_queries: set[str], floor: dict | None = None,
+                 entry: dict | None = None, names: frozenset[str] = frozenset()) -> dict:
+    """The candidate's case against one baseline's (NAMES: cases.entry_names()), dimension by dimension, by blocks; `floor`:
+    the case's A-A' noise floor on this host, per dimension (read_floor()); `entry`: its catalogue
+    entry, which says what its tool prints (printed_step()). `not_compared`: each
     dimension deliberately not tested, with its reason (one this baseline doesn't support, or one
     whose loss of evidence blocks); gate() holds every other untested hypothesis an error."""
     import fast
@@ -513,14 +545,8 @@ def compare_case(cand: dict, base: dict, side: str, checked_queries: set[str], f
     if base["failed_routes"]:
         row["notes"].append(f"{side} is off the route the harness asserts ({base['failed_routes'][0]}); "
                             "its answers are right, its time compared")
-    differ = sorted(q for q in set(cand["rows"][0] if cand["rows"] else {}) &
-                    set(base["rows"][0] if base["rows"] else {})
-                    if {r.get(q) for r in cand["rows"]} != {r.get(q) for r in base["rows"]})
-    excluded = set()
-    for q in differ:
-        text = (f"{q}: rows {sorted({r.get(q) for r in cand['rows']})} here, "
-                f"{sorted({r.get(q) for r in base['rows']})} on {side}")
-        excluded.add(q)
+    excluded = differing_rows(cand, base, side)
+    for q, text in excluded.items():
         if q in checked_queries:
             row["notes"].append(f"{text}: the candidate's match its pinned answer; {side}'s time not compared")
             row["not_compared"][f"time/{q}"] = f"answers differ from {side}'s; the candidate's match the pinned ones"
@@ -542,7 +568,7 @@ def compare_case(cand: dict, base: dict, side: str, checked_queries: set[str], f
     for s in series:
         if s in excluded:
             continue
-        if why := fast.ready_not_compared(f"time/{s}", side):
+        if why := fast.ready_not_compared(f"time/{s}", side, names):
             row["notes"].append(f"time/{s}: {why}")
             row["not_compared"][f"time/{s}"] = why
             continue
@@ -557,7 +583,8 @@ def compare_case(cand: dict, base: dict, side: str, checked_queries: set[str], f
             row["not_compared"][f"time/{s}"] = f"not on every pass of {side} (unsupported by this baseline)"
             continue
         k = min(cand["batched"].get(s, 1), base["batched"].get(s, 1))
-        step = max(COUNTER_STEP["ms"] / k, quantum([per_pass(base[key], s), per_pass(cand[key], s)]))
+        # The coarser side's step: a finer print on one side leaves the other's readings as coarse as they were.
+        step = max(COUNTER_STEP["ms"] / k, *(printed_step(entry or {}, key, s, e) for e in (base, cand)))
         judge_key(f"time/{s}", key, "ms", sub=s, step=step)
     if not series:
         row["blocks"].append("no timing evidence")
@@ -572,7 +599,7 @@ def compare_case(cand: dict, base: dict, side: str, checked_queries: set[str], f
         on_base = [v is not None for v in base[field]]
         on_cand = [v is not None for v in cand[field]]
         if not any(on_base):
-            row["not_compared"][name] = f"{side} reports none (unsupported by this baseline)"
+            row["not_compared"][name] = f"{side} {NO_READING}"
             if any(on_cand):
                 row["notes"].append(f"{name}: {side} reports none, not compared")
         elif not all(on_cand):
@@ -668,7 +695,7 @@ def block_contrasts(base: list[list[float]], base_blocks: list, new: list[list[f
 
 
 # The counters' own resolution (research round 8: not a tolerance; a difference within it the test
-# doesn't reject is `unresolved`, never neutral): times to the reported step (quantum(), batches
+# doesn't reject is `unresolved`, never neutral): times to the printed step (printed_step(), batches
 # dividing it), peaks in bytes where reported, else whole MiB.
 COUNTER_STEP = {"ms": 0.001, "MiB": 1.0, "bytes": 1.0, "qps": 0.0}
 # `verdict`'s exit when nothing else blocks and a timed row is neither confirmed nor bounded (verdict()): no pass.
@@ -747,12 +774,15 @@ def hypothesis(side: str, case: str, dimension_: str) -> str:
 DL_TOOL_PHASES = cases_registry.TOOL_PHASES
 
 
-def family_of(catalog: list[dict], cases: list[str], baselines: tuple[str, ...] = ("base", "main")) -> list[str]:
+def family_of(catalog: list[dict], cases: list[str], baselines: dict[str, str] | None = None,
+              releases: dict[str, str] | None = None) -> list[str]:
     """The comparison family, declared before any result (research round 8): every planned
-    case's series and gated metrics, against each baseline. A case with a declared outcome is
+    case's series and gated metrics, against each baseline (name: revision; default BASE and MAIN; RELEASES: the
+    release each is, where it is one). A case with a declared outcome is
     checked, not timed: it adds none; nor does a baseline the case declares `absent` (its product
     lacks the capability: named in the verdict, never compared)."""
     import fast
+    names = names_of({"base": BASE, "main": MAIN} if baselines is None else baselines, releases or {})
     manifest_ = fast.case_manifest(catalog)
     by = {c["name"]: c for c in catalog}
     out = []
@@ -773,20 +803,60 @@ def family_of(catalog: list[dict], cases: list[str], baselines: tuple[str, ...] 
         # --count-allocations alone counts calls and bytes, as the baselines' perf labs do.
         if "--count-live" in case.get("args", []):
             dims.append("memory/live")
-        out += [hypothesis(side, name, d) for side in baselines if side not in case.get("absent", {}) for d in dims
-                if not fast.ready_not_compared(d, side)]
+        out += [hypothesis(side, name, d) for side in names if lacks(case, names[side]) is None for d in dims
+                if not fast.ready_not_compared(d, side, names[side])]
     return out
 
 
-def declared_absent(catalog: list[dict], policy: "Policy") -> dict[tuple[str, str], str]:
+def names_of(baselines: dict[str, str], releases: dict[str, str]) -> dict[str, frozenset[str]]:
+    """Each baseline (name: revision; RELEASES: its release) by the names entries call it (cases.entry_names())."""
+    return {s: cases_registry.entry_names(rev, releases.get(s)) for s, rev in baselines.items()}
+
+
+def lacks(case: dict, names: frozenset[str]) -> str | None:
+    """The capability the catalogue says the baseline of these NAMES lacks for the case, if it does."""
+    return next((what for name, what in (case.get("absent") or {}).items() if name in names), None)
+
+
+def stated_releases(env: dict = os.environ) -> dict[str, str]:
+    """The release each baseline is (GATE_RELEASES, `base=v1.5.1,main=v1.5.0`), as the job's planner found it by its tree
+    (release_names()); the verdict checks it again. None in a paired look: its two trees must count alike."""
+    found = pairs([x for x in env.get("GATE_RELEASES", "").split(",") if x and not env.get("GATE_PAIRED")], "GATE_RELEASES")
+    if bad := [f"{s}={r}" for s, r in found.items() if s == "cand" or r not in cases_registry.RELEASES]:
+        raise SystemExit(f"GATE_RELEASES: {', '.join(bad)}: a baseline and one of {', '.join(cases_registry.RELEASES)}")
+    return found
+
+
+def release_names(tree_of: Callable[[str], str | None], sides: dict[str, str]) -> dict[str, str]:
+    """The release each side is, by its revision's tree; a side whose commit isn't here, or no release's, has none."""
+    by_tree = {tree: name for name, tree in cases_registry.RELEASES.items()}
+    return {s: by_tree[tree] for s, rev in sides.items() if (tree := tree_of(rev)) in by_tree}
+
+
+def telling(reports: list[dict]) -> set[str]:
+    """The baselines that only tell, in every one of REPORTS: a report from before the roles names none, so both decide."""
+    return set.intersection(*(set(r.get("tells") or []) for r in reports)) if reports else set()
+
+
+def role_errors(reports: list[dict]) -> list[str]:
+    """Why the roles REPORTS were read with don't hold: two of them disagree, or RELEASES gives others now."""
+    seen = {json.dumps([{s: (r.get("baselines") or {}).get(s) for s in r.get("releases") or {}}, r.get("releases") or {},
+                        r.get("tells") or []], sort_keys=True) for r in reports}
+    return ([f"the reports name different releases, or roles: {' | '.join(sorted(seen))}"] if len(seen) > 1 else []) + [
+        f"{', '.join(r['tells'])} only told in a report, but decides by its release" for r in reports
+        if r.get("tells") and not set(r["tells"]) <= set(cases_registry.only_tell(r.get("releases") or {}))]
+
+
+def declared_absent(catalog: list[dict], policy: "Policy", baselines: dict[str, str],
+                    releases: dict[str, str] | None = None) -> dict[tuple[str, str], str]:
     """Each (case, baseline) a timed block doesn't run, and why: the case's catalogue entry says the
-    baseline's product lacks the capability, or the owner's [[absence]] entry names it."""
+    baseline's product lacks the capability, or the owner's [[absence]] entry names it (names_of())."""
     out = {}
     for case in catalog:
-        for side in ("base", "main"):
-            if side in case.get("absent", {}):
-                out[(case["name"], side)] = f"{side} has no {case['absent'][side]}"
-            elif e := absence_of(policy, side, case["name"]):
+        for side, names in names_of(baselines, releases or {}).items():
+            if what := lacks(case, names):
+                out[(case["name"], side)] = f"{side} has no {what}"
+            elif e := absence_of(policy, names, case["name"]):
                 out[(case["name"], side)] = f"absent by the owner's decision: {e['reason']}"
     return out
 
@@ -810,10 +880,12 @@ def decide(parts: list[list[dict]]) -> dict:
     round 3 could still get rejected, whether or not round 1 flagged it: a loss first seen while
     confirming another is confirmed too, not dropped); `undecided`: every other row compared and not
     rejected. This gate bounds no loss, so none of them is shown to be no loss: a timed part with
-    one is undecided, never passed (the owner's bar: no word says "no loss" without a bound)."""
+    one is undecided, never passed (the owner's bar: no word says "no loss" without a bound). A baseline that only
+    tells (telling()) has no hypothesis here."""
     family, rounds_p, where, untested, resolution = [], {}, {}, {}, {}
+    tells = telling([r for rounds in parts for r in rounds])
     for rounds in parts:
-        declared = rounds[0].get("family") or list(rounds[0].get("pvalues", {}))
+        declared = [h for h in rounds[0].get("family") or list(rounds[0].get("pvalues", {})) if h.split("|", 1)[0] not in tells]
         family += [h for h in declared if h not in where]
         for h in declared:
             where[h] = rounds
@@ -923,7 +995,7 @@ KEY_SHAPES = {
                  and bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(v))), "a date (YYYY-MM-DD)"),
     "case": (is_name, "a name"), "dimension": (is_name, "a name"), "outcome": (is_name, "a name"),
     "port": (is_name, "a text"), "pattern": (is_name, "a pattern"),
-    "against": (is_baseline, "a baseline (base, main)"), "side": (is_baseline, "a baseline (base, main)"),
+    "against": (is_baseline, "a baseline (base, main) or a release"), "side": (is_baseline, "a baseline (base, main) or a release"),
     "cases": (lambda v: isinstance(v, list) and bool(v) and all(map(is_name, v)), "a list of case names"),
     "max_ratio": (lambda v: number(v) and v > 1, "a finite number above 1"),
     "max": (lambda v: number(v) and v > 0, "a finite number above 0"),
@@ -1056,10 +1128,15 @@ def reading(r) -> str:
     return "no reading in the report"
 
 
-def known_note(policy: Policy, side: str, case: str, dimension_: str, r: dict | None) -> str:
+def speaks_of(e: dict, names: frozenset[str]) -> bool:
+    """Whether an entry's `against` is the baseline of these NAMES; without one it speaks of both old builds, no release."""
+    return bool({e["against"]} & names if "against" in e else names & set(cases_registry.ENTRY_BUILDS))
+
+
+def known_note(policy: Policy, names: frozenset[str], case: str, dimension_: str, r: dict | None) -> str:
     """Beside a flag: this run's reading (R, reading()) and the one the approver accepted for the row;
     '' for a row no accepted entry names."""
-    k = next((k for k in policy.accepted if (k["against"], k["case"], k["dimension"]) == (side, case, dimension_)), None)
+    k = next((k for k in policy.accepted if speaks_of(k, names) and (k["case"], k["dimension"]) == (case, dimension_)), None)
     if k is None:
         return ""
     now = f"; now {reading(r)}"
@@ -1068,25 +1145,26 @@ def known_note(policy: Policy, side: str, case: str, dimension_: str, r: dict | 
             f"(approved {k['approved']})")
 
 
-def emerged_accepted(policy: Policy, e: dict) -> dict | None:
+def emerged_accepted(policy: Policy, names: frozenset[str], e: dict) -> dict | None:
     """The owner's emerged entry covering this cost (its case, dimension and baseline, the
     candidate's median at most its `max`), if one does."""
     return next((t for t in policy.emerged if (t["case"], t["dimension"]) == (e["case"], e["dimension"])
-                 and t.get("against", e["side"]) == e["side"] and e["new"] is not None and e["new"] <= t["max"]),
+                 and speaks_of(t, names) and e["new"] is not None and e["new"] <= t["max"]),
                 None)
 
 
-def absence_of(policy: Policy, side: str, case: str) -> dict | None:
-    """The owner's absence entry naming this case (or a pattern matching it) on this baseline."""
-    return next((e for e in policy.absences if e["side"] == side and
+def absence_of(policy: Policy, names: frozenset[str], case: str) -> dict | None:
+    """The owner's absence entry naming this case (or a pattern matching it) on the baseline of these NAMES."""
+    return next((e for e in policy.absences if e["side"] in names and
                  (case in e.get("cases", []) or "pattern" in e and fnmatch.fnmatchcase(case, e["pattern"]))), None)
 
 
-def accepted(tradeoffs: list[dict], side: str, case: str, dimension_: str, r: dict, comparisons: dict) -> dict | None:
+def accepted(tradeoffs: list[dict], names: frozenset[str], side: str, case: str, dimension_: str, r: dict,
+             comparisons: dict) -> dict | None:
     """The approved trade-off covering this loss, if one does: its case, dimension and baseline,
     the loss's interval within its max_ratio, and its paying win there."""
     for t in tradeoffs:
-        if (t["case"], t["dimension"]) != (case, dimension_) or t.get("against", side) != side:
+        if (t["case"], t["dimension"]) != (case, dimension_) or not speaks_of(t, names):
             continue
         end = worse_end(r)
         if end is None or end > t["max_ratio"]:
@@ -1371,7 +1449,8 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
          catalog: list[dict] | None = None, elsewhere: dict | None = None,
          context: dict | None = None, family: list[str] | None = None, floor: dict | None = None,
          baseline_candidate: bool = False, timing_errors: list[str] | None = None,
-         *, require_valid_passes: bool = False, confirm_layout: bool = False) -> dict:
+         *, require_valid_passes: bool = False, confirm_layout: bool = False,
+         releases: dict[str, str] | None = None, chosen_rows: bool = False) -> dict:
     """One round of one timed part: the schedule and provenance checked, every comparison's
     blocks tested; each declared hypothesis's p-value (untested: 1). The decision over the family
     and the rounds is verdict()'s, which alone applies the owner's policy (load_policy()), read
@@ -1379,7 +1458,9 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
     `baseline_candidate`: an A-A' control's candidate is a baseline, with its own optimizer route.
     `confirm_layout`: a release gate's round (release-gate.sh report), whose confirmation rounds must
     have run the layout-2 builds (confirmation_layout_errors()); a landing timing's (mode C) and an
-    A-B-B-A's rounds run the plain build in every round, and don't ask it."""
+    A-B-B-A's rounds run the plain build in every round, and don't ask it. `releases`: the release each baseline is
+    (stated_releases()); one that only tells (cases.only_tell()) is timed, tested and shown as the others, and blocks nothing.
+    `chosen_rows`: the family leaves out rows of its cases by choice (an A-B-B-A's `dimensions`)."""
     not_run, elsewhere = dict(not_run or {}), dict(elsewhere or {})
     if candidate not in sides:
         raise ValueError(f"the candidate {candidate} is no declared side")
@@ -1392,10 +1473,14 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
         same = next((t for t in baselines[:k] if sides[t] == sides[s] and t not in aliases), None)
         if same is not None:
             aliases[s] = same
+    releases = dict(releases or {})
+    untimed = sorted(set(releases) - set(baselines))
+    tells = cases_registry.only_tell({s: r for s, r in releases.items() if s in baselines})
+    names = names_of({s: sides[s] for s in baselines}, releases)
     context = dict(context or {})
     ordered_passes = sorted(passes, key=lambda p: p["n"])
     summary = {"candidate": {"name": candidate, "revision": sides[candidate]},
-               "baselines": {s: sides[s] for s in baselines}, "harness": harness,
+               "baselines": {s: sides[s] for s in baselines}, "releases": releases, "tells": tells, "harness": harness,
                "policy": {"alpha": gatestats.ALPHA, "pair_weights": gatestats.PAIR_WEIGHTS,
                           "test": "one-sided t on log block contrasts, layouts the outer unit, the spread at "
                                   "least the host's A-A' floor; Holm over the family",
@@ -1404,6 +1489,7 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
                            "run": p["report"].get("run"), "layout": p["report"].get("layout")}
                           for p in ordered_passes],
                "diagnostic": diagnostic or min_blocks < CAMPAIGN_BLOCKS, "required": required,
+               "catalogue": {c["name"]: c.get("what", "") for c in catalog or []},
                "context": context, "flagged": [], "other_blocking": [], "pvalues": {}, "resolution": {}, "emerged": [],
                "not_run": not_run, "elsewhere": elsewhere, "errors": list(timing_errors or ()),
                "candidate_failures": {}, "known_issues": {}, "fixed": {}, "comparisons": {}, "blocking": []}
@@ -1411,6 +1497,11 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
         summary["errors"].append(f"required baselines missing: {', '.join(missing)}")
     if len(baselines) < 1:
         summary["errors"].append("no baseline")
+    if untimed:
+        summary["errors"].append(f"GATE_RELEASES names {', '.join(untimed)}: no baseline of this round")
+    summary["errors"] += [f"{p['path']}: {r['case']} was held to {r['held_to']}'s own count, and {p['side']} isn't that release"
+                          for p in passes for r in p["report"].get("records", [])
+                          if r.get("held_to") not in (None, releases.get(p["side"]))]
     status_only = {c["name"] for c in (catalog or []) if c.get("outcome", "ok") != "ok"}
     summary["aliases"] = aliases
     summary["sweep_orders"] = sweep_orders(ordered_passes, candidate, [b for b in baselines if b not in aliases])
@@ -1451,7 +1542,7 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
     by_side = {s: sorted([p for p in passes if p["side"] == s], key=lambda p: p["n"]) for s in sides}
     checks = {c["name"]: {path.split(".")[1] for path in c.get("check", {}) if path.startswith("q.")}
               for c in (catalog or [])}
-    absent = {c["name"]: c.get("absent", {}) for c in (catalog or [])}
+    entries = {c["name"]: c for c in (catalog or [])}
     for case in planned:
         cand = evidence(by_side[candidate], case)
         cand_state = state(cand, off_route_ok=baseline_candidate)
@@ -1465,14 +1556,19 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
         if cand["unchecked"] and cand_state != "failed":
             summary["candidate_failures"][case] = f"{cand['unchecked']} checks unchecked on the candidate"
         for side in baselines:
-            if side in absent.get(case, {}):
+            if what := lacks(entries.get(case, {}), names[side]):
                 # The baseline's product lacks it (the catalogue): no hypothesis, named (verdict()).
-                summary.setdefault("absent", {}).setdefault(side, {})[case] = absent[case][side]
+                summary.setdefault("absent", {}).setdefault(side, {})[case] = what
                 continue
             if cand_state == "failed" or side in aliases or timing_errors:
                 continue
             row = compare_case(cand, evidence(by_side[side], case), side, checks.get(case, set()),
-                               ((floor or {}).get("cases") or {}).get(case))
+                               ((floor or {}).get("cases") or {}).get(case), entries.get(case), names[side])
+            if case in entries and not cases_registry.judged(entries[case]):
+                row["notes"].append(cases_registry.timed_only(entries[case]))
+            if own := (entries.get(case, {}).get("older") or {}).get(releases.get(side)):
+                row["own_count"] = ", ".join(f"{p} {n} there, {entries[case]['check'][p]} here" for p, n in own["check"].items()) \
+                    + f" ({own['why']})"
             summary["comparisons"].setdefault(side, {})[case] = row
     summary["case_seconds"] = {}
     for p in passes:
@@ -1488,9 +1584,24 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
         hypothesis(side, case, d) for side, rows in summary["comparisons"].items()
         for case, row in rows.items() for d in row["dimensions"]]
     summary["family"] = declared
+    # A plan made for other baselines, or another build under a name, lacks rows of a side that decides, and no round would
+    # test them: the rows the catalogue gives a case (family_of()) that this round read. Not every row read: a classifier
+    # prints phases its case leaves to the whole run. Nor every row given: a query set may be out of the report's reach.
+    known = [c for c in catalog or [] if c["name"] in planned and "metric" in c and not chosen_rows]
+    given = set(family_of(known, [c["name"] for c in known], {s: sides[s] for s in baselines}, releases)) if family is not None else set()
+    for side, case, row in ((s, c, r) for s, rows in summary["comparisons"].items() for c, r in rows.items()
+                            if family is not None and c not in status_only):
+        planned_here = any(h.startswith(hypothesis(side, case, "")) for h in declared)
+        # A series one pass lacks is "not compared", planned or not; a memory metric the side reports nowhere is no reading.
+        read = [*row["dimensions"], *(d for d, why in row["not_compared"].items() if why != f"{side} {NO_READING}")]
+        row["unplanned"] = [d for d in read if hypothesis(side, case, d) in given - set(declared)] if planned_here else [""]
+        summary["errors"] += [f"{case} against {side}: {d or 'every row'}: not in the plan, though it was timed and {side} decides"
+                              for d in row["unplanned"] if side not in tells]
     for side, rows in summary["comparisons"].items():
+        # What would block against a baseline that only tells is dropped here: the verdict's list reads the rows.
+        blocking = [] if side in tells else summary["blocking"]
         for case, row in rows.items():
-            summary["blocking"] += [f"{case} against {side}: {b}" for b in row["blocks"]]
+            blocking += [f"{case} against {side}: {b}" for b in row["blocks"]]
             for d, r in row["dimensions"].items():
                 h = hypothesis(side, case, d)
                 if h not in declared:
@@ -1499,16 +1610,16 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
                 if r["status"] in OUTSIDE_FAMILY:
                     summary["resolution"][h] = r["status"]
                     if uncovered(side, case, d, row, declared):
-                        summary["blocking"].append(f"{case} against {side}: {d}: below the counter's step on both "
-                                                   f"sides in every block, and no measured {COVER} covers it")
-                    if r["status"] == "emerged":
+                        blocking.append(f"{case} against {side}: {d}: below the counter's step on both "
+                                        f"sides in every block, and no measured {COVER} covers it")
+                    if r["status"] == "emerged" and side not in tells:
                         summary["emerged"].append({"side": side, "case": case, "dimension": d, "base": r["base"],
                                                    "new": r["new"], "unit": r["unit"], "step": r["step"]})
                     continue
                 summary["pvalues"][h] = r["p"]
                 if r["status"] == "incomplete":
-                    summary["blocking"].append(f"{case} against {side}: {d}: incomplete ({describe(r)})")
-                elif r["status"] == "loss shown":
+                    blocking.append(f"{case} against {side}: {d}: incomplete ({describe(r)})")
+                elif r["status"] == "loss shown" and side not in tells:
                     summary["flagged"].append({"side": side, "case": case, "dimension": d,
                                                **{k: r.get(k) for k in ("p", "ratio", "ci", "units", "blocks", "unit")}})
     summary["untested"] = sorted(set(declared) - set(summary["pvalues"]) - set(summary["resolution"]))
@@ -1525,6 +1636,8 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
             summary["not_compared"][h] = row.get("reason", "not comparable")
         elif row is not None and d in row["not_compared"]:
             summary["not_compared"][h] = row["not_compared"][d]
+        elif side in tells:
+            summary["not_compared"][h] = "no evidence from the candidate, and no reason"
         else:
             summary["errors"].append(f"{h}: declared, but no evidence from the candidate and no reason")
     if require_valid_passes and summary["errors"]:
@@ -1542,16 +1655,15 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
     if landing_family is None and planned:
         selected = [c for c in catalog or [] if c["name"] in planned and "metric" in c]
         if {c["name"] for c in selected} == set(planned):
-            landing_family = family_of(selected, planned, tuple(baselines))
+            landing_family = family_of(selected, planned, {s: sides[s] for s in baselines}, releases)
     if landing_family is not None:
+        landing_family = [h for h in landing_family if h.split("|", 1)[0] not in tells]
         summary["lines"] = {h: landing_dimension(summary, h, len(landing_family)) for h in landing_family}
         summary.update(gatestats.landing_words(landing_family, landing_pvalues(summary)))
         summary["host_provenance_errors"] = host_provenance
-        summary["verified_binary_hashes"] = verified_binaries
         for entry, p in zip(summary["passes"], ordered_passes):
             # The same pass keeps its identity if copied, renamed, or re-encoded as JSON.
-            content = json.dumps(p["report"], sort_keys=True, separators=(",", ":")).encode("utf-8")
-            entry["sha256"] = hashlib.sha256(content).hexdigest()
+            entry["sha256"] = paired.digest(p["report"])
     return summary
 
 
@@ -1629,6 +1741,8 @@ def round_timing(summary: dict) -> str:
     """A round's timing word, its Markdown's and its JSON's (`timing`) alike. `passed` says only that nothing
     blocks the round, so its report stands for the verdict and a confirmation; this gate bounds no loss, so
     such a round is undecided, never passed (the verdict combines the rounds)."""
+    if summary.get("paired"):
+        return "evidence"
     return "undecided" if summary["passed"] else "diagnostic" if summary["diagnostic"] else "not passed"
 
 
@@ -1636,15 +1750,18 @@ def render(summary: dict, first: dict | None = None) -> str:
     c = summary["candidate"]
     verdict_ = {"undecided": "UNDECIDED: nothing blocks, and no row is bounded (verdict combines the rounds)",
                 "diagnostic": "DIAGNOSTIC ONLY, not a release verdict",
+                "evidence": "EVIDENCE of a paired look: no word of its own, the look's is in paired.md",
                 "not passed": "NOT PASSED on its own (verdict combines the rounds)"}[round_timing(summary)]
     blocks = sorted({p["block"] for p in summary["passes"] if p.get("block") is not None}, key=str)
-    landing = "word" in summary
+    landing = "word" in summary and not summary.get("paired")
     lines = landing_opening(summary, first) if landing else []
     lines += [f"# Release gate round {summary['context'].get('round', 0)}: {c['name']} {c['revision']}", "",
              f"Against {', '.join(f'{s} {r}' for s, r in summary['baselines'].items())}; harness {summary['harness']}; "
              f"host {', '.join(map(str, summary['host']))}; {len(blocks)} blocks, {len(summary['passes'])} side-runs."
              + "".join(f" {s} is {t}'s build (one revision): timed once, as {t}; its hypotheses are {t}'s."
-                       for s, t in summary.get("aliases", {}).items()), "",
+                       for s, t in summary.get("aliases", {}).items())
+             + "".join(f" {s} ({summary['releases'][s]}) only tells: it blocks nothing and nothing is confirmed for it."
+                       for s in summary.get("tells") or []), "",
              f"**{verdict_}.** Each declared hypothesis (case x series or metric x baseline: {len(summary['family'])}) "
              "gets a one-sided p-value of a loss from its block contrasts (layouts the outer unit); a loss counts "
              f"when two consecutive rounds show it and Holm over the family rejects at {gatestats.ALPHA} "
@@ -2075,7 +2192,10 @@ def attempt_records(where: Path, kind: str) -> AttemptHistory:
 def attempt_record(kind: str, where: Path) -> str:
     """A new attempt of KIND's step in this directory's checkout, recorded in WHERE as the next
     sequence no name there holds (created exclusively: a name taken meanwhile sends it to the next,
-    ATTEMPT_TRIES at most); its id."""
+    ATTEMPT_TRIES at most); its id. A paired look's holds its declaration's digest too, before anything is timed: a look
+    that never came to its report is still read against it."""
+    declared = os.environ.get("GATE_PAIRED")
+    held = {"paired": paired.digest(json.loads(declared))} if declared else {}
     tree = git_line(".", "rev-parse", "HEAD^{tree}")
     if not tree:
         raise SystemExit(f"attempt: no checkout here to name the tree of: no attempt of {kind}")
@@ -2088,7 +2208,7 @@ def attempt_record(kind: str, where: Path) -> str:
         except FileExistsError:
             continue  # another attempt holds it: the next
         with os.fdopen(fd, "w", encoding="utf-8") as out:
-            out.write(json.dumps({"kind": kind, "attempt": attempt, "tree": tree, "sequence": sequence}))
+            out.write(json.dumps({"kind": kind, "attempt": attempt, "tree": tree, "sequence": sequence, **held}))
             out.flush()
             os.fsync(out.fileno())
         return attempt
@@ -2240,7 +2360,7 @@ MAX_RUNS, MAX_REPEAT = 2000, 30
 PROCESS_S = 15.0       # a case's fresh processes a pass, at most this long together ...
 MAX_PROCESSES = 5      # ... and at most this many (a process that started differently, outvoted)
 PROCESS_BLOCKS = 15    # only where this many blocks alone don't reach the target
-PROCESS_TOOLS = ("perf_lab", "tableau", "classify-el", "classify-horn", "endpoint-classify")
+PROCESS_TOOLS = ("perf_lab", "tableau", "classify-el", "classify-horn", "endpoint-classify", "endpoint-consistency")
 KEPT = ("runs", "warmup", "batch", "batch_queries", "repeat", "processes")
 BATCH_SAMPLE_MS = 0.05  # a batched sample lasts at least this (50 µs: the timer's steps far below)
 BATCH_BELOW_MS = 0.25   # queries batched: those whose 2 % loss is below the 5 µs resolution
@@ -2496,8 +2616,19 @@ MAIN = "e7a479a33f0bc7879b7b647e1d3373edfd61c0a9"  # main
 # The sides measured at a reviewed commit on top of them (benches/PROTOCOL.md §5, "No thread
 # started in a timed window"): a side's revision → that commit.
 MEASUREMENT_SIDES = HERE / "measurement-sides.toml"
-# All a measurement commit may change: the perf lab's sources.
+# All a measurement commit may change: the perf lab's sources, and the two DL tools, whose times and settings an
+# older tree doesn't print as a paired comparison reads them.
 PERF_LAB = "crates/nrese-store/examples/"
+
+
+def stored_git(repo: str, *args: str) -> str:
+    """git's output from the objects as stored (STORED_OBJECTS), as the gate's checkout reads them; a failure stops.
+    Bytes git doesn't promise as UTF-8 (a commit message in another encoding, a path) stay readable (PR #54)."""
+    done = hosts_registry.launch(subprocess.run, ["git", "-C", repo, *args], environ={**os.environ, **STORED_OBJECTS},
+                                 capture_output=True, text=True, encoding="utf-8", errors="backslashreplace", timeout=60)
+    if done.returncode != 0:
+        raise SystemExit(f"git {' '.join(args)}: {done.stderr.strip()}")
+    return done.stdout
 
 
 def measurement_table(path: Path = MEASUREMENT_SIDES) -> dict[str, dict]:
@@ -2517,19 +2648,10 @@ def measurement_sides(path: Path = MEASUREMENT_SIDES) -> dict[str, str]:
 
 def measured_at(repo: str, rev: str, sides: dict[str, str] | None = None) -> str:
     """The commit a side is built and timed from: its revision, or its measurement commit. That
-    commit's only parent is the revision, and it changes nothing outside the perf lab's sources:
+    commit's only parent is the revision, and it changes nothing outside the measuring tools' sources:
     the engine, its lockfile and its toolchain are the side's. Anything else is refused. It reads
     the objects as stored (STORED_OBJECTS), as the gate's checkout does."""
-    import subprocess
-
-    def git(*args: str) -> str:
-        # Bytes git doesn't promise as UTF-8 (a commit message in another encoding, a path) stay
-        # readable (PR #54).
-        done = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, encoding="utf-8",
-                              errors="surrogateescape", timeout=60, env={**os.environ, **STORED_OBJECTS})
-        if done.returncode != 0:
-            raise SystemExit(f"git {' '.join(args)}: {done.stderr.strip()}")
-        return done.stdout
+    git = functools.partial(stored_git, repo)
     rev = git("rev-parse", "--verify", f"{rev}^{{commit}}").strip()
     sides = measurement_sides() if sides is None else sides
     # A measurement commit is built only as its side's, under one name (its build is the side's).
@@ -2553,18 +2675,28 @@ def measured_at(repo: str, rev: str, sides: dict[str, str] | None = None) -> str
     # Every path the two trees differ in, by plumbing: no diff configuration of the user's may
     # hide one (PR #54: diff.ignoreSubmodules=all dropped an added gitlink).
     changed = git("diff-tree", "-r", "-z", "--no-renames", "--ignore-submodules=none", "--name-only", rev, commit)
-    outside = [p for p in changed.split("\0") if p and not p.startswith(PERF_LAB)]
+    outside = [p for p in changed.split("\0") if p and not p.startswith(PERF_LAB) and p not in paired.DL_PRINTS]
     if outside:
         raise SystemExit(f"the measurement commit {commit[:12]} of {rev[:12]} changes more than its perf lab "
-                         f"({PERF_LAB}): {', '.join(outside)}")
+                         f"and its two DL tools ({', '.join((PERF_LAB, *paired.DL_PRINTS))}): {', '.join(outside)}")
     return commit
+
+
+def measured_change(repo: str, rev: str, commit: str) -> dict:
+    """What a side's measurement commit changes in it, for the record beside a paired result: the side's own tree, the
+    commit, git's `diff --stat` between them and every path in it, read from the objects as stored."""
+    git = functools.partial(stored_git, repo)
+    tree = git("rev-parse", "--verify", f"{rev}^{{tree}}").strip()
+    whole = ("--no-renames", "--ignore-submodules=none")
+    paths = git("diff-tree", "-r", "-z", *whole, "--name-only", tree, f"{commit}^{{tree}}").split("\0")
+    return {"tree": tree, "commit": commit, "paths": [p for p in paths if p],
+            "stat": git("diff", *whole, "--no-ext-diff", "--no-color", "--stat=200", tree, commit)}
 
 
 def stop_tree(process) -> str | None:
     """Stops `process` and everything it started, at once (the pre-fleet measurement queue's stop, without its
     grace): on Windows taskkill /T, elsewhere its process group, which it must lead; then the
     process itself, whatever the tree's stop did. What may still run, or None."""
-    import subprocess
     left = None
     if os.name == "nt":
         if process.poll() is not None:  # ended at the deadline: taskkill /T can't find its tree
@@ -2598,7 +2730,6 @@ def published(repo: str, rev: str, remote: str | None, deadline_s: float = 60) -
     the remote's word counts: a refs/remotes/* ref is anyone's to write here (PR #54).
     No remote, a failure or no answer within the deadline (its process tree stopped) is a
     SystemExit; a head this checkout hasn't fetched proves nothing."""
-    import subprocess
     import tempfile
     if not remote:
         raise SystemExit("no remote to ask whether the side is published (.githooks/pre-push names it)")
@@ -2643,7 +2774,6 @@ def measurement_ref(repo: str, ref: str, commit: str, remote: str | None,
     rev = declaring[0]
     if not ref.endswith(f"-{rev[:8]}"):
         raise SystemExit(f"{ref}: its name doesn't name its side {rev[:8]} (refs/measure/<name>-{rev[:8]})")
-    import subprocess
     # The ref's push sends its side's history along, so only a side that is already out may go (T0,
     # 28 Oct 2026: a side whose commit was on no remote would have been published with the ref).
     if published(repo, rev, remote) is None:
@@ -2663,7 +2793,6 @@ def measurement_inputs(checkout: str, rev: str, revs: list[str], sides: dict[str
     """The measurement commits of these sides that a job's checkout of `rev` doesn't reach, as its
     git inputs: the checkout holds only `rev`'s history, and release-gate.sh build needs them in it.
     One that `rev` reaches is staged with it already (and the fleet takes one git input, F150)."""
-    import subprocess
     sides = measurement_sides() if sides is None else sides
     inputs = []
     for side in dict.fromkeys(revs):
@@ -2701,7 +2830,6 @@ def side_inputs(checkout: str, rev: str, revs: list[str]) -> list[dict]:
     """The git inputs a job building `revs` from a checkout of `rev` needs: the sides' measurement
     commits (measurement_inputs()), and each side that `rev`'s history doesn't hold, so that its
     build finds it (a base off the change's history was built unstaged)."""
-    import subprocess
     inputs = measurement_inputs(checkout, rev, revs)
     for side in dict.fromkeys(revs):
         held = subprocess.run(["git", "-C", checkout, "merge-base", "--is-ancestor", side, rev],
@@ -2743,7 +2871,6 @@ def checkout_rev(checkout: str, candidate: str, harness: str) -> str:
     candidate builds failed at the harness's checkout); neither containing the other is no job."""
     if candidate == harness:
         return harness
-    import subprocess
 
     def contains(rev: str, other: str) -> bool:
         done = subprocess.run(["git", "-C", checkout, "merge-base", "--is-ancestor", other, rev],
@@ -2908,7 +3035,6 @@ def harness_tables(checkout: str | Path, harness: str) -> DataTables:
     says, while the harness's code can change it (an alias
     added Docker to LUBM's needs, planned with no container; "remove the legacy
     reader"). Merging engine-v2, which every timing plan does, gives a harness [makers]."""
-    import subprocess
 
     def at(path: str) -> str | None:
         done = subprocess.run(["git", "-C", str(checkout), "show", f"{harness}:{path}"], capture_output=True,
@@ -3062,7 +3188,6 @@ def dataset_source(name: str, entry: dict, dirs: list[Path], rdfc) -> tuple[Path
 def rdfc_hash(binary: str | None):
     """The SHA-256 of a file's RDFC-1.0 canonical N-Quads, by the harness's `nrese-rdf-io` example
     `rdfc` at `binary` (None: none here). A failed run gives a value no pin has."""
-    import subprocess
     if not binary:
         return None
 
@@ -3161,8 +3286,6 @@ def make_dataset(name: str, entry: dict, root: Path, cache: Path, asides: dict[s
     support-stress's maker makes the whole workload at once), checked against its pin
     (pin_problem()), and only then renamed into the cache: its path there, or None (why, in
     `lines`). A file that isn't its pin stays out, and the cache is as it was."""
-    import subprocess
-    import sys
     import tempfile
     import time
     command = entry["made_by"]
@@ -3202,7 +3325,6 @@ def probe_dataset(name: str, entry: dict, found: Path | None, make: bool, cache:
                   lines: list[str]) -> bool:
     """One frozen file as the host holds it (a line in `lines`); with `make`, a missing one
     benches/sparql/prepare.sh makes is made into the cache first. Whether it may stand."""
-    import subprocess
     ok = True
     if found is None and make and SPARQL_PREPARE in entry.get("made_by", ""):
         dataset = entry["made_by"].split(SPARQL_PREPARE, 1)[1].split()
@@ -3261,7 +3383,6 @@ def extract_query_set(qset: str, rev: str, repo: Path, cache: Path, pinned: dict
     as it was."""
     import io
     import shutil
-    import subprocess
     import tarfile
     import tempfile
     done = subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", rev, f"queries/{qset}"],
@@ -3297,7 +3418,6 @@ def bench_inputs(cases: list[dict]) -> list[dict]:
     variable overriding), where the cases read a pinned query set that can't be made again (WatDiv's):
     the job fetches it, nothing a host must hold (decided on 2 Nov 2026). None
     where no case needs it, or the repository isn't there: the data probe then says what's missing."""
-    import subprocess
     if not any(str(c.get("queries", "")).startswith("@watdiv") for c in cases):
         return []
     source = hosts_registry.load().get("sources", {}).get("bench-inputs", {})
@@ -3324,34 +3444,41 @@ def case_seconds(measure: dict | None, case: str) -> float | None:
     return float(value) if value else None
 
 
+def product_file(path: str) -> bool:
+    """Whether a path of the repository is built into a timed binary: a crate's sources or examples, a manifest, the
+    lockfile."""
+    parts = path.split("/")
+    sources = ("src", "examples")
+    return parts[-1] == "Cargo.toml" or path == "Cargo.lock" or parts[0] == "crates" and (
+        len(parts) > 3 and parts[2] in sources or len(parts) > 4 and parts[1] == "rdf" and parts[3] in sources)
+
+
 def product_changed(checkout: str, base: str, candidate: str) -> bool:
     argv = ["git", "-C", checkout, "diff", "--name-only", "-z", "--no-renames", base, candidate, "--"]
     diff = hosts_registry.launch(subprocess.run, argv, capture_output=True, timeout=60)
     if diff.returncode:
         raise SystemExit(f"landing timing could not diff {base} against {candidate}")
-    source_dirs = (b"src", b"examples")
-    for path in diff.stdout.split(b"\0"):
-        parts = path.split(b"/")
-        if parts[-1] == b"Cargo.toml" or path == b"Cargo.lock":
-            return True
-        if parts[0] == b"crates" and (len(parts) > 3 and parts[2] in source_dirs
-                                    or len(parts) > 4 and parts[1] == b"rdf" and parts[3] in source_dirs):
-            return True
-    return False
+    return any(map(product_file, os.fsdecode(diff.stdout).split("\0")))
+
+
+def product_files(checkout: str, rev: str) -> str:
+    """A revision's product files as git names them (mode, object, path), as one digest."""
+    listed = stored_git(checkout, "ls-tree", "-r", "-z", "--full-tree", rev).split("\0")
+    return paired.digest([line for line in listed if product_file(line.partition("\t")[2])])
 
 
 def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_round: int, cases: str | None,
          base: str = BASE, main: str | None = None, max_gb: float = 24, checks: bool = True,
          big_gb: float | None = 28, measure: dict | None = None, batch: bool = False,
          layouts: int = 1, catalog: list[dict] | None = None, *, mode: str | None = None,
-         reversed_cases: str | None = None) -> dict[str, dict]:
+         reversed_cases: str | None = None, orders: list[int] | None = None) -> dict[str, dict]:
     """The gate's fleet jobs, one set: its timed part (the cases up to `max_gb`) and its big part
     (those up to `big_gb`), each one owlrs.timed job on a timing host the fleet picks by capability
     (TIMING_ROLES, Linux: ELF binaries, never native Windows; the memory; the data its cases read):
     each builds every side and prepares the data there first, then times round 1's
     blocks alone and reports; and the W3C suites and the guards on any test host. With `measure` the
-    k-th block runs the cases needing k blocks; blocks rotate through `layouts` builds. Each job's
-    `est_min` is its planned minutes (plan_minutes())."""
+    k-th block runs the cases needing k blocks; blocks rotate through `layouts` builds, or run
+    the link orders `orders` gives them, one each (a paired look's). Each job's `est_min` is its planned minutes (plan_minutes())."""
     if blocks_per_round < 1:
         raise SystemExit("the number of blocks must be positive")
     if mode not in (None, "C"):
@@ -3390,6 +3517,9 @@ def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_ro
            **({"GATE_BIG_GB": str(big_gb)} if big_gb else {}),
            **({"GATE_BATCH": "1"} if batch else {}), **({"GATE_LAYOUTS": str(layouts)} if layouts > 1 else {}),
            **({"GATE_REVERSED": reversed_cases} if reversed_cases else {})}
+    env["GATE_BASELINES"] = f"base={base}" if landing else f"base={base},main={main}"
+    if stated := release_names(lambda rev: tree_at(checkout, rev), {"base": base, **({} if landing else {"main": main})}):
+        env["GATE_RELEASES"] = ",".join(f"{s}={r}" for s, r in stated.items())
     source =[{"name": "checkout", "source": {"git": checkout, "rev": checkout_rev(checkout, candidate, harness)}}]
     gate_ = ["bash", "scripts/release-gate.sh"]
     revs = {"base": base, "main": main, "cand": candidate}
@@ -3400,7 +3530,7 @@ def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_ro
     # keeps an exclusive job's host only before an exclusive step and while the host takes exclusive
     # work, so the part starts only where it can time and every step runs where these binaries are
     # (an untimed first step built on a host outside its timing window).
-    harness_build = 'GATE_LAYOUTS=1 bash scripts/release-gate.sh build "$harness"; ' if harness not in timed_revisions else ""
+    harness_build = 'GATE_LAYOUTS=1 GATE_ORDERS= bash scripts/release-gate.sh build "$harness"; ' if harness not in timed_revisions else ""
     builds = [["bash", "-c", 'set -e; harness=$1; shift; bash scripts/release-gate.sh begin; '
                'for rev in "$@"; do bash scripts/release-gate.sh build "$rev"; '
                'done; ' + harness_build + 'bash scripts/release-gate.sh prepare "$harness"',
@@ -3460,7 +3590,7 @@ def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_ro
 
     timed_steps = [[*gate_, "plan-blocks", harness]] if calibrated else []
     for k in range(1, count + 1):
-        timed_steps.append(block_step(gate_, k, harness, block_layout(k, layouts),
+        timed_steps.append(block_step(gate_, k, harness, orders[k - 1] if orders else block_layout(k, layouts),
                                       f"plan-block-{k}.json" if calibrated else None, revs))
     block_cases = layout_plan if layout_plan is not None else [
         [c for c in run if not calibrated or k == 1 or need.get(c, blocks_per_round) >= k] for k in range(1, count + 1)]
@@ -3488,6 +3618,213 @@ def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_ro
     return out
 
 
+# --- the paired comparison: one fix against its reference, bounded (suitekit/paired.py) ------------
+
+LAYOUT_MIN = 10  # one shuffled link order's build on both trees (9.7 min recorded, 21 Dec 2026)
+
+
+def paired_plan(declared: dict, catalog: list[dict]) -> dict:
+    """The declaration with each control's required rows filled in, or paired.Refused with why it can't be timed."""
+    by_name = {c["name"]: c for c in catalog}
+    names = [c["case"] for c in declared["controls"]]
+    if not names:
+        raise paired.Refused("no control: a failing input's time has no baseline, so only a correct control can clear a fix")
+    if twice := [n for n, k in Counter([*names, *declared["failing"]]).items() if k > 1]:
+        raise paired.Refused(f"named twice: {', '.join(twice)}")
+    absent = declared_absent([by_name[n] for n in [*names, *declared["failing"]] if n in by_name], load_policy((ROOT / POLICY_FILE).read_text(encoding="utf-8")),
+                             {"base": declared["reference"]})
+    for name in [*names, *declared["failing"]]:
+        case = by_name.get(name)
+        if case is None:
+            raise paired.Refused(f"no case {name} in the harness's benches/cases/: it goes there first, reviewed")
+        if case.get("tool", "").startswith("endpoint-"):
+            raise paired.Refused(f"{name} times the server, which prints no settings and no precision")
+        if str(case.get("queries", "")).startswith("@watdiv"):
+            raise paired.Refused(f"{name} reads WatDiv's query sets, a second git input, and the fleet takes one: another control")
+        if name in names and case.get("outcome", "ok") != "ok":
+            raise paired.Refused(f"{name} declares the outcome {case['outcome']}: checked, not timed")
+        if why := absent.get((name, "base")):
+            raise paired.Refused(f"{name}: {why}")
+    controls = []
+    for control in declared["controls"]:
+        case = by_name[control["case"]]
+        if not control["skips"].strip():
+            raise paired.Refused(f"{case['name']}: say what work of the failing input it skips (--skips {case['name']}=TEXT)")
+        family = [h.split("|", 2)[2] for h in family_of(catalog, [case["name"]], {"base": declared["reference"]})]
+        controls.append({**control, "rows": paired.required(case, family, control["rows"])})
+    if (count := sum(len(c["rows"]) for c in controls)) > paired.MAX_ROWS:
+        raise paired.Refused(f"{count} required rows: at most {paired.MAX_ROWS}")
+    return {**declared, "controls": controls}
+
+
+def paired_job(declared: dict, checkout: str, measure: dict, catalog: list[dict], est_min: int | None = None,
+               seconds: dict | None = None, batch: bool = False, product: dict | None = None) -> dict:
+    """One look's fleet job: the gate's own timed part (jobs()) over the declared cases on two trees, its blocks on
+    the drawn link orders, on the declared host; it checks both trees' settings before its first block and ends with
+    the look's word. `est_min`: its estimate, else planned from the cases' calibration and the allowances `seconds`."""
+    declared = paired_plan(declared, catalog)
+    if more := paired.beyond_print(declared):
+        raise paired.Refused("; ".join(more))
+    names = [c["case"] for c in declared["controls"]] + declared["failing"]
+    known = {**measure, **{c: {"seconds": s} for c, s in (seconds or {}).items()}}
+    if est_min is None and (guessed := [n for n in names if case_seconds(known, n) is None]):
+        raise paired.Refused(f"not calibrated (benches/fast/measure.toml): {', '.join(guessed)}: give each its seconds a pass "
+                             "(--seconds CASE=S), or the job its estimate (--est-min)")
+    ref, cand, harness = (declared[k] for k in ("reference", "candidate", "harness"))
+    layouts = paired.schedule(declared["orders"])
+    name = f"paired-{paired.comparison_id(declared, product or {'reference': ref, 'candidate': cand})}-look{declared['look']}"
+    # At least 8 GB: a step's limit is the job's, and the first ones build.
+    cap = max(8, *(c["cap_gb"] for c in catalog if c["name"] in names))
+    (job,) = jobs(cand, harness, checkout, name, len(layouts), ",".join(names), ref, ref, max_gb=cap, checks=False,
+                  big_gb=None, batch=batch, catalog=catalog, orders=layouts).values()
+    if (count := hosts_registry.git_inputs(job)) > 1:
+        raise paired.Refused(f"{count} git inputs, and the fleet takes one, its checkout: give --harness a commit whose history "
+                             "holds both trees (a merge of a side's measurement commit, its files the harness's), or take "
+                             "another reference")
+    gate_, sides = ["bash", "scripts/release-gate.sh"], [f"base={ref}", f"cand={cand}"]
+    steps = list(job["steps"])
+    steps.insert(1, [*gate_, "paired-ready", harness, *sides])
+    # Its exit is its word's (paired.EXIT), kept beside it: the job has done its work whatever it says, if this run said it.
+    steps.insert(-1, ["bash", "-c", 'rm -f "$FLEET_OUT/paired-verdict.json"; '
+                      'python3 -B benches/fast/release_gate.py bounded "$FLEET_OUT"; code=$?; '
+                      'echo "$code" > "$FLEET_OUT/paired-exit"; grep -qx " \\"exit\\": $code," "$FLEET_OUT/paired-verdict.json"',
+                      "bounded"])
+    built = LAYOUT_MIN * len(declared["orders"])
+    if est_min is None:
+        est_min = round(plan_minutes(len({ref, cand, harness}), 2, [names] * len(layouts), known)["total_min"] + built)
+    job["env"].update(GATE_NAME=name, GATE_HOST=declared["host"], GATE_ORDERS=" ".join(map(str, declared["orders"])),
+                      GATE_PAIRED=json.dumps(declared, sort_keys=True))
+    job["requires"]["hosts"] = [declared["host"]]
+    del job["priority_class"]
+    # Unlike the gate's own part (jobs()), it names its host, so it can build there beside other work: the builds and the
+    # reading of the settings leave the host open, and the first block takes it alone. They ask 8 GB, what the first step's
+    # makers of data may use (its builds: at most 4.2 GB in three looks of 26 December 2026), and a maker's container beside it.
+    boxes = job.get("containers", [])
+    needs = [{"cores": max([4, *(b["cpus"] for b in boxes)]), "ram_gb": 8 + sum(b["memory_gb"] for b in boxes)}] * 2
+    job["env"]["CARGO_BUILD_JOBS"] = "4"
+    return {**job, "id": name, "group": "paired", "purpose": "timing", "steps": steps, "est_min": est_min,
+            "untimed_steps": [0, 1], "step_needs": needs,
+            "step_deadline_min": job["step_deadline_min"] + built,
+            "pin_reason": "both looks of a paired comparison run on the host it declares, which keeps the mark of a spent look"}
+
+
+def built_errors(out: Path, declared: dict) -> list[str]:
+    """Why the builds a look timed aren't of the commits it declares, by each tree's own build record: the tree itself,
+    or its measurement commit."""
+    errors = []
+    for which in ("reference", "candidate"):
+        rev = declared[which]
+        want = declared["measured"].get(which, {}).get("commit", rev)
+        records = [p.read_text(encoding="utf-8") for p in out.glob(f"build-{rev[:8]}*.txt")]
+        said = {(re.search(r"^measurement commit ([0-9a-f]{40})\b", text, re.M) or [None, rev])[1] for text in records
+                if f"revision {rev}" in text.splitlines()}
+        if said != {want}:
+            errors.append(f"the {which} was built at {', '.join(s[:12] for s in sorted(said)) or 'no recorded commit'}, "
+                          f"declared {want[:12]}")
+    return errors
+
+
+def paired_read(out: Path, catalog: list[dict]) -> tuple[dict, dict]:
+    """A look's declaration and its reading (paired.read()) from its job's results."""
+    declared = json.loads((out / "paired.json").read_text(encoding="utf-8"))
+    passes = load_passes(out / "passes") if (out / "passes").is_dir() else []
+    path = out / "release-gate.json"
+    attempt, wrong = newest_attempt(out, "timed")
+    errors = [] if attempt and attempt.get("paired") == paired.digest(declared) else [paired.OTHER_DECLARATION]
+    if not path.is_file():
+        return declared, paired.read(sys.modules[__name__], catalog, declared, passes, [*errors, "its passes have no report"])
+    report = json.loads(path.read_text(encoding="utf-8"))
+    errors += report.get("errors") or []
+    held = {"candidate": report["candidate"]["revision"], "reference": report["baselines"].get("base"),
+            "harness": report["harness"], "host": report["context"].get("host")}
+    errors += [f"its report's {k} is {v}, declared {declared[k]}" for k, v in held.items() if v != declared[k]]
+    errors += built_errors(out, declared)
+    if {p["file"]: p.get("sha256") for p in report["passes"]} != {p["path"]: paired.digest(p["report"]) for p in passes}:
+        errors.append("its report isn't of these passes")
+    if wrong or not attempt or report.get("attempt") != attempt["attempt"]:
+        errors.append(f"its report isn't of its latest attempt{f' ({wrong})' if wrong else ''}")
+    differ, silent = paired_ready(out, paired.PREFLIGHT)
+    return declared, paired.read(sys.modules[__name__], catalog, declared, passes, errors + differ, silent)
+
+
+def paired_ready(out: Path, name: str = "settings.json") -> tuple[list[str], list[str]]:
+    """Why a look can't start by the settings its trees print (settings.json, fast.py settings), before any timing;
+    and the controls whose settings can't be checked, a tree of theirs printing none: they run, and clear nothing. Its
+    verdict asks the same of the settings kept when block 1 began (`name`: paired.PREFLIGHT)."""
+    declared = json.loads((out / "paired.json").read_text(encoding="utf-8"))
+    saved = out / name
+    said = json.loads(saved.read_text(encoding="utf-8")) if saved.is_file() else {}
+    attempt, _ = newest_attempt(out, "timed")
+    problems, silent = [], []
+    if said and (not attempt or said.get("attempt") != attempt["attempt"]):
+        problems.append("the settings read before its first block aren't of its latest attempt")
+    for control in declared["controls"]:
+        ref, cand = (said.get(side, {}).get(control["case"]) or [None] for side in ("base", "cand"))
+        if None in (*ref, *cand):
+            silent.append(control["case"])
+            continue
+        if len(ref) != len(cand):
+            problems.append(f"{control['case']}: {len(ref)} and {len(cand)} processes printed settings")
+        for old, new in zip(ref, cand):
+            problems += paired.settings_problems(control["case"], old, new, control["changes"])
+    return problems, silent
+
+
+def paired_command(args) -> int:
+    """`paired` (a first look's job) and `paired-again` (the second's, from the first's results): the job file written,
+    never submitted: a timing host's nights have their own queue."""
+    def shown(rev: str, path: str) -> str:
+        return git_line(args.checkout, "show", f"{rev}:{path}") or ""
+
+    def full(rev: str) -> str:
+        found = git_line(args.checkout, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}")
+        if not found:
+            raise paired.Refused(f"{rev} is no commit of {args.checkout}")
+        return found.strip()
+
+    if args.command == "paired":
+        candidate = full(args.candidate)
+        harness = full(args.harness or candidate)
+        of = {what: pairs(getattr(args, what), f"--{what}") for what in ("skips", "changes")}
+        named: dict[str, list[str]] = {}
+        for value in args.row:
+            case, _, row = value.partition("=")
+            named.setdefault(case, []).append(row)
+        if stray := {*named, *of["skips"], *of["changes"]} - set(args.control):
+            raise paired.Refused(f"no control of this comparison: {', '.join(sorted(stray))}")
+        # The harness's own table names the commit each tree is built at (release-gate.sh build, measured_at()).
+        table = tomllib.loads(shown(harness, "benches/fast/measurement-sides.toml")).get("side", {})
+        trees = {"reference": full(args.base), "candidate": candidate}
+        measured = {which: measured_change(args.checkout, rev, table[rev]["commit"]) for which, rev in trees.items() if rev in table}
+        plan = {**trees, "harness": harness, "host": args.host, "measured": measured,
+                "within": args.within / 100, "failing": args.failing,
+                "controls": [{"case": c, "rows": named.get(c), "skips": of["skips"].get(c, ""),
+                              "changes": [n for n in of["changes"].get(c, "").split(",") if n]} for c in args.control]}
+        declared = paired.declare(plan, args.orders)
+    else:
+        first = json.loads((args.results / "paired.json").read_text(encoding="utf-8"))
+        harness = first["harness"]
+        declared = paired.declare_again(*paired_read(args.results, cases_registry.load_at(args.checkout, harness)))
+    if f"VERSION = {paired.VERSION}\n" not in shown(harness, "benches/suite/suitekit/paired.py") + "\n":
+        raise paired.Refused(f"the harness {harness[:12]} has no paired mode of version {paired.VERSION}")
+    trees = {k: declared[k] for k in ("reference", "candidate")}
+    product = {k: product_files(args.checkout, rev) for k, rev in trees.items()}
+    batch = all('"--batch"' in shown(rev, f"{PERF_LAB}perf_lab/main.rs") for rev in trees.values())
+    catalog = cases_registry.load_at(args.checkout, harness)
+    job = paired_job(declared, args.checkout, read_measure(shown(harness, "benches/fast/measure.toml")), catalog, args.est_min,
+                     {c: float(s) for c, s in pairs(args.seconds, "--seconds").items()}, batch, product)
+    path = hosts_registry.write_job((args.out or hosts_registry.jobs_dir()) / f"{job['id']}.toml", toml_job(job), args.checkout, [job])
+    rows = sum(len(c["rows"]) for c in json.loads(job["env"]["GATE_PAIRED"])["controls"])
+    print(f"{job['id']}: {trees['candidate'][:12]} against {trees['reference'][:12]}, look {declared['look']}, {rows} required rows, "
+          f"precision {declared['within']:.1%}, link orders {', '.join(map(str, declared['orders']))}, "
+          f"{sum(s[2:3] == ['block'] for s in job['steps'])} blocks on {declared['host']}, est {job['est_min']} min\n"
+          f"  {path}: not submitted")
+    controls = {c["case"] for c in declared["controls"]}
+    if unjudged := [c["name"] for c in catalog if c["name"] in controls and not cases_registry.judged(c)]:
+        print(f"  a diagnostic, which clears nothing: no check judges the answer of {', '.join(unjudged)}")
+    return 0
+
+
 def plan_minutes(revisions: int, sides: int, block_cases: list[list[str]], measure: dict | None,
                  reversed_cases: list[str] = ()) -> dict:
     """A timed part's minutes: its builds and data (at most BUILD_MIN a revision, shareable), and
@@ -3511,7 +3848,6 @@ def fleet_call(*args: str) -> tuple[int, str]:
     its exit and output; (-1, why) when it gave no answer, which
     a caller treats as "not checked", never as taken."""
     import shutil
-    import subprocess
     binary = os.environ.get("FLEET_BIN") or shutil.which("fleet")
     if not binary:
         return -1, "fleet: not on PATH (set FLEET_BIN)"
@@ -3545,6 +3881,13 @@ def set_plan(found: dict[str, dict], prefix: str, candidate: str, harness: str, 
             lines.append(f"    a second round adds up to {est['timed_min']:g} timed min, only if a dimension screens")
         total += job["est_min"]
         exclusive += job["est_min"] if timed else 0  # a timed part holds its host from its first step
+    if main != base:
+        plans = [job["_plan"] for job in found.values() if job.get("_plan")]
+        releases = stated_releases(next(iter(found.values()))["env"])
+        minutes = sum(p["timed_min"] for p in plans)
+        lines.append(f"  the second base costs about {minutes / 3:.0f} of the {minutes:.0f} timed min, and its build ({BUILD_MIN} min at "
+                     f"most in each of {len(plans)} parts); " + ("".join(f"{s} ({releases[s]}) only tells" for s in
+                                                                         cases_registry.only_tell(releases)) or "both bases decide"))
     guessed = sorted({c for job in found.values() for c in (job.get("_plan") or {}).get("guessed", [])})
     if guessed:
         lines.append(f"  not calibrated (benches/fast/measure.toml at the harness), a minute a pass assumed: {len(guessed)} "
@@ -3687,7 +4030,8 @@ def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) 
            "GATE_PLAN": f"plan-confirm{k}.json", "GATE_MAX_GB": str(ctx.get("max_gb", 24)),
            **({"GATE_LAYOUTS": str(layouts)} if layouts > 1 else {}),
            # Round 1's named cases (release-gate.sh report --context): reversed beside their rows in every round.
-           **({"GATE_REVERSED": ctx["reversed"]} if ctx.get("reversed") else {})}
+           **({"GATE_REVERSED": ctx["reversed"]} if ctx.get("reversed") else {}),
+           **({"GATE_RELEASES": ",".join(f"{s}={r}" for s, r in first["releases"].items())} if first.get("releases") else {})}
     return overlay_job({"id": name, "group": "release", "kind": "owlrs.timed", "class": "exclusive",
             "priority_class": "merge-gate", "env": env,
             "est_min": round(n * (seconds / 60 + 2) + 5 + BUILD_MIN * len(builds)), "stall_after_min": 60,
@@ -3729,6 +4073,108 @@ def known_lines(timed: list[dict], policy: Policy) -> tuple[list[str], list[str]
     return lines, blocking
 
 
+def in_words(d: str) -> str:
+    """A dimension in plain words."""
+    kind, _, name = d.partition("/")
+    return {"memory/anon_kernel": "peak memory", "memory/live": "peak live bytes", "time/_": "time"}.get(
+        d, f"time of {name}" if kind == "time" else f"throughput with {name} clients" if kind == "qps" else d)
+
+
+def second_base(timed: list[dict], policy: Policy) -> list[dict]:
+    """"Slower than RELEASE", for each baseline that only tells: its rows whose interval lies on the worse side in any round
+    (or a cost that emerged there), each with every round that read it and the owner's trade-off if one naming this release
+    covers it in every round that showed it (else open); and what wasn't compared, with why. Open rows first, those more
+    rounds showed before the others, then the larger ratio."""
+    out = []
+    for side in sorted(telling(timed)):
+        release, revision = timed[0]["releases"][side], timed[0]["baselines"][side]
+        names, rows, lost, readings = cases_registry.entry_names(revision, release), {}, {}, 0
+        what = {c: w for r in timed for c, w in (r.get("catalogue") or {}).items()}
+        for k, report, family in ((k, r, set(rounds[0]["family"])) for rounds in rounds_of(timed) for k, r in enumerate(rounds, 1)):
+            for h, why in report["not_compared"].items():
+                if h.split("|", 1)[0] == side:
+                    lost.setdefault(tuple(h.split("|", 2)[1:]), why)
+            lost |= {(c, ""): f"{side} has no {w}" for c, w in (report.get("absent") or {}).get(side, {}).items()}
+            lost |= {(c, ""): f"the candidate fails it ({why})" for c, why in report["candidate_failures"].items()}
+            for case, row in (report["comparisons"] or {}).get(side, {}).items():
+                if not row["comparable"]:
+                    lost[(case, "")] = "; ".join(row["blocks"]) or row["reason"]
+                lost |= {(case, d): "not planned" for d in row.get("unplanned", [])}
+                for d, why in row["not_compared"].items():
+                    if why.endswith(" (blocks)"):  # the candidate's loss, planned or not
+                        lost[(case, d)] = why.removesuffix(" (blocks)")
+                for d, r in row["dimensions"].items():
+                    if hypothesis(side, case, d) not in family or r["status"] == "vanished":
+                        continue
+                    if r["status"] in ("incomplete", "below resolution"):
+                        if r["status"] == "incomplete" or uncovered(side, case, d, row, family):
+                            lost[(case, d)] = f"{r['status']}: {describe(r)}"
+                        continue
+                    readings += 1
+                    emerged, ci = r["status"] == "emerged", r.get("ci")
+                    slower = emerged or bool(ci) and (ci[1] < 1 if r["higher_is_better"] else ci[0] > 1)
+                    cover = slower and (emerged_accepted(policy, names, {"case": case, "dimension": d, "new": r["new"]}) if emerged
+                                        else accepted(policy.tradeoffs, names, side, case, d, r, report["comparisons"]))
+                    seen = rows.setdefault((case, d), {"case": case, "what": what.get(case, ""), "dimension": d, "series": in_words(d),
+                                                       "unit": r["unit"], "rounds": [], "covers": []})
+                    seen["rounds"].append({"round": k, "slower": slower, "base": r["base"], "new": r["new"],
+                                           "ratio": None if emerged else r["ratio"], "interval": None if emerged else ci})
+                    seen["covers"] += [cover] if slower else []
+        listed = [r for r in rows.values() if r["covers"]]
+        for r in listed:
+            covers = r.pop("covers")
+            r["shown"] = len(covers)
+            r["allowed"] = {key: str(covers[0][key]) for key in ("approved", "by", "source")} if all(covers) else None
+            r["worst"] = max(math.inf if x["ratio"] is None else max(x["ratio"], 1 / x["ratio"]) for x in r["rounds"] if x["slower"])
+        listed.sort(key=lambda r: (r["allowed"] is not None, -r["shown"], -r.pop("worst")))
+        whole = {case for case, d in lost if not d}
+        out.append({"side": side, "release": release, "revision": revision, "open": sum(r["allowed"] is None for r in listed),
+                    "allowed": sum(r["allowed"] is not None for r in listed), "readings": readings,
+                    "by_chance": round(readings * 0.025, 1), "rows": listed,
+                    "not_compared": [{"case": c, "what": what.get(c, ""), "series": in_words(d) if d else "every series", "why": why}
+                                     for (c, d), why in sorted(lost.items()) if not d or c not in whole]})
+    return out
+
+
+def slower_lines(found: dict) -> list[str]:
+    """A second base's list (second_base()) as the verdict prints it."""
+    def ratio(x: dict) -> str:
+        return (f"{fmt(x['base'])} -> {fmt(x['new'])}" + (f", x{x['ratio']:.3f} [{x['interval'][0]:.3f}, {x['interval'][1]:.3f}]"
+                if x["ratio"] is not None else ", from below the counter's step") + ("" if x["slower"] else " (not shown)"))
+    lines = [f"## Slower than {found['release']}", ""]
+    for r in found["rows"]:
+        lines.append(f"- {'**open**' if r['allowed'] is None else 'allowed'}: {r['case']}" + (f" ({r['what']})" if r["what"] else "")
+                     + f": {r['series']} ({r['unit']}), shown in {r['shown']} of {len(r['rounds'])} rounds: "
+                     + "; ".join(map(ratio, r["rounds"]))
+                     + (f"; approved {r['allowed']['approved']} by {r['allowed']['by']}, {r['allowed']['source']}" if r["allowed"] else ""))
+    lines += [f"- not compared: {n['case']}: {n['series']}: {n['why']}" for n in found["not_compared"]]
+    return [*(lines if len(lines) > 2 else [*lines, "- nothing"]), ""]
+
+
+def verdict_record(timed: list[dict], policy: Policy) -> dict:
+    """What a verdict says beside its word: who decided and who only told, each second base's list, and the catalogue's
+    cases no part planned (None: a report from before it named the catalogue)."""
+    tells = telling(timed)
+    sides = {s: {"revision": rev, "release": (r.get("releases") or {}).get(s)} for r in timed for s, rev in (r.get("baselines") or {}).items()}
+    whole = {c for r in timed for c in r.get("catalogue") or {}}
+    return {"decided": {s: v for s, v in sides.items() if s not in tells}, "told": {s: v for s, v in sides.items() if s in tells},
+            "slower": second_base(timed, policy), "catalogue": len(whole),
+            "not_planned": sorted(whole - {c for r in timed for c in r.get("planned", [])}) if all(r.get("catalogue") for r in timed) else None}
+
+
+def role_lines(record: dict) -> list[str]:
+    """The verdict's first lines, from its record: which baselines decided and which only told, each second base's
+    count, and how much of the catalogue no part planned."""
+    said = {k: "; ".join(f"{s} {v['revision'][:12]} ({v['release'] or 'no release named'})" for s, v in sorted(record[k].items()))
+            for k in ("decided", "told")}
+    left = record["not_planned"]
+    return [f"- Decided against: {said['decided'] or 'no baseline'}. Only told: {said['told'] or 'none'}."] + [
+        f"- Slower than {f['release']}: {f['open']} open, {f['allowed']} allowed by name, {len(f['not_compared'])} not compared (listed "
+        f"below; {f['readings']} readings, so about {f['by_chance']:g} would show by chance alone)." for f in record["slower"]] + [
+        "- Not planned: " + ("not known (a report names no catalogue)." if left is None else
+                           f"{len(left)} of {record['catalogue']} cases" + (" (named at the end)." if left else "."))]
+
+
 KNOWN_FAULTS = "scripts/lib/known-faults.tsv"
 
 
@@ -3757,14 +4203,20 @@ def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLI
         lines = [f"- {e}" for e in errors] + [f"- **not the candidate's**: {e}" for e in evidence or []]
         return False, "# Release verdict\n\n" + "\n".join(lines) + "\n\n**NOT PASSED**\n"
     d = decide(parts)
-    lines = ["# Release verdict", "",
+    tells = telling(timed)
+    names = {s: frozenset.intersection(*(names_of(r.get("baselines") or {}, r.get("releases") or {}).get(s, frozenset())
+                                         for r in timed)) for s in {s for r in timed for s in r.get("baselines") or {}}}
+    record = verdict_record(timed, policy)
+    lines = ["# Release verdict", "", *role_lines(record), "",
              f"Family: {d['m']} hypotheses declared (case x series or metric x baseline, every timed part); "
              f"Holm at {gatestats.ALPHA} over p = min(max(p1, p2) / 0.9, max(p2, p3) / 0.1)"
              + (f"; {len(d['outside'])} more decided below the counter's resolution, outside it" if d["outside"] else "")
              + ".", ""]
     lines += [f"- decided below the counter's step: {h.split('|')[1]} against {h.split('|')[0]}: {h.split('|', 2)[2]}: "
-              f"{', '.join(s)}{known_note(policy, *h.split('|', 2), latest(parts, *h.split('|', 2)) if policy.accepted else None)}"
+              f"{', '.join(s)}{known_note(policy, names.get(h.split('|')[0], frozenset()), *h.split('|', 2)[1:], latest(parts, *h.split('|', 2)) if policy.accepted else None)}"
               for h, s in d["outside"].items()]
+    lines += sorted({f"- held to its own count: {case} against {side} ({r['releases'][side]}): {row['own_count']}" for r in timed
+                     for side, rows in (r.get("comparisons") or {}).items() for case, row in rows.items() if "own_count" in row})
     evidence = list(evidence or [])
     lines += [f"- **not the candidate's**: {e}" for e in evidence]
     lines += [f"- **policy**: {POLICY_FILE}: {e}" for e in policy.errors] or [
@@ -3772,7 +4224,7 @@ def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLI
         f"{len(policy.exceptions)} exceptions, {len(policy.absences)} absences, {len(policy.emerged)} emerged, {len(policy.accepted)} accepted rows"]
     known, wrong = known_lines(timed, policy)
     lines += [f"- **wrong answer**: {w}" for w in wrong] + known
-    errors = [e for rounds in parts for r in rounds for e in r["errors"]]
+    errors = [e for rounds in parts for r in rounds for e in r["errors"]] + role_errors(timed)
     other = [b for rounds in parts for r in rounds for b in r.get("other_blocking", [])]
     diagnostic = any(r["diagnostic"] for rounds in parts for r in rounds)
     blocking_losses = []
@@ -3787,21 +4239,21 @@ def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLI
         # rounds that showed it (combine_rounds: two p at most ALPHA * PAIR_WEIGHTS[0]); none, none covers it.
         shown = [(r, report) for rounds in parts for report in rounds
                  if (r := dimension_in(report, side, case, dim)) is not None and r.get("status") == "loss shown"]
-        covers = [accepted(policy.tradeoffs, side, case, dim, r, report.get("comparisons", {})) for r, report in shown]
+        covers = [accepted(policy.tradeoffs, names[side], side, case, dim, r, report.get("comparisons", {})) for r, report in shown]
         accepted_ = covers[0] if covers and all(covers) else None
         text = f"{case} against {side}: {dim}: p per round {ps}, combined {d['combined'][h]:.3g}"
         if accepted_:
             lines.append(f"- accepted trade-off: {text} (at most {accepted_['max_ratio']}, approved "
                          f"{accepted_['approved']} by {accepted_['by']}, {accepted_['source']})")
         else:
-            blocking_losses.append(text + known_note(policy, side, case, dim, shown[-1][0] if shown else None))
+            blocking_losses.append(text + known_note(policy, names[side], case, dim, shown[-1][0] if shown else None))
     lines += [f"- **confirmed loss**: {t}" for t in blocking_losses]
     # A cost appearing from below the counter's step, in any round: no statistics to wait for.
     blocking_emerged = []
     for e in (e for rounds in parts for r in rounds for e in r.get("emerged", [])):
         text = (f"{e['case']} against {e['side']}: {e['dimension']}: {fmt(e['base'])} -> {fmt(e['new'])} {e['unit']} "
                 f"(below its step of {e['step']:g} on {e['side']} in every block)")
-        if t := emerged_accepted(policy, e):
+        if t := emerged_accepted(policy, names[e["side"]], e):
             lines.append(f"- accepted emerged cost: {text} (at most {t['max']}, approved {t['approved']} by {t['by']}, "
                          f"{t['source']})")
         else:
@@ -3815,11 +4267,11 @@ def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLI
     # one the owner's absence entry names (the candidate's policy) is not compared by his decision;
     # any other hypothesis not compared blocks.
     absent = {(side, case): what for rounds in parts for r in rounds
-              for side, cases_ in (r.get("absent") or {}).items() for case, what in cases_.items()}
+              for side, cases_ in (r.get("absent") or {}).items() if side not in tells for case, what in cases_.items()}
     decided, not_compared = {}, {}
     for h, why in d["not_compared"].items():
         side, case, _ = h.split("|", 2)
-        if e := absence_of(policy, side, case):
+        if e := absence_of(policy, names[side], case):
             decided[(side, case)] = e
         else:
             not_compared[h] = why
@@ -3870,6 +4322,9 @@ def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLI
               and not diagnostic and not missing and not empty and w3c_ok and guards_ok
               and not evidence and not policy.errors and not wrong)
     word = (None if passed and d["undecided"] else passed)
+    lines += ["", *(line for f in record["slower"] for line in slower_lines(f))]
+    if record["not_planned"]:
+        lines += ["## Not planned", "", ", ".join(record["not_planned"]), ""]
     lines += ["", f"**{ {True: 'PASSED', None: 'UNDECIDED', False: 'NOT PASSED'}[word] }**"]
     return word, "\n".join(lines) + "\n"
 
@@ -4062,6 +4517,10 @@ def evidence_errors(timed: list[dict], checks: dict[str, dict | None], candidate
             errors.append(f"timed part {c.get('prefix') or '?'} on {c.get('host') or '?'}, round {c.get('round', '?')}: "
                           f"timed {rev[:12] or 'no candidate'} (tree {tree or 'unknown here'}), "
                           f"not the candidate's tree {candidate.tree}")
+        named = release_names(candidate.tree_of, report.get("baselines") or {})
+        errors += [f"baseline {s} {str(report['baselines'].get(s))[:12]} is called {r}: its tree is "
+                   f"{named.get(s, 'no release known here')}'s" for s, r in (report.get("releases") or {}).items()
+                   if named.get(s) != r]
     for kind, result in checks.items():
         r = CheckReceipt.of(result.get("receipt"))
         if r is None:
@@ -4108,6 +4567,11 @@ def release_verdict(timed: list[dict], w3c: dict | None, guards: dict | None, ca
     return passed, f"{head}\n\nCandidate: {candidate.commit} (tree {candidate.tree})\n{stack_line}{rest}"
 
 
+def tree_at(checkout: str, rev: str) -> str | None:
+    """REV's tree in CHECKOUT; None where it hasn't the commit."""
+    return git_line(checkout, "rev-parse", "--verify", "--quiet", f"{rev}^{{tree}}")
+
+
 def git_line(checkout: str, *args: str) -> str | None:
     """A git command's output in CHECKOUT, as UTF-8 (the repository's files are; never the host's
     locale codec), stripped; None when it fails."""
@@ -4137,7 +4601,9 @@ def main() -> int:
     s.add_argument("--big-gb", type=float, help="cases up to this cap run on the big host instead")
     s.add_argument("--big-host", default="the big part", help="its name in the plan's reasons")
     s.add_argument("--cases")
-    s.add_argument("--baselines", default="base,main", help="the family's baselines (declared before any result)")
+    s.add_argument("--baselines", default="base,main",
+                   help="the family's baselines (declared before any result), NAME or NAME=REV: an entry written for a "
+                        "build counts only against that revision")
     s = sub.add_parser("report")
     s.add_argument("--passes", type=Path, required=True)
     s.add_argument("--candidate", required=True)
@@ -4240,6 +4706,37 @@ def main() -> int:
     s.add_argument("--full-correctness", action="store_true",
                    help=f"a cut that claims full correctness: it needs {KNOWN_FAULTS} at the candidate, empty")
     s.add_argument("--out", type=Path)
+    s.add_argument("--json", type=Path, help="the word, who decided, each second base's list and what no part planned")
+    for command, what in (("paired", "one fix against its reference, its cost on correct controls bounded: the first look's job"),
+                          ("paired-again", "a comparison's second and last look, from the first's results")):
+        s = sub.add_parser(command, help=what)
+        if command == "paired":
+            s.add_argument("candidate", help="the fix, a commit")
+            s.add_argument("--base", required=True, help="the tree it is compared with")
+            s.add_argument("--harness", help="the revision whose fast suite and gate run (default: the candidate)")
+            s.add_argument("--control", action="append", default=[], metavar="CASE", help="a nearby correct input: it decides")
+            s.add_argument("--row", action="append", default=[], metavar="CASE=ROW", help="a control's required row (default: all it has)")
+            s.add_argument("--skips", action="append", default=[], metavar="CASE=TEXT", help="what the control doesn't do of the failing input's work")
+            s.add_argument("--changes", action="append", default=[], metavar="CASE=NAME,...", help="settings that are the change under test")
+            s.add_argument("--failing", action="append", default=[], metavar="CASE", help="the failing input: its cost is shown, it clears nothing")
+            s.add_argument("--within", type=float, default=3.0, help="the precision in percent, declared before the run (default 3)")
+            s.add_argument("--orders", type=int, default=5, help="link orders of the first look: 5, 8 or 11")
+            s.add_argument("--host", required=True, help="the timing host both looks run on")
+        else:
+            s.add_argument("results", type=Path, help="the first look's results (its job's FLEET_OUT)")
+        s.add_argument("--checkout", default=ROOT.as_posix())
+        s.add_argument("--seconds", action="append", default=[], metavar="CASE=S", help="an uncalibrated case's seconds a pass, for the estimate")
+        s.add_argument("--est-min", type=int, help="the job's estimate, instead of the planned minutes")
+        s.add_argument("--out", type=Path, help="private directory for the job file (default: overlay/jobs)")
+    s = sub.add_parser("bounded", help=f"a paired look's word from its results: exit {', '.join(f'{c} {w}' for w, c in paired.EXIT.items())}")
+    s.add_argument("results", type=Path)
+    s.add_argument("--checkout", default=ROOT.as_posix(), help="a repository that has the look's harness")
+    s = sub.add_parser("paired-ready", help="whether a paired look's trees print the settings to be compared (release-gate.sh)")
+    s.add_argument("results", type=Path)
+    s = sub.add_parser("paired-spend", help="whether a paired look may go on to a block, marking its first (release-gate.sh)")
+    s.add_argument("gate", type=Path)
+    s.add_argument("results", type=Path)
+    s.add_argument("block", type=int, help="0: before the builds")
     s = sub.add_parser("measured-at", help="the commit a side is built and timed from (release-gate.sh build)")
     s.add_argument("rev")
     s = sub.add_parser("measurement-ref", help="a pushed refs/measure/* ref and its commit, checked (check.sh push)")
@@ -4255,6 +4752,40 @@ def main() -> int:
         side = measurement_ref(str(ROOT), args.ref, args.commit, args.remote)
         print(f"{args.ref}: the measurement commit of {side[:12]}, admitted (benches/fast/measurement-sides.toml)")
         return 0
+    if args.command in ("paired", "paired-again"):
+        try:
+            return paired_command(args)
+        except paired.Refused as refused:
+            p.error(f"{args.command}: {refused}")
+    if args.command == "bounded":
+        harness = json.loads((args.results / "paired.json").read_text(encoding="utf-8"))["harness"]
+        try:  # the cases as they were run, whatever this checkout holds of them by now
+            catalog = cases_registry.load_at(args.checkout, harness)
+        except subprocess.CalledProcessError as error:
+            p.error(f"bounded: the cases of its harness {harness[:12]} aren't in {args.checkout}: {error.stderr.strip()}")
+        declared, found = paired_read(args.results, catalog)
+        word, code = paired.decide(declared, found)
+        text = paired.render(declared, found)
+        print(text)
+        verdict_ = {"word": word, "exit": code, "look": declared["look"], "problems": found["problems"],
+                    "diagnostic": found["diagnostic"], "measured": declared["measured"],
+                    "signalled": paired.signalled(found), "rows": {f"{case} {row}": r for (case, row), r in found["rows"].items()}}
+        for name, content in (("paired.md", text), ("paired-verdict.json", json.dumps(verdict_, indent=1))):
+            hosts_registry.evidence_path(args.results / name, True).write_text(content, encoding="utf-8")
+        return code
+    if args.command == "paired-ready":
+        problems, silent = paired_ready(args.results)
+        if problems:
+            print("\n".join(["refused before timing: " + problems[0], *problems[1:]]), file=sys.stderr)
+            return 1
+        print("\n".join(f"{case}: settings not checked: a diagnostic, which clears nothing" for case in silent)
+              or "both trees run with the settings declared")
+        return 0
+    if args.command == "paired-spend":
+        if why := paired.spend(args.gate, args.results, args.block):
+            print(why, file=sys.stderr)
+            return 1
+        return 0
     if args.command == "data":
         wanted = set(args.cases.split(",")) if args.cases else None
         lines, ok = data_state([c for c in cases_registry.load() if wanted is None or c["name"] in wanted], args.make)
@@ -4264,8 +4795,9 @@ def main() -> int:
         catalog = cases_registry.load()
         run, not_run, elsewhere = plan(catalog, args.max_gb, args.cases.split(",") if args.cases else None,
                                        args.min_gb, args.big_gb, args.big_host)
-        baselines = ("base",) if os.environ.get("GATE_LANDING") else tuple(filter(None, args.baselines.split(",")))
-        family = family_of(catalog, run, baselines)
+        baselines = {name: rev for name, _, rev in (b.partition("=") for b in args.baselines.split(",") if b)
+                     if name == "base" or not os.environ.get("GATE_LANDING")}
+        family = family_of(catalog, run, baselines, stated_releases())
         print(json.dumps({"run": run, "not_run": not_run, "elsewhere": elsewhere, "family": family}, indent=1))
         return 0
     if args.command == "landing-round-two":
@@ -4309,7 +4841,8 @@ def main() -> int:
             summary = gate(passes, sides, args.candidate, [s for s in args.require.split(",") if s], args.harness_revision,
                            args.min_blocks, args.diagnostic, pairs(args.not_run, "--not-run"),
                            cases_registry.load(), pairs(args.elsewhere, "--elsewhere"), context, family, floor,
-                           timing_errors=errors, require_valid_passes=landing_pairing, confirm_layout=not landing)
+                           timing_errors=errors, require_valid_passes=landing_pairing, confirm_layout=not landing,
+                           releases=stated_releases())
         except ValueError as error:
             p.error(str(error))
         summary["timing_inputs"], summary["watch"] = timing, watch["verdict"]
@@ -4356,6 +4889,8 @@ def main() -> int:
             results = args.passes.parent if first is not None else args.json.parent
             record, _ = newest_attempt(results, "timed")
         summary["attempt"] = record["attempt"] if record else None
+        if record and record.get("paired"):
+            summary["paired"] = record["paired"]
         summary["timing"] = round_timing(summary)
         text = render(summary, first)
         print(text)
@@ -4619,7 +5154,7 @@ def main() -> int:
     # The policy as the candidate's tree holds it; a tree without the file accepts nothing.
     policy = load_policy(git_line(args.checkout, "show", f"{commit}:{POLICY_FILE}") or "")
     candidate = Candidate(commit, git_line(args.checkout, "rev-parse", f"{commit}^{{tree}}") or "",
-                          lambda rev: git_line(args.checkout, "rev-parse", "--verify", "--quiet", f"{rev}^{{tree}}"))
+                          lambda rev: tree_at(args.checkout, rev))
     # What the candidate's tree requires of its checks: its kits, suites and guards.
     contract = load_contract(*(git_line(args.checkout, "show", f"{commit}:{rel}") for rel in CONTRACT_FILES))
     timed = [json.loads(path.read_text(encoding="utf-8")) for path in args.timed]
@@ -4639,9 +5174,13 @@ def main() -> int:
                                    [newest_attempt(path.parent, "timed") for path in args.timed], stack,
                                    open_faults, args.full_correctness)
     print(text)
-    if args.out:
-        hosts_registry.evidence_path(args.out, any(private_report(report) for report in timed),
-                                     args.checkout).write_text(text, encoding="utf-8")
+    refused = round_input_errors(rounds_of(timed)) or confirmation_round_errors(rounds_of(timed))
+    record = {"candidate": commit, "tree": candidate.tree, "word": {True: "PASSED", None: "UNDECIDED", False: "NOT PASSED"}[passed],
+              **({} if refused else verdict_record(timed, policy))}
+    for path, content in ((args.out, text), (args.json, json.dumps(record, indent=1) + "\n")):
+        if path:
+            hosts_registry.evidence_path(path, any(private_report(report) for report in timed),
+                                         args.checkout).write_text(content, encoding="utf-8")
     # Undecided is its own exit, never a pass's: nothing else blocks, a timed row is neither confirmed nor bounded.
     return 0 if passed else UNDECIDED_EXIT if passed is None else 1
 

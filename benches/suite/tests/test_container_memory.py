@@ -310,7 +310,8 @@ class LoadsAndKitsKeepTheKind(unittest.TestCase):
         for adapter in (adapters.Virtuoso(), adapters.Rdf4j()):
             with self.subTest(adapter=adapter.key), tempfile.TemporaryDirectory() as tmp:
                 ctx = SimpleNamespace(runtime=self.docker(120), logs=Path(tmp), dry=False, timeout_s=5,
-                                      name=lambda s: s, listen=lambda port, **kw: port)
+                                      name=lambda s: s, listen=lambda port, **kw: port,
+                                      setting=lambda key, default="": default)
                 adapter.server = object()
                 with patch.object(adapter, "spec", return_value=runtime.Spec("load", "image", [])), \
                         patch.object(adapter, "start", return_value=Endpoint("http://q", "http://u")), \
@@ -473,6 +474,19 @@ class NoRankingOnOtherKinds(unittest.TestCase):
         records = [{"id": "r", "started": "2026-11-11", "host": "h", "commit": "c", "versus": [entry]}]
         text = standings.render(records, {"nrese": {}, "qlever": {"publish": "free"}}, Path("."))
         self.assertIn("no ratio (sampled)", text)
+
+    def test_the_standings_show_loads_that_hold_different_work_as_both_times(self):
+        """versus.py gives a load ratio only where both sides' loads hold the same work; else both times and
+        what each holds. The page says that in words."""
+        unlike = {"nrese_ms": 733.4, "their_ms": 1200.0, "nrese_holds": "parsing, indexes", "their_holds": ""}
+        for load, cell in ((0.61, "| 0.61 |"), (None, "| - |"),
+                           (unlike, "| no ratio: 733 ms (parsing, indexes) against 1200 ms (not said) |")):
+            with self.subTest(load=load):
+                entry = {"case": "c", "semantics": "plain", "system": "qlever", "answers": "ok", "timed": "1/1",
+                         "verdict": "tie", **({"load": load} if load else {})}
+                records = [{"id": "r", "started": "2026-11-11", "host": "h", "commit": "c", "versus": [entry]}]
+                text = standings.render(records, {"nrese": {}, "qlever": {"publish": "free"}}, Path("."))
+                self.assertIn(cell, next(x for x in text.splitlines() if x.startswith("| c |")))
 
     def test_the_standings_rank_a_stored_ratio_only_of_anon_kernel(self):
         """The ledger keeps entries written before the refusal ({ratio 2, kind sampled}); the

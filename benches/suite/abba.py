@@ -84,16 +84,6 @@ class Invalid(Exception):
     """A family that can't be run: its problems, one line each."""
 
 
-def family_path(path: str | Path, repo: Path) -> str:
-    """The family's path as the jobs and NRESE_FAMILY name it: relative to the checkout `repo`."""
-    resolved = Path(path).resolve()
-    try:
-        return resolved.relative_to(Path(repo).resolve()).as_posix()
-    except ValueError:
-        raise Invalid([f"{path}: a family with cases of its own lives in the repository (benches/abba/), "
-                       "where the harness's fast suite reads them; a family of registry cases runs from anywhere"])
-
-
 def read_family(path: str | Path, repo: Path) -> tuple[str, bytes, bool]:
     """The family's name as the jobs give it, its bytes, and whether it lies in the checkout `repo`:
     env:ABBA_FAMILY (its text in that variable), a file of the repository (its relative path), or
@@ -195,11 +185,11 @@ def load_family(path: str | Path, repo: Path, catalog: list[dict] | None = None,
             continue
         if case.get("group") == "family":
             problems += [f"{where}: {p}" for p in cases_registry.problems([case], {})]
-        if not case.get("check"):
+        if not cases_registry.judged(case):
             problems.append(f"{where}: no content check (`check`): its times would count whatever it answered")
         if case.get("outcome", "ok") != "ok":
             problems.append(f"{where}: a case with a declared outcome ({case['outcome']}) isn't timed")
-        offered = [h.split("|", 2)[2] for h in rg.family_of(catalog, [case["name"]], baselines=("a",))]
+        offered = [h.split("|", 2)[2] for h in rg.family_of(catalog, [case["name"]], {"a": sides.get("a", "")})]
         wanted = entry.get("dimensions") or offered
         unknown = sorted(set(wanted) - set(offered))
         if unknown:
@@ -226,10 +216,10 @@ def select(catalog: list[dict], cases: list[str], areas: list[str]) -> list[str]
     problems = [f"no case {n!r} in benches/cases/" for n in cases if n not in by_name]
     known = {c["area"] for c in catalog}
     problems += [f"no area {a!r} (areas: {', '.join(sorted(known))})" for a in areas if a not in known]
-    timeable = lambda c: bool(c.get("check")) and c.get("outcome", "ok") == "ok"  # noqa: E731
+    timeable = lambda c: cases_registry.judged(c) and c.get("outcome", "ok") == "ok"  # noqa: E731
     for n in cases:
         if n in by_name and not timeable(by_name[n]):
-            why = "no content check" if not by_name[n].get("check") else f"a declared outcome ({by_name[n]['outcome']})"
+            why = "no content check" if not cases_registry.judged(by_name[n]) else f"a declared outcome ({by_name[n]['outcome']})"
             problems.append(f"{n}: {why}: not timed")
     for a in areas:
         if a in known and not any(timeable(c) for c in catalog if c["area"] == a):
@@ -436,7 +426,7 @@ def record_check(catalog: list[dict], record: dict, floor: int = 1, off_route_ok
         problems.append(f"{name}: {', '.join(map(str, sorted(set(map(str, e['status'])))))}"
                         + (f" ({'; '.join(map(str, why))})" if why else "")
                         + (f", {e['unchecked']} checks unchecked" if e["unchecked"] else ""))
-    series = [d[len("time/"):] for d in (h.split("|", 2)[2] for h in rg.family_of(catalog, [name], baselines=("a",)))
+    series = [d[len("time/"):] for d in (h.split("|", 2)[2] for h in rg.family_of(catalog, [name], {"a": ""}))
               if d.startswith("time/")]
     unchecked, short = record_problems(record, series, floor, sorted(case.get("check") or {}),
                                        case.get("tool", "perf_lab") == "perf_lab")
@@ -525,10 +515,10 @@ def judge(family: dict, results: Path) -> tuple[list[str], dict | None, dict | N
     # The A-A' arm: A' against A and A against A', each over the family's dimensions; any
     # difference Holm finds there is the instrument's, and the round says nothing.
     aa = rg.gate(of("a", "a2"), {"a2": a, "a": a}, "a2", ["a"], harness, family["blocks"], catalog=catalog,
-                 context=context, family=family["hypotheses"], baseline_candidate=True)
+                 context=context, family=family["hypotheses"], baseline_candidate=True, chosen_rows=True)
     back = rg.gate(of("a", "a2"), {"a": a, "a2": a}, "a", ["a2"], harness, family["blocks"], catalog=catalog,
                    context=context, family=[h.replace("a|", "a2|", 1) for h in family["hypotheses"]],
-                   baseline_candidate=True)
+                   baseline_candidate=True, chosen_rows=True)
     problems += [f"A-A' arm: {e}" for e in aa["errors"] + back["errors"]]
     rejected = gatestats.holm({**{("aa", h): p for h, p in aa["pvalues"].items()},
                                **{("back", h): p for h, p in back["pvalues"].items()}})
@@ -549,7 +539,7 @@ def judge(family: dict, results: Path) -> tuple[list[str], dict | None, dict | N
              "cases": {case: {d: max(sd, hosts.get(case, {}).get(d, 0.0)) for d, sd in dims.items()}
                        for case, dims in own.items()}}
     ab = rg.gate(of("a", "b"), {"b": family["sides"]["b"], "a": a}, "b", ["a"], harness, family["blocks"],
-                 catalog=catalog, context=context, family=family["hypotheses"], floor=floor)
+                 catalog=catalog, context=context, family=family["hypotheses"], floor=floor, chosen_rows=True)
     ab.update(timing_inputs=timing, applied_floor=floor)
     problems += ab["errors"] + ab["blocking"]
     # B's own numbers where a hypothesis wasn't compared: what was measured, though nothing was tested.

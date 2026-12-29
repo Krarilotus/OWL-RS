@@ -79,10 +79,7 @@ fn quads_past_the_envelope_are_refused_before_they_are_copied() {
     });
     eprintln!("measured: refused at peak {peak} bytes");
     let error = outcome.expect_err("past the envelope");
-    assert!(
-        error.to_string().contains("memory"),
-        "a memory refusal: {error}"
-    );
+    assert!(error.is_memory_limit(), "a memory refusal: {error:?}");
     assert!(
         peak <= (1 << 20) + SCRATCH,
         "{} KiB held at the peak: past the envelope's 1 MiB",

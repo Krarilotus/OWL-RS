@@ -15,7 +15,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use nrese_rdf::{BlankNode, Dataset, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
+use nrese_rdf::{
+    BlankNode, Dataset, DatatypeRef, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term,
+};
 use nrese_rdf_io::n3::{N3Parser, N3Quad, N3Term};
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_reasoner::ir::Vocabulary;
@@ -127,7 +129,7 @@ impl Terms {
             }
             N3Term::Literal(l) => match l.language() {
                 Some(language) => self.language_literal(l.value(), language),
-                None => self.literal(l.value(), l.datatype().as_str()),
+                None => self.literal(l.value(), DatatypeRef::new(l.datatype()).ok()?),
             },
             _ => return None,
         })
@@ -140,12 +142,9 @@ impl Vocabulary for Terms {
         self.keep(id, NamedNode::new_unchecked(iri).into())
     }
 
-    fn literal(&mut self, lexical: &str, datatype: &str) -> u64 {
+    fn literal(&mut self, lexical: &str, datatype: DatatypeRef<'_>) -> u64 {
         let id = self.ids.literal(lexical, datatype);
-        self.keep(
-            id,
-            Literal::new_typed_literal(lexical, NamedNode::new_unchecked(datatype)).into(),
-        )
+        self.keep(id, Literal::new_typed_literal(lexical, datatype).into())
     }
 
     fn language_literal(&mut self, lexical: &str, language: &str) -> u64 {

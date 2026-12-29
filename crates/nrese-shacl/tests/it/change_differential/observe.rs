@@ -176,6 +176,18 @@ fn delta<K: Clone + Ord>(
         .collect()
 }
 
+/// Whether a failure is graph-wide: an unsupported `sh:entailment`, which has no focus node
+/// and fails every validation (SHACL §1.5).
+fn graph_wide(failure: &str) -> bool {
+    failure.starts_with("the shapes graph asks for the entailment regime")
+}
+
+/// What either entry point is expected to report, given the full validations `before` and
+/// `after`. Results: each key new after, once. Failures: the graph-wide ones after, always.
+/// Focus-node failures, by text: at least the copies after beyond those before, and at most
+/// the copies after. A failure is the same on both sides by its shape, focus node and source,
+/// which its text doesn't tell: a failure moved to another source is a new one under the same
+/// text, so between the bounds (rows pin the exact count).
 pub(crate) fn compare(
     before: &Observation,
     after: &Observation,
@@ -188,9 +200,31 @@ pub(crate) fn compare(
         .cloned()
         .map(|key| (key, 1))
         .collect();
+    let mut failures = BTreeMap::new();
+    for (failure, &count) in &after.failures {
+        let expected = if graph_wide(failure) {
+            count
+        } else {
+            let earlier = before.failures.get(failure).copied().unwrap_or_default();
+            let reported = actual.failures.get(failure).copied().unwrap_or_default();
+            reported.clamp(count.saturating_sub(earlier), count)
+        };
+        if expected > 0 {
+            failures.insert(failure.clone(), expected);
+        }
+    }
+    let expected = Observation {
+        results: expected,
+        failures,
+    };
+    difference(&expected, actual)
+}
+
+/// Every key the two observations count differently.
+pub(crate) fn difference(expected: &Observation, actual: &Observation) -> Deviation {
     Deviation {
-        results: delta(&expected, &actual.results, |key| format!("{key:?}")),
-        failures: delta(&after.failures, &actual.failures, Clone::clone),
+        results: delta(&expected.results, &actual.results, |key| format!("{key:?}")),
+        failures: delta(&expected.failures, &actual.failures, Clone::clone),
     }
 }
 
@@ -199,7 +233,8 @@ mod tests {
     use super::*;
 
     // Spec: the SHACL change differential expects one copy of each introduced
-    // key and every post-state failure, including repeated failures.
+    // key and, on a shapes change, every post-state failure the state before didn't have,
+    // repeated failures included.
     #[test]
     fn compare_counts_results_and_failures_independently() {
         let node = NamedNode::new_unchecked("urn:focus");
@@ -241,6 +276,48 @@ mod tests {
                 }
             )])
         );
+    }
+
+    // Spec (design 9a §6.3): a focus-node failure is expected at least as often as the
+    // state after has it beyond the state before, and at most as often as the state after
+    // has it; a graph-wide failure is expected as often as the state after has it.
+    #[test]
+    fn focus_failures_are_bounded_and_graph_wide_ones_exact() {
+        let (focus, wide) = (
+            "a SPARQL constraint at focus node <urn:n>: failed",
+            "the shapes graph asks for the entailment regime <urn:e> (sh:entailment), \
+             which this processor doesn't support",
+        );
+        let observed = |failures: &[(&str, usize)]| Observation {
+            results: BTreeMap::new(),
+            failures: failures.iter().map(|&(f, n)| (f.to_owned(), n)).collect(),
+        };
+        let (before, after) = (observed(&[(focus, 1)]), observed(&[(focus, 3), (wide, 1)]));
+        let count = |expected, actual| Count { expected, actual };
+        for (actual, deviation) in [
+            (observed(&[(focus, 2), (wide, 1)]), vec![]),
+            (observed(&[(focus, 3), (wide, 1)]), vec![]),
+            (
+                observed(&[(focus, 1), (wide, 1)]),
+                vec![(focus, count(2, 1))],
+            ),
+            (
+                observed(&[(focus, 4), (wide, 1)]),
+                vec![(focus, count(3, 4))],
+            ),
+            (observed(&[(focus, 2)]), vec![(wide, count(1, 0))]),
+        ] {
+            let expected: Delta = deviation
+                .into_iter()
+                .map(|(failure, count)| (failure.to_owned(), count))
+                .collect();
+            assert_eq!(
+                compare(&before, &after, &actual).failures,
+                expected,
+                "{:?}",
+                actual.failures
+            );
+        }
     }
 
     // Spec: a deviation names each key's direction (missed, duplicate, extra) with its

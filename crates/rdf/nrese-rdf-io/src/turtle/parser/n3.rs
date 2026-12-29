@@ -11,6 +11,7 @@ use nrese_rdf::{BlankNode, GraphName, Literal, NamedNode, NamedNodeRef, Variable
 
 use super::{Kind, Lit, Step, Term, Token, Triple, TurtleParser};
 use crate::n3::{N3Quad, N3Term};
+use crate::repair::read_datatype;
 
 const OWL_SAME_AS: NamedNodeRef<'static> =
     NamedNodeRef::new_unchecked("http://www.w3.org/2002/07/owl#sameAs");
@@ -80,10 +81,9 @@ impl<R: Read> TurtleParser<'_, R> {
                             direction,
                         )
                     }
-                    Lit::Typed(datatype) => Literal::new_typed_literal(
-                        value,
-                        NamedNode::new_unchecked(self.span(datatype)),
-                    ),
+                    Lit::Typed(datatype) => {
+                        Literal::new_typed_literal(value, read_datatype(self.span(datatype)))
+                    }
                     Lit::TypedStatic(datatype) => Literal::new_typed_literal(value, datatype),
                 })
             }

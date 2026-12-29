@@ -58,9 +58,9 @@ impl Rng {
 
 /// A role: a property, or its inverse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct Role {
-    property: usize,
-    inverse: bool,
+pub(crate) struct Role {
+    pub(crate) property: usize,
+    pub(crate) inverse: bool,
 }
 
 impl Role {
@@ -82,18 +82,18 @@ impl Role {
 
 /// A basic concept on the left of an inclusion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Basic {
+pub(crate) enum Basic {
     Class(usize),
     Exists(Role),
 }
 
 /// The TBox as the chase reads it.
 #[derive(Debug, Default)]
-struct Tbox {
+pub(crate) struct Tbox {
     /// `left ⊑ class`.
     inclusions: Vec<(Basic, usize)>,
     /// `left ⊑ ∃role.filler`.
-    generating: Vec<(Basic, Role, Option<usize>)>,
+    pub(crate) generating: Vec<(Basic, Role, Option<usize>)>,
     /// `sub ⊑ sup`, closed under inverses.
     roles: Vec<(Role, Role)>,
     turtle: Vec<String>,
@@ -109,7 +109,7 @@ impl Tbox {
 
 /// Axioms beyond OWL 2 QL, and equalities in the data.
 #[derive(Debug, Default)]
-struct Extras {
+pub(crate) struct Extras {
     /// `p ∘ q ⊑ r` (a transitive `p` is `p ∘ p ⊑ p`).
     chains: Vec<(usize, usize, usize)>,
     functional: Vec<usize>,
@@ -295,13 +295,13 @@ fn random_tbox(rng: &mut Rng) -> Tbox {
 
 /// A query term: a variable or an individual.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum T {
+pub(crate) enum T {
     Var(usize),
     Ind(usize),
 }
 
 #[derive(Debug, Clone)]
-enum QAtom {
+pub(crate) enum QAtom {
     Class(T, usize),
     Role(T, usize, T),
 }
@@ -321,10 +321,10 @@ fn query_families(atoms: &[QAtom]) -> u8 {
     })
 }
 
-struct Query {
-    atoms: Vec<QAtom>,
-    vars: usize,
-    answers: Vec<usize>,
+pub(crate) struct Query {
+    pub(crate) atoms: Vec<QAtom>,
+    pub(crate) vars: usize,
+    pub(crate) answers: Vec<usize>,
 }
 
 impl Query {
@@ -406,12 +406,13 @@ fn random_query(rng: &mut Rng) -> Query {
     }
 }
 
-/// The chase: elements `0..INDIVIDUALS` are the individuals, the others anonymous.
-struct Chase {
+/// The chase: elements `0..named` are the individuals, the others anonymous.
+pub(crate) struct Chase {
+    named: usize,
     depth: Vec<usize>,
     types: HashSet<(usize, usize)>,
     /// `(subject, property, object)`.
-    edges: HashSet<(usize, usize, usize)>,
+    pub(crate) edges: HashSet<(usize, usize, usize)>,
     /// `(element, role)` for each element with an edge of the role.
     has: HashSet<(usize, Role)>,
     /// Union-find: each element's representative is the least of its class, so a class
@@ -484,7 +485,7 @@ impl Chase {
 
     /// The individuals an element stands for.
     fn names(&self, x: usize) -> Vec<usize> {
-        (0..INDIVIDUALS).filter(|&i| self.find(i) == x).collect()
+        (0..self.named).filter(|&i| self.find(i) == x).collect()
     }
 
     /// The certain answers with each element written as every individual it is.
@@ -519,12 +520,34 @@ impl Chase {
         max_depth: usize,
         max_elements: usize,
     ) -> Option<Self> {
+        Self::run_over(
+            INDIVIDUALS,
+            tbox,
+            extras,
+            types,
+            edges,
+            max_depth,
+            max_elements,
+        )
+    }
+
+    /// [`Self::run`] over `named` individuals.
+    pub(crate) fn run_over(
+        named: usize,
+        tbox: &Tbox,
+        extras: &Extras,
+        types: &[(usize, usize)],
+        edges: &[(usize, usize, usize)],
+        max_depth: usize,
+        max_elements: usize,
+    ) -> Option<Self> {
         let mut chase = Self {
-            depth: vec![0; INDIVIDUALS],
+            named,
+            depth: vec![0; named],
             types: types.iter().copied().collect(),
             edges: HashSet::new(),
             has: HashSet::new(),
-            rep: (0..INDIVIDUALS).collect(),
+            rep: (0..named).collect(),
         };
         for &edge in edges {
             chase.add_edge(edge);
@@ -649,7 +672,7 @@ impl Chase {
     /// Each connected part of the query is matched on its own (its answer variables on
     /// individuals only; a part without them until its first match), and the parts'
     /// answers combined.
-    fn answers(&self, query: &Query) -> BTreeSet<Vec<usize>> {
+    pub(crate) fn answers(&self, query: &Query) -> BTreeSet<Vec<usize>> {
         let mut by_property: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
         for &(x, p, y) in &self.edges {
             by_property.entry(p).or_default().push((x, y));
@@ -717,7 +740,7 @@ impl Chase {
                 T::Ind(i) => (self.find(i) == x).then_some(None),
                 T::Var(v) => match assignment[v] {
                     Some(y) => (y == x).then_some(None),
-                    None if answer(v) && x >= INDIVIDUALS => None,
+                    None if answer(v) && x >= self.named => None,
                     None => {
                         assignment[v] = Some(x);
                         Some(Some(v))
@@ -892,14 +915,10 @@ fn cases(witnesses: Option<&[usize]>) -> usize {
 /// Replay the pinned QL cases when the tier is unset or `landing`, with no QL or fuzz seed or count.
 fn pinned() -> bool {
     !crate::support::nightly()
-        && [
-            "NRESE_QL_CASES",
-            "NRESE_QL_SEED",
-            "NRESE_FUZZ_CASES",
-            "NRESE_FUZZ_SEED",
-        ]
-        .iter()
-        .all(|knob| std::env::var_os(knob).is_none())
+        && !nrese_seed::is_given()
+        && ["NRESE_QL_CASES", "NRESE_QL_SEED", "NRESE_FUZZ_CASES"]
+            .iter()
+            .all(|knob| std::env::var_os(knob).is_none())
 }
 
 // Case 1 catches a fault that drops certain answers. Case 22 catches one that drops EXISTS answers.
@@ -1598,6 +1617,9 @@ fn existentials_bounded_restrictions_force_are_answered_or_reported() {
 /// - D16-492: `A ⊑ ∃R.C` and `A ⊑ ∀R.B` with `a : A`: `a`'s anonymous
 ///   `R`-successor is a `B`, so some individual is.
 ///
+/// - `∃d.xsd:integer ⊑ A`, `A ⊑ B` and `A ≡ ∃d.xsd:integer`, each with `d(a, 1)`: `a : B`,
+///   `a : A`.
+///
 /// Answered false, or reported `unsound`: under DL44's schema, `NOT EXISTS` of the loop.
 ///
 /// Guards, each with its specified answer, compared first. A guard can still
@@ -1791,6 +1813,42 @@ fn axioms_outside_the_profile_are_answered_or_reported() {
                  :a a :A ."
             ),
             format!("ASK {{ ?x a <{E}B> }}"),
+        ),
+        // A value in the range puts `a` in the class: OWL 2 QL's grammar takes any of its
+        // ranges on the left, and neither its rules nor the rewriting reads one.
+        (
+            format!(
+                "{head}:d a owl:DatatypeProperty . [ a owl:Restriction ; owl:onProperty :d ;
+                     owl:someValuesFrom <http://www.w3.org/2001/XMLSchema#integer> ]
+                     rdfs:subClassOf :A . :A rdfs:subClassOf :B .
+                 :a :d 1 ."
+            ),
+            format!("ASK {{ <{E}a> a <{E}B> }}"),
+        ),
+        (
+            format!(
+                "{head}:d a owl:DatatypeProperty . :A owl:equivalentClass
+                     [ a owl:Restriction ; owl:onProperty :d ;
+                       owl:someValuesFrom <http://www.w3.org/2001/XMLSchema#integer> ] .
+                 :a :d 1 ."
+            ),
+            format!("ASK {{ <{E}a> a <{E}A> }}"),
+        ),
+        // An intersection that names one class twice is that class (OWL 2 Direct Semantics,
+        // Table 4), on the left of an inclusion and in that direction of an equivalence.
+        (
+            format!(
+                "{head}[ a owl:Class ; owl:intersectionOf ( :A :A ) ] rdfs:subClassOf :B .
+                 :a a :A ."
+            ),
+            format!("ASK {{ <{E}a> a <{E}B> }}"),
+        ),
+        (
+            format!(
+                "{head}:B owl:equivalentClass [ a owl:Class ; owl:intersectionOf ( :A :A ) ] .
+                 :a a :A ."
+            ),
+            format!("ASK {{ <{E}a> a <{E}B> }}"),
         ),
     ];
     // Not entailed: a missed loop must not certify `true` (sound-only is no cover).
@@ -2327,7 +2385,7 @@ fn select_rows(payload: &[u8]) -> Vec<String> {
 fn an_unreadable_equality_names_no_individual() {
     use std::sync::Arc;
 
-    use nrese_sparql::GraphAccess;
+    use nrese_sparql::{GraphAccess, GraphPatterns};
     use nrese_store::{ReadScope, SparqlUpdateRequest};
 
     let store = StoreService::new(StoreConfig {
@@ -2347,8 +2405,11 @@ fn an_unreadable_equality_names_no_individual() {
     store.rematerialise(Ruleset::Owl2Ql).unwrap();
     store.use_reasoning_rules(Some(Ruleset::Owl2Ql.into()));
     let scope = ReadScope::Graphs(Arc::new(GraphAccess {
-        graphs: vec!["http://e/open".to_owned()],
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: vec!["http://e/open".to_owned()],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..GraphAccess::default()
@@ -2385,7 +2446,7 @@ fn an_unreadable_equality_names_no_individual() {
 fn rewritten_answers_follow_the_readers_graph_access() {
     use std::sync::Arc;
 
-    use nrese_sparql::GraphAccess;
+    use nrese_sparql::{GraphAccess, GraphPatterns};
     use nrese_store::{ReadScope, SparqlUpdateRequest};
 
     // Rewriting over the owl2-rl closure is asked for (`auto` is owl2-ql only).
@@ -2409,8 +2470,11 @@ fn rewritten_answers_follow_the_readers_graph_access() {
     store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
     let reader = |inferred: bool, by_support: bool| {
         ReadScope::Graphs(Arc::new(GraphAccess {
-            graphs: vec!["http://e/open".to_owned()],
-            default_graph: true,
+            patterns: GraphPatterns {
+                graphs: vec!["http://e/open".to_owned()],
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
             inferred,
             inferred_by_support: by_support,
             ..GraphAccess::default()
@@ -2931,7 +2995,7 @@ fn negation_and_exists_answer_as_the_chase() {
 fn restricted_readers_get_nothing_from_graphs_they_cant_read() {
     use std::sync::Arc;
 
-    use nrese_sparql::GraphAccess;
+    use nrese_sparql::{GraphAccess, GraphPatterns};
     use nrese_store::{ReadScope, SparqlUpdateRequest};
 
     let store = StoreService::new(StoreConfig {
@@ -2960,8 +3024,11 @@ fn restricted_readers_get_nothing_from_graphs_they_cant_read() {
     store.rematerialise(Ruleset::Owl2Rl).unwrap();
     store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
     let supported = ReadScope::Graphs(Arc::new(GraphAccess {
-        graphs: vec!["http://e/open".to_owned()],
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: vec!["http://e/open".to_owned()],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..GraphAccess::default()
@@ -3161,8 +3228,11 @@ fn a_reader_of_some_graphs_over_a_store_in_quarantine_under_owl2_ql_is_not_compl
     assert_quarantined(&store);
     store.use_reasoning_rules(Some(Ruleset::Owl2Ql.into()));
     let reader = nrese_store::ReadScope::Graphs(std::sync::Arc::new(nrese_sparql::GraphAccess {
-        graphs: vec![format!("{E}open")],
-        default_graph: true,
+        patterns: nrese_sparql::GraphPatterns {
+            graphs: vec![format!("{E}open")],
+            default_graph: true,
+            ..nrese_sparql::GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..nrese_sparql::GraphAccess::default()
@@ -3295,8 +3365,11 @@ fn a_rulesets_own_closure_keeps_its_status_for_copied_annotations() {
 /// and not `:hidden`.
 fn reader_by_support() -> nrese_store::ReadScope {
     nrese_store::ReadScope::Graphs(std::sync::Arc::new(nrese_sparql::GraphAccess {
-        graphs: vec![format!("{E}open")],
-        default_graph: true,
+        patterns: nrese_sparql::GraphPatterns {
+            graphs: vec![format!("{E}open")],
+            default_graph: true,
+            ..nrese_sparql::GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..nrese_sparql::GraphAccess::default()
@@ -3517,6 +3590,107 @@ fn ql_completeness_for_a_reader_by_support_depends_on_the_grant() {
             "the reason must name the grant: {status:?}"
         );
     }
+}
+
+/// Spec (docs/spec/reasoning-semantics.md, "What `complete` refers to": no certain answer under
+/// the OWL 2 Direct Semantics is missing; data without a model entails every answer): a reader
+/// by support whose own graphs have no model isn't told `complete` while a row is missing,
+/// whether or not the store checks its consistency. Every graph here is one it reads. That
+/// each has no model is worked by hand, so each entails `:z a :D`, which no rule derives.
+#[test]
+fn a_reader_by_support_over_graphs_without_a_model_isnt_told_complete() {
+    use nrese_store::QlConsistency::{Off, On};
+    // The shape, whether the consistency check leaves it undecided, and its data.
+    let cases = [
+        (
+            "an existential's filler in two disjoint classes",
+            false,
+            ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :w ; owl:someValuesFrom owl:Thing ] . \
+             :w a owl:ObjectProperty ; rdfs:range :B , :C . :B owl:disjointWith :C . :m a :A .",
+        ),
+        (
+            "a member of a class and of one under its complement",
+            false,
+            ":N rdfs:subClassOf [ a owl:Class ; owl:complementOf :M ] . :M a owl:Class . :m a :M , :N .",
+        ),
+        (
+            "a member of a class and of its complement",
+            false,
+            ":N owl:equivalentClass [ a owl:Class ; owl:complementOf :M ] . :M a owl:Class . :m a :M , :N .",
+        ),
+        (
+            "a member of two of all disjoint classes",
+            false,
+            "[] a owl:AllDisjointClasses ; owl:members ( :M :N ) . :M a owl:Class . :N a owl:Class . :m a :M , :N .",
+        ),
+        (
+            "a member of two parts of a disjoint union",
+            true,
+            ":U a owl:Class ; owl:disjointUnionOf ( :M :N ) . :M a owl:Class . :N a owl:Class . :m a :M , :N .",
+        ),
+        (
+            "a pair in two of all disjoint properties",
+            false,
+            "[] a owl:AllDisjointProperties ; owl:members ( :p :q ) . :p a owl:ObjectProperty . \
+             :q a owl:ObjectProperty . :m :p :n ; :q :n .",
+        ),
+        (
+            "a pair under the bottom property",
+            false,
+            ":p a owl:ObjectProperty ; rdfs:subPropertyOf owl:bottomObjectProperty . :m :p :n .",
+        ),
+        (
+            "a pair and its negative assertion",
+            true,
+            "[] a owl:NegativePropertyAssertion ; owl:sourceIndividual :m ; owl:assertionProperty :p ; \
+             owl:targetIndividual :n . :p a owl:ObjectProperty . :m :p :n .",
+        ),
+        (
+            "at most none, and one",
+            true,
+            ":M a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; \
+             owl:maxCardinality \"0\"^^xsd:nonNegativeInteger ] . :p a owl:ObjectProperty . :m a :M ; :p :n .",
+        ),
+        (
+            "every value in owl:Nothing, and one",
+            true,
+            ":M a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; \
+             owl:allValuesFrom owl:Nothing ] . :p a owl:ObjectProperty . :m a :M ; :p :n .",
+        ),
+        (
+            "an ill-typed literal",
+            true,
+            ":v a owl:DatatypeProperty . :m :v \"abc\"^^xsd:integer .",
+        ),
+    ];
+    let query = "SELECT ?x { ?x a :D }";
+    let mut wrong = Vec::new();
+    for (shape, undecided, data) in cases {
+        // Where the check finds the clash, the store is in quarantine: another cell's rule.
+        let settings: &[_] = if undecided { &[Off, On] } else { &[Off] };
+        for &setting in settings {
+            let config = StoreConfig::in_memory().with_ql_consistency(setting);
+            let store = StoreService::new(config).unwrap();
+            crate::support::load_past_the_pipeline(
+                &store,
+                &format!(
+                    "@prefix : <{E}> . @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+                     @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+                     @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n\
+                     :D a owl:Class . :z a owl:NamedIndividual . {data}"
+                ),
+            );
+            store.rematerialise(Ruleset::Owl2Ql).unwrap();
+            store.use_reasoning_rules(Some(Ruleset::Owl2Ql.into()));
+            let rows = rows_of(&store, query, reader_by_support());
+            let (status, _) = rewritten_read(&store, query, reader_by_support());
+            let missing = !rows.contains(&format!("<{E}z>"));
+            if missing && status_class(&status) == "complete" {
+                wrong.push(format!("{shape}, check {setting:?}: {rows:?}, {status}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Spec: a query without a search answers the same through the store whatever the rewriting

@@ -14,8 +14,8 @@
 //! - [`Kind::Opaque`]: Rayon work of its own inside. A waiter off the pool sleeps until it
 //!   is done (it holds no pool work); a pool thread never waits for it ([`Busy`]).
 //!
-//! Every build ends once, through its [`Builder`]'s drop, in one step under the cell's lock
-//! ([`step`]): the end its builder named ([`End`]), or [`Ended::Abandoned`] where it named
+//! Every build ends once, through its [`Builder`]'s drop, in one step under the cell's lock:
+//! the end its builder named ([`End`]), or [`Ended::Abandoned`] where it named
 //! none (a panic, a slice's panic raised again in the builder, an early return, a spawn
 //! that failed). The key is free before any waiter hears the end, so the next caller builds
 //! again, and every end is counted by its kind ([`BuildCell::ends`]). A waiter waits with
@@ -25,10 +25,11 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
 use crate::budget::{Budget, BudgetExceeded, Reservation};
+use crate::lock;
 use crate::terminal::{Guard, STOP_POLL, Terminal, terminal};
 
 /// How a build runs its parallel work, and so who may wait for it (the module docs).
@@ -44,10 +45,6 @@ pub enum Kind {
 /// value (or build it some other way that waits for nothing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Busy;
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// How a build ended, named by its builder ([`Builder::end`], [`Builder::finish`]).
 pub enum End<V> {
@@ -86,121 +83,6 @@ impl<V> Clone for Ended<V> {
             Self::End(end) => Self::End(end.clone()),
             Self::Abandoned => Self::Abandoned,
         }
-    }
-}
-
-/// A key's place in the cell: no entry, or a build's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Absent,
-    Building,
-}
-
-/// What happens to a key: a claim (its owner's `kept` found nothing, or found its value),
-/// or a build's end.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Event {
-    Claim,
-    ClaimFound,
-    EndKept,
-    EndEmpty,
-    EndLater,
-    EndUnkept,
-    Abandoned,
-}
-
-/// Which counter an end adds to ([`Ends`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EndKind {
-    Kept,
-    Empty,
-    Later,
-    Unkept,
-    Abandoned,
-}
-
-/// What a claimer is answered: it builds, it joins the build under way, or it is told an
-/// end at once.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Answer {
-    Build,
-    Join,
-    Told,
-}
-
-/// One step of a key: its next phase, the claimer's answer, the counter an end adds to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Step {
-    next: Phase,
-    answer: Option<Answer>,
-    counts: Option<EndKind>,
-}
-
-/// A pair that can't happen: only a builder ends, its entry stays until its own end
-/// removes it, and a claim asks its owner's `kept` only where no build is under way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Rejected {
-    // Read by the table test; named for whoever debugs a count of them.
-    #[cfg_attr(not(test), allow(dead_code))]
-    phase: Phase,
-    #[cfg_attr(not(test), allow(dead_code))]
-    event: Event,
-}
-
-/// The cell's one transition table: every pair of a phase and an event is a row or
-/// rejected, each named, with no catch-all arm.
-#[deny(clippy::wildcard_enum_match_arm)]
-fn step(phase: Phase, event: Event) -> Result<Step, Rejected> {
-    let ended = |kind| {
-        Ok(Step {
-            next: Phase::Absent,
-            answer: None,
-            counts: Some(kind),
-        })
-    };
-    match phase {
-        Phase::Absent => match event {
-            Event::Claim => Ok(Step {
-                next: Phase::Building,
-                answer: Some(Answer::Build),
-                counts: None,
-            }),
-            Event::ClaimFound => Ok(Step {
-                next: Phase::Absent,
-                answer: Some(Answer::Told),
-                counts: None,
-            }),
-            Event::EndKept
-            | Event::EndEmpty
-            | Event::EndLater
-            | Event::EndUnkept
-            | Event::Abandoned => Err(Rejected { phase, event }),
-        },
-        Phase::Building => match event {
-            Event::Claim => Ok(Step {
-                next: Phase::Building,
-                answer: Some(Answer::Join),
-                counts: None,
-            }),
-            Event::EndKept => ended(EndKind::Kept),
-            Event::EndEmpty => ended(EndKind::Empty),
-            Event::EndLater => ended(EndKind::Later),
-            Event::EndUnkept => ended(EndKind::Unkept),
-            Event::Abandoned => ended(EndKind::Abandoned),
-            Event::ClaimFound => Err(Rejected { phase, event }),
-        },
-    }
-}
-
-/// The event of a builder's pending end at its drop: none named is `Abandoned`.
-#[deny(clippy::wildcard_enum_match_arm)]
-fn event_of<V>(pending: Option<&End<V>>) -> Event {
-    match pending {
-        Some(End::Kept(_)) => Event::EndKept,
-        Some(End::Empty) => Event::EndEmpty,
-        Some(End::Later) => Event::EndLater,
-        Some(End::Unkept(_)) => Event::EndUnkept,
-        None => Event::Abandoned,
     }
 }
 
@@ -365,17 +247,18 @@ struct Counts {
     later: AtomicU64,
     unkept: AtomicU64,
     abandoned: AtomicU64,
-    rejected: AtomicU64,
 }
 
 impl Counts {
-    fn add(&self, kind: EndKind) {
-        let counter = match kind {
-            EndKind::Kept => &self.kept,
-            EndKind::Empty => &self.empty,
-            EndKind::Later => &self.later,
-            EndKind::Unkept => &self.unkept,
-            EndKind::Abandoned => &self.abandoned,
+    /// Counts a build's end: the one its builder named, or none.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn add<V>(&self, end: Option<&End<V>>) {
+        let counter = match end {
+            Some(End::Kept(_)) => &self.kept,
+            Some(End::Empty) => &self.empty,
+            Some(End::Later) => &self.later,
+            Some(End::Unkept(_)) => &self.unkept,
+            None => &self.abandoned,
         };
         counter.fetch_add(1, Ordering::SeqCst);
     }
@@ -423,11 +306,6 @@ impl<K: Eq + Hash + Clone, V> BuildCell<K, V> {
         }
     }
 
-    /// Pairs of a phase and an event that can't happen, met nonetheless: 0.
-    pub fn rejected(&self) -> u64 {
-        self.counts.rejected.load(Ordering::SeqCst)
-    }
-
     /// Waiters asleep on `key`'s build under way (0 with none): what the tests of the cell's
     /// users hold a build for. A waiter's count dips between its sleeps: poll it.
     #[doc(hidden)]
@@ -440,11 +318,10 @@ impl<K: Eq + Hash + Clone, V> BuildCell<K, V> {
 
 impl<K: Eq + Hash + Clone, V: Send + Sync + 'static> BuildCell<K, V> {
     /// The build of `key`'s value for this caller to run, unless one is under way (then
-    /// that one), or `kept` (called under the cell's lock, briefly) finds the value kept
-    /// meanwhile (then a build ended with it: [`End::Kept`], or [`End::Empty`] for a kept
-    /// failure): a build that keeps its value before it ends is never run twice. `kept` must
-    /// not drop a [`Builder`] of this cell.
-    #[deny(clippy::wildcard_enum_match_arm)]
+    /// that one, and `kept` isn't asked), or `kept` (called under the cell's lock, briefly)
+    /// finds the value kept meanwhile (then a build ended with it: [`End::Kept`], or
+    /// [`End::Empty`] for a kept failure): a build that keeps its value before it ends is
+    /// never run twice. `kept` must not drop a [`Builder`] of this cell.
     pub fn claim(
         &self,
         key: K,
@@ -454,61 +331,27 @@ impl<K: Eq + Hash + Clone, V: Send + Sync + 'static> BuildCell<K, V> {
         // Made before the lock: its fallback takes none, and nothing of it runs under it.
         let (end, guard) = terminal(|| Ended::Abandoned);
         let mut building = lock(&self.building);
-        let running = building.get(&key).map(Arc::clone);
-        let found = match running {
-            Some(_) => None,
-            None => kept().map(|found| match found {
+        if let Some(running) = building.get(&key) {
+            return Claim::Wait(Arc::clone(running));
+        }
+        if let Some(found) = kept() {
+            drop(building);
+            guard.end(Ended::End(match found {
                 Some(value) => End::Kept(value),
                 None => End::Empty,
-            }),
-        };
-        let phase = match running {
-            Some(_) => Phase::Building,
-            None => Phase::Absent,
-        };
-        let event = match found {
-            Some(_) => Event::ClaimFound,
-            None => Event::Claim,
-        };
-        let answer = match step(phase, event) {
-            Ok(step) => step.answer,
-            Err(_) => None,
-        };
-        let told = match answer {
-            Some(Answer::Build) => {
-                let build = Build::new(kind, end);
-                building.insert(key.clone(), Arc::clone(&build));
-                drop(building);
-                return Claim::Build(Builder {
-                    cell: self,
-                    key,
-                    build,
-                    guard: Some(guard),
-                });
-            }
-            Some(Answer::Join) => match running {
-                Some(running) => {
-                    drop(building);
-                    return Claim::Wait(running);
-                }
-                None => None,
-            },
-            Some(Answer::Told) => found,
-            None => None,
-        };
-        drop(building);
-        match told {
-            Some(told) => {
-                guard.end(Ended::End(told));
-            }
-            // Never: a rejected pair, answered as a build ended `Abandoned` (the guard's
-            // fallback, as it drops), and counted.
-            None => {
-                self.counts.rejected.fetch_add(1, Ordering::SeqCst);
-            }
+            }));
+            drop(guard);
+            return Claim::Wait(Build::new(kind, end));
         }
-        drop(guard);
-        Claim::Wait(Build::new(kind, end))
+        let build = Build::new(kind, end);
+        building.insert(key.clone(), Arc::clone(&build));
+        drop(building);
+        Claim::Build(Builder {
+            cell: self,
+            key,
+            build,
+            guard: Some(guard),
+        })
     }
 
     /// The build of `key`'s value for a caller that must build whatever is kept: a build
@@ -571,34 +414,23 @@ impl<K: Eq + Hash + Clone, V> Builder<'_, K, V> {
 }
 
 impl<K: Eq + Hash + Clone, V> Drop for Builder<'_, K, V> {
-    /// The one transition of a build's end, under the cell's lock, then the build's `state`
-    /// (then the end's own): the entry removed, the end counted, the work let go, the end
-    /// recorded and the waiters woken, all in one critical section. So a waiter hears the
-    /// end only once the key is free, and the end is counted before it.
+    /// The one transition of a build's end, under the cell's lock: the entry removed, then,
+    /// under the build's `state` too (then the end's own), the end counted, the work let go,
+    /// the end recorded and the waiters woken, all in one critical section. So a waiter hears the
+    /// end only once the key is free, and the end is counted before it. (No test shows that
+    /// order: a waiter that reads the end inside this section claims, too, only once the cell's
+    /// lock is free. Nor the work let go: [`Scan::run`] has done that by then.)
     fn drop(&mut self) {
         let mut building = lock(&self.cell.building);
-        let ours = building
-            .get(&self.key)
-            .is_some_and(|build| Arc::ptr_eq(build, &self.build));
-        let phase = match ours {
-            true => Phase::Building,
-            false => Phase::Absent,
-        };
+        // Before the build's `state` is locked: no key is hashed while a waiter waits for it.
+        let ended = building.remove(&self.key);
+        debug_assert!(
+            ended.is_some_and(|build| Arc::ptr_eq(&build, &self.build)),
+            "a key's entry stays its builder's until the builder's drop"
+        );
         let mut state = lock(&self.build.state);
         let pending = state.pending.take();
-        match step(phase, event_of(pending.as_ref())) {
-            Ok(step) => {
-                if step.next == Phase::Absent {
-                    building.remove(&self.key);
-                }
-                if let Some(kind) = step.counts {
-                    self.cell.counts.add(kind);
-                }
-            }
-            Err(_) => {
-                self.cell.counts.rejected.fetch_add(1, Ordering::SeqCst);
-            }
-        }
+        self.cell.counts.add(pending.as_ref());
         state.work = None;
         // A named end recorded, else the guard's fallback (`Abandoned`) as it drops.
         let guard = self.guard.take();

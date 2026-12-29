@@ -8,12 +8,12 @@
 //! a sum mixes no two duration types.
 
 use nrese_rdf::vocab::xsd;
-use nrese_rdf::{Literal, NamedNodeRef, Term};
+use nrese_rdf::{DatatypeRef, Literal, Term};
 use nrese_xsd::{DayTimeDuration, Decimal, TimezoneOffset, YearMonthDuration};
 
 use super::value::Value;
 
-fn typed(lexical: String, datatype: NamedNodeRef<'_>) -> Term {
+fn typed(lexical: String, datatype: DatatypeRef<'_>) -> Term {
     Literal::new_typed_literal(lexical, datatype).into()
 }
 
@@ -194,7 +194,7 @@ pub(crate) fn average(values: &[Value]) -> Option<Term> {
 mod tests {
     use super::*;
 
-    fn value(lexical: &str, datatype: NamedNodeRef<'_>) -> Value {
+    fn value(lexical: &str, datatype: DatatypeRef<'_>) -> Value {
         Value::of(&typed(lexical.to_owned(), datatype))
     }
 

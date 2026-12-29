@@ -1,0 +1,3 @@
+PREFIX e: <http://example.org/fast/>
+# Many authors tie at the last count: only the count is projected, as in d-ties.
+SELECT (COUNT(*) AS ?n) WHERE { ?p e:author ?u } GROUP BY ?u ORDER BY DESC(?n) LIMIT 20

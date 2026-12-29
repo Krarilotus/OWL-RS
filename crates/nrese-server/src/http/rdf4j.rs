@@ -123,7 +123,7 @@ pub(crate) fn payload(headers: &HeaderMap, body: &Bytes) -> Result<RdfPayload, A
     Ok(RdfPayload {
         payload: body.clone(),
         format: parse_graph_content_format(header_value_str(headers.get(header::CONTENT_TYPE)))?,
-        base_iri: parse_rdf_base_iri(headers),
+        base_iri: parse_rdf_base_iri(headers)?,
     })
 }
 
@@ -136,10 +136,15 @@ fn removals(
     body: &Bytes,
 ) -> Result<Vec<StatementOp>, ApiError> {
     let data = payload(headers, body)?;
-    let preserve = param(pairs, "preserveNodeId").is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    let op = StatementOp::remove_patterns(data, contexts(pairs)?, preserve)
+    let op = StatementOp::remove_patterns(data, contexts(pairs)?, preserve_node_id(pairs))
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
     Ok(vec![op])
+}
+
+/// Whether `preserveNodeId=true`: the payload's blank-node labels name the store's nodes (RDF4J's
+/// server reads it on adds and deletes alike).
+fn preserve_node_id(pairs: &[(String, String)]) -> bool {
+    param(pairs, "preserveNodeId").is_some_and(|v| v.eq_ignore_ascii_case("true"))
 }
 
 /// Whether the body is a SPARQL update (a form with `update`, or `sparql-update`).
@@ -174,14 +179,17 @@ pub(crate) fn store_error(error: nrese_store::StoreError) -> ApiError {
     if error.is_request_error() {
         return ApiError::bad_request(error.to_string());
     }
+    if error.is_unsettled() {
+        return crate::access::unsettled(None, &error.to_string());
+    }
     crate::http::sparql::memory_stopped(&error)
         .unwrap_or_else(|| ApiError::internal(error.to_string()))
 }
 
 /// A store error of a read: 403 for a forbidden one, 503 for one refused until the store is
 /// rematerialised, 400 for the client's own (a transaction's staged write it replays, one
-/// nesting a triple term too deep among them).
-fn read_error(error: nrese_store::StoreError) -> ApiError {
+/// nesting a triple term too deep among them; a graph the asked format can't hold).
+pub(crate) fn read_error(error: nrese_store::StoreError) -> ApiError {
     match error {
         error @ nrese_store::StoreError::Forbidden(_) => ApiError::forbidden(error.to_string()),
         error if error.is_term_too_deep() => {
@@ -341,7 +349,9 @@ pub async fn repository_delete(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     guard::enforce_admin_write(&state, &authenticated).await?;
-    state.repositories().delete(&id)?;
+    tokio::task::spawn_blocking(move || state.repositories().delete(&id))
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))??;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -467,10 +477,8 @@ pub async fn statements_post(
         StatementOp::Update(update(&state.policy(), &raw, &headers, &body)?)
     } else {
         state.policy().enforce_rdf_upload_bytes(body.len())?;
-        StatementOp::Add {
-            data: payload(&headers, &body)?,
-            contexts: contexts(&pairs(&raw)?)?,
-        }
+        let (data, pairs) = (payload(&headers, &body)?, pairs(&raw)?);
+        StatementOp::add(data, contexts(&pairs)?, preserve_node_id(&pairs))
     };
     let headers = apply(&state, vec![op], &access).await?;
     Ok((StatusCode::NO_CONTENT, headers))
@@ -489,16 +497,18 @@ pub async fn statements_put(
     let state = state.for_repository(&id)?;
     let access = guard::view(&state, &identity);
     state.policy().enforce_rdf_upload_bytes(body.len())?;
-    let contexts = contexts(&pairs(&raw)?)?;
+    let pairs = pairs(&raw)?;
+    let contexts = contexts(&pairs)?;
     let ops = vec![
         StatementOp::RemoveMatching(StatementPattern {
             contexts: contexts.clone(),
             ..StatementPattern::default()
         }),
-        StatementOp::Add {
-            data: payload(&headers, &body)?,
+        StatementOp::add(
+            payload(&headers, &body)?,
             contexts,
-        },
+            preserve_node_id(&pairs),
+        ),
     ];
     let headers = apply(&state, ops, &access).await?;
     Ok((StatusCode::NO_CONTENT, headers))
@@ -799,10 +809,11 @@ pub async fn transaction_action(
         state.policy().enforce_rdf_upload_bytes(body.len())?;
     }
     let ops = match action.as_str() {
-        "ADD" => Some(vec![StatementOp::Add {
-            data: payload(&headers, &body)?,
-            contexts: contexts(&pairs)?,
-        }]),
+        "ADD" => Some(vec![StatementOp::add(
+            payload(&headers, &body)?,
+            contexts(&pairs)?,
+            preserve_node_id(&pairs),
+        )]),
         "DELETE" => Some(removals(&pairs, &headers, &body)?),
         "UPDATE" => Some(vec![StatementOp::Update(update(
             &state.policy(),
@@ -946,10 +957,7 @@ mod tests {
         );
         assert_eq!(
             term("\"1\"^^<http://www.w3.org/2001/XMLSchema#int>").unwrap(),
-            Term::from(Literal::new_typed_literal(
-                "1",
-                NamedNode::new("http://www.w3.org/2001/XMLSchema#int").unwrap()
-            ))
+            Term::from(Literal::new_typed_literal("1", nrese_rdf::vocab::xsd::INT))
         );
         assert_eq!(
             term("\"caf\\u00E9\"").unwrap(),

@@ -10,7 +10,9 @@ regression or a win shows at once.
 
 Each measured invocation uses the case's `timeout_s` in Docker and native runtimes:
 omitted means 900 seconds, explicit `0` means unlimited. For perf_lab this includes the
-first invocation's setup; repeats and sweep entries each get that limit. Every launched
+first invocation's setup; repeats and sweep entries each get that limit. The tableau tool
+takes it for each file it is handed, 300 seconds where it is omitted, and is killed once all of
+them could have used theirs, after an hour at most. Every launched
 process leaves an observation in the record (its sweep position, repeat and cache mode, exit
 status, samples, counters, peaks and checks), so a failed or partial process is kept as
 evidence and the last process can't hide an earlier one. Natively, a case's scope is ended
@@ -280,8 +282,13 @@ semantics it names, and on nothing else:
   licences; their results stay in `results/` (git-ignored).
 
 SPARQL systems go through the suite's driver (`benches/suite`, workload `fast`, tier
-`CASE~SEMANTICS`), with an NRESE server beside them on the same data, all over HTTP; the DL
-reasoners through the DL kit's image. Answer counts must equal NRESE's before a time is
+`CASE~SEMANTICS`), with an NRESE server beside them on the same data, all over HTTP. A system
+with a result cache runs with it off, then on after a restart, and each mode is compared with
+NRESE's own; one without a cache with NRESE's cache off. The DL
+reasoners through the DL kit's image. A DL reasoner, Nemo's program and NRESE beside them run
+`--runs` times, interleaved, each time once in a fresh process; the record keeps every reading
+and says what a time covers and who checked NRESE's answer (`unchecked` where no reference
+answered: then without a ratio). Answer counts must equal NRESE's before a time is
 compared. A case whose semantics only NRESE has (rdfs-full, rdfs-plus without a licence,
 owl2-ql, compact equality, canonicalisation) has no comparator: its own column.
 

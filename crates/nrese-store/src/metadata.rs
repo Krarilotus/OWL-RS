@@ -38,7 +38,11 @@ impl std::fmt::Display for WriteError {
 
 impl From<WriteError> for crate::StoreError {
     fn from(error: WriteError) -> Self {
-        crate::StoreError::Io(std::io::Error::new(error.error.kind(), error.to_string()))
+        let told = std::io::Error::new(error.error.kind(), error.to_string());
+        match error.renamed {
+            true => crate::StoreError::Unsettled(told),
+            false => crate::StoreError::Io(told),
+        }
     }
 }
 
@@ -46,23 +50,28 @@ impl From<WriteError> for crate::StoreError {
 /// beside it, synced, renamed over `file`, and the directory synced ([`nrese_engine::place`]).
 /// A path that can't be named refuses the write before anything is written.
 pub(crate) fn write(file: &Path, bytes: &[u8]) -> Result<(), WriteError> {
+    let mut staged = file.as_os_str().to_owned();
+    staged.push(STAGING);
+    let staged = Path::new(&staged);
     let dir = file.parent().unwrap_or_else(|| Path::new("."));
     name(dir).map_err(|error| WriteError {
         error,
         renamed: false,
     })?;
-    let mut staged = file.as_os_str().to_owned();
-    staged.push(STAGING);
-    let staged = std::path::PathBuf::from(staged);
     let result = (|| {
-        let mut out = File::create(&staged)?;
+        // Unlinked, never written through (it may be a link to another file); what can't be
+        // unlinked makes `create_new` fail here, before the rename.
+        let _ = fs::remove_file(staged);
+        let mut out = File::create_new(staged)?;
         out.write_all(bytes)?;
         out.sync_all()?;
         drop(out);
-        nrese_engine::place::rename(&staged, file)
+        #[cfg(test)]
+        tests::at_write(file)?;
+        nrese_engine::place::rename(staged, file)
     })();
     if let Err(error) = result {
-        let _ = fs::remove_file(&staged);
+        let _ = fs::remove_file(staged);
         return Err(WriteError {
             error,
             renamed: false,
@@ -89,6 +98,10 @@ pub(crate) fn remove(file: &Path) -> std::io::Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
+    #[cfg(test)]
+    if tests::FAIL_SYNC_AFTER_REMOVE.get() {
+        return Err(std::io::Error::other("sync failed (a test's)"));
+    }
     sync_dir(dir)
 }
 
@@ -105,7 +118,7 @@ pub(crate) fn sync(dir: &Path) -> std::io::Result<()> {
 /// there. A store's open that finds its directory leaves exactly these to the first durable
 /// write (the engine's own writes sync them through it); a metadata write is one, and the
 /// catalogue's directory has no engine at all, so this names them itself.
-fn name(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn name(dir: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     if tests::FAIL_NAMING_OF.with_borrow(|failing| failing.as_deref() == Some(dir)) {
         return Err(std::io::Error::other(format!(
@@ -116,7 +129,8 @@ fn name(dir: &Path) -> std::io::Result<()> {
     nrese_engine::place::name_existing(dir)
 }
 
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
+/// Makes what was renamed in `dir` durable, `dir`'s own path not named ([`sync`] does that).
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     if tests::FAIL_DIR_SYNC.get() {
         return Err(std::io::Error::other("directory sync failed (a test's)"));
@@ -132,10 +146,38 @@ pub(crate) mod tests {
         pub(crate) static FAIL_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Makes this thread's removals fail: a test's held or protected file.
         pub(crate) static FAIL_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Makes the sync after this thread's removals fail, the file unlinked.
+        pub(crate) static FAIL_SYNC_AFTER_REMOVE: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
         /// Makes naming this directory's path fail, as when a directory holding one of its
         /// levels can't be synced (an I/O error other than `PermissionDenied`).
         pub(crate) static FAIL_NAMING_OF: std::cell::RefCell<Option<std::path::PathBuf>> =
             const { std::cell::RefCell::new(None) };
+        /// A test's step at this thread's next write of a file of this name, its new contents
+        /// written and synced, before they are renamed into place ([`at_write_of`]).
+        static AT_WRITE_OF: std::cell::RefCell<Option<(std::ffi::OsString, WriteStep)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// A test's step at a write: its error fails the write before anything is in place.
+    type WriteStep = Box<dyn FnOnce() -> std::io::Result<()>>;
+
+    /// Runs `step` once, on this thread, at the next write of a file named `name` (in any
+    /// directory), before its new contents are in place: an error of `step` fails that write.
+    pub(crate) fn at_write_of(name: &str, step: impl FnOnce() -> std::io::Result<()> + 'static) {
+        AT_WRITE_OF.set(Some((name.into(), Box::new(step))));
+    }
+
+    /// The step [`at_write_of`] set for a write of `file`, run.
+    pub(super) fn at_write(file: &std::path::Path) -> std::io::Result<()> {
+        let step = AT_WRITE_OF.with_borrow_mut(|armed| {
+            let (name, _) = armed.as_ref()?;
+            (file.file_name() == Some(name.as_os_str())).then(|| armed.take())?
+        });
+        match step {
+            Some((_, step)) => step(),
+            None => Ok(()),
+        }
     }
 
     /// A store's metadata is acknowledged only once the names leading to its directory are
@@ -147,7 +189,7 @@ pub(crate) mod tests {
     /// - a namespace change is refused, not published, and leaves the store available;
     /// - a rematerialisation is refused before it publishes anything: the removal of the
     ///   certificate of the closure it would replace can't be made durable (Q06 remainder; before it, the marker was refused after the publication,
-    ///   `InferencesNotRecorded`),
+    ///   `Installed`),
     ///   and the inferences aren't there;
     /// - reopened, neither the binding nor the reasoning is there;
     /// - once naming works, the same change and rematerialisation are acknowledged (a retry

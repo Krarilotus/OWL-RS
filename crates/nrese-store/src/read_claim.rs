@@ -174,7 +174,8 @@ impl Claim {
 pub(crate) enum Evidence<'a> {
     Query {
         prepared: &'a PreparedQuery,
-        route: Option<Completeness>,
+        /// Its route's status, worked out only where the read's own rests on it.
+        route: &'a dyn Fn() -> Option<Completeness>,
         rewritten: bool,
         cache: Option<&'a mut Vec<u8>>,
     },
@@ -192,6 +193,7 @@ pub(crate) enum Evidence<'a> {
         incomplete: &'a [String],
         verdict: Verdict,
         outside: Option<nrese_sparql::Outside>,
+        joined_kinds: Option<String>,
     },
     Printed {
         query: &'a nrese_sparql_syntax::Query,
@@ -259,7 +261,7 @@ impl StoreService {
                 rewritten,
                 cache,
             } => {
-                let mut status = self.compose_query_status(prepared, at, route);
+                let mut status = self.compose_query_status(prepared, at, route, rewritten);
                 if !restricted && let (Some(ql), Some(status)) = (ql, status.as_mut()) {
                     ql.mark(basis, status, prepared.reads());
                 }
@@ -287,7 +289,7 @@ impl StoreService {
                 cache,
             } => {
                 let status = self
-                    .compose_query_status(prepared, at, Some(route))
+                    .compose_query_status(prepared, at, || Some(route), false)
                     .unwrap_or_else(Completeness::not_certified);
                 if let Some((mode, cache)) = cache {
                     *cache = dl_context(mode, &status);
@@ -309,10 +311,14 @@ impl StoreService {
                 incomplete,
                 verdict,
                 outside,
+                joined_kinds,
             } => {
                 let mut status = Completeness::under(nrese_sparql::Regime::Owl2Dl);
                 for why in incomplete {
                     status.incomplete("dl", why.clone());
+                }
+                if let Some(why) = joined_kinds {
+                    status.unsound("dl", why);
                 }
                 status.outside = outside;
                 (Some(status), ConsistencyStatus::Unknown, Some(verdict))
@@ -332,6 +338,7 @@ impl StoreService {
                     Some(snapshot),
                     false,
                     self,
+                    None,
                 );
                 if let Some(ql) = ql {
                     ql.mark(basis, &mut status, (query, &reads));
@@ -340,6 +347,20 @@ impl StoreService {
                     Some(status),
                     ql.map_or(ConsistencyStatus::Unknown, |ql| ql.status()),
                     None,
+                )
+            }
+            // OWL 2 DL's known clash, with the violations the rules found in this version.
+            Evidence::Publication(verdict) if self.dl_holds(verdict.as_ref()) => {
+                let rules = super::Certificate::assessment(snapshot, self.config.replica).rules;
+                let violations = match rules {
+                    ConsistencyStatus::Inconsistent { violations }
+                    | ConsistencyStatus::Undecided { violations, .. } => violations,
+                    _ => 0,
+                };
+                (
+                    None,
+                    ConsistencyStatus::Inconsistent { violations },
+                    verdict,
                 )
             }
             Evidence::Publication(verdict) => (None, self.consistency_at(snapshot, None), verdict),

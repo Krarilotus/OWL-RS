@@ -15,7 +15,8 @@ use crate::{
     WriteEffect,
 };
 
-const SHAPE: &str = "<urn:shape> a <http://www.w3.org/ns/shacl#NodeShape> .";
+const SHAPE: &str = "<urn:shape> a <http://www.w3.org/ns/shacl#NodeShape> ; \
+                     <http://www.w3.org/ns/shacl#targetNode> <urn:s> .";
 const DATA: &str = "<urn:s> <urn:p> <urn:o> .";
 
 fn shapes_insert() -> SparqlUpdateRequest {
@@ -340,10 +341,11 @@ fn shacl_receipt_title_patch_keeps_the_reading_at_the_same_revision() {
     assert_receipt(&store, "NotAWrite");
 }
 
-/// The full report after a shape edit can have an old finding that admits the edit,
-/// but cannot vouch for the new shapes, under either policy.
+/// A shape edit checked in full over a store with an old finding, seeded with the gate off
+/// and the store reopened, is checked under either policy (design 9a §5): the receipt
+/// claims the edit's own check, not a clean store.
 #[test]
-fn shacl_receipt_shape_edit_with_an_existing_finding_is_marked() {
+fn shacl_receipt_shape_edit_with_an_existing_finding_is_checked() {
     let dir = tempfile::tempdir().unwrap();
     let shape = "<urn:bad> a <http://www.w3.org/ns/shacl#PropertyShape> ;
         <http://www.w3.org/ns/shacl#targetNode> <urn:named> ;
@@ -352,13 +354,14 @@ fn shacl_receipt_shape_edit_with_an_existing_finding_is_marked() {
     let request = shapes_load(dir.path(), shape, "", false);
     let mut config = with_gate(
         StoreConfig::on_disk(dir.path().join("store")),
-        ENFORCE,
+        ShaclGate::Off,
         UndecidedPolicy::Mark,
     );
     StoreService::new(config.clone())
         .unwrap()
         .bulk_load(&request)
         .unwrap();
+    config.shacl_gate = ENFORCE;
     for policy in [UndecidedPolicy::Mark, UndecidedPolicy::Refuse] {
         config.gates_undecided = policy;
         let store = Arc::new(StoreService::new(config.clone()).unwrap());
@@ -366,7 +369,7 @@ fn shacl_receipt_shape_edit_with_an_existing_finding_is_marked() {
         let before = store.current_revision();
         write(&pipeline, SparqlUpdateRequest::new(format!("INSERT DATA {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{ <urn:{policy:?}> a <http://www.w3.org/ns/shacl#NodeShape> }} }}"))).unwrap();
         assert_eq!(store.current_revision(), before + 1);
-        assert_receipt(&store, "Marked(ShapesChange)");
+        assert_receipt(&store, "Checked");
     }
 }
 
@@ -547,7 +550,7 @@ fn shacl_receipt_rebuild_keeps_its_effect_after_marker_failure() {
     crate::metadata::tests::FAIL_DIR_SYNC.set(false);
     let error = result.unwrap_err();
     assert!(
-        matches!(error, crate::StoreError::InferencesNotRecorded(_)),
+        matches!(error, crate::StoreError::Installed { .. }),
         "{error}"
     );
     assert_eq!(store.current_revision(), load.revision + 1);
@@ -679,6 +682,53 @@ fn the_shapes_revision_names_the_write_that_changed_the_shapes() {
         assert_eq!(state.view_revision, first + 1, "{path}");
         assert_eq!(state.shapes, Some(1), "{path}");
     }
+}
+
+/// Spec (docs/ops/http-api.md): a commit that changes the shapes graph beside the default
+/// graph counts the shapes it leaves at its own revision, whether it adds or deletes shapes
+/// or clears their graph; one whose shapes don't compile is refused whole.
+#[test]
+fn a_commit_to_the_default_graph_and_the_shapes_is_a_change_of_the_shapes() {
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).unwrap());
+    let pipeline = MutationPipeline::new(Arc::clone(&store), Arc::new(disabled()));
+    let beside = |data: &str, shapes: &str| {
+        format!("DATA {{ {data} GRAPH <{DEFAULT_SHAPES_GRAPH}> {{ {shapes} }} }}")
+    };
+    let second = "<urn:second> a <http://www.w3.org/ns/shacl#NodeShape> .";
+    for (update, left) in [
+        (
+            format!("INSERT {}", beside(DATA, &format!("{SHAPE} {second}"))),
+            2,
+        ),
+        (format!("DELETE {}", beside(DATA, second)), 1),
+        (
+            format!("INSERT DATA {{ {DATA} }} ; CLEAR GRAPH <{DEFAULT_SHAPES_GRAPH}>"),
+            0,
+        ),
+    ] {
+        let before = store.current_revision();
+        write(&pipeline, SparqlUpdateRequest::new(update.clone())).unwrap();
+        let state = store.shacl_gate_state();
+        assert_eq!(state.shapes, Some(left), "{update}: {state:?}");
+        assert_eq!(state.revision, before + 1, "{update}");
+    }
+
+    let before = store.current_revision();
+    let broken = "<urn:bad> a <http://www.w3.org/ns/shacl#PropertyShape> ; \
+                  <http://www.w3.org/ns/shacl#path> \"bad\" .";
+    let update = format!("INSERT {}", beside("<urn:t> <urn:p> <urn:o> .", broken));
+    let refused = write(&pipeline, SparqlUpdateRequest::new(update));
+    assert!(
+        matches!(
+            &refused,
+            Err(crate::MutationError::Store {
+                source: crate::StoreError::ShaclShapes(_),
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(store.current_revision(), before);
 }
 
 /// Spec (docs/ops/http-api.md): a malformed stored shape's diagnostic has a byte

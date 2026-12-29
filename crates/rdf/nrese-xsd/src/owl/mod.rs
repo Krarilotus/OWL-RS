@@ -17,10 +17,10 @@ mod texts;
 mod value;
 mod xml;
 
-pub use datatype::{Datatype, Facet};
+pub use datatype::{DATA_IRIS, Datatype, Facet, VALUED_DATATYPES};
 pub use line::{Cut, Line, Segment};
 pub use rational::{NumberError, Rational};
 pub use regular::PatternError;
 pub use set::{Count, ValueSet, facet};
 pub use texts::MAX_PATTERNS;
-pub use value::{LiteralError, Value};
+pub use value::{LiteralError, Value, is_ill_typed_outside_map};

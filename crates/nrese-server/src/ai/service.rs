@@ -80,8 +80,26 @@ impl AiSuggestionService {
                 self.config.max_suggestions,
             )
             .await
-            .map_err(|error| ApiError::unavailable(error.to_string()))
+            .map_err(|error| {
+                let provider = self.config.provider.provider_name();
+                tracing::warn!(provider, failure = %failure(&error), "the AI provider failed");
+                ApiError::unavailable(error.to_string())
+            })
     }
+}
+
+/// The kind of a provider's failure, for the log. Never the error's own text, which can hold
+/// the provider's address or what it answered, and a key in either.
+fn failure(error: &anyhow::Error) -> String {
+    if let Some(status) = error.downcast_ref::<reqwest::StatusCode>() {
+        return format!("answered {status}");
+    }
+    match error.downcast_ref::<reqwest::Error>() {
+        Some(error) if error.is_timeout() => "timed out",
+        Some(error) if !error.is_decode() => "unreachable",
+        _ => "an answer without suggestions",
+    }
+    .to_owned()
 }
 
 #[cfg(test)]

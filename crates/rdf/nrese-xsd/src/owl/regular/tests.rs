@@ -152,7 +152,7 @@ fn regions_are_the_text_regions() {
 #[test]
 fn language_ranges_filter_as_rfc_4647_says() {
     // RFC 4647 §3.3.2's example.
-    let de_de = lang_range("de-*-DE");
+    let de_de = lang_range("de-*-DE").unwrap();
     for tag in [
         "de-de",
         "de-latn-de",
@@ -166,11 +166,11 @@ fn language_ranges_filter_as_rfc_4647_says() {
     for tag in ["de", "de-x-de", "de-deva", "fr-de"] {
         assert!(!de_de.dfa.matches(tag), "{tag}");
     }
-    let en = lang_range("en");
+    let en = lang_range("en").unwrap();
     assert!(en.dfa.matches("en") && en.dfa.matches("en-gb") && !en.dfa.matches("eng"));
-    assert!(lang_range("*").dfa.matches("zh-hant"));
-    assert!(lang_range("EN").matches("x", Some("en-us")));
-    assert!(!lang_range("en").matches("x", None));
+    assert!(lang_range("*").unwrap().dfa.matches("zh-hant"));
+    assert!(lang_range("EN").unwrap().matches("x", Some("en-us")));
+    assert!(!lang_range("en").unwrap().matches("x", None));
 }
 
 #[test]
@@ -183,4 +183,28 @@ fn cells_combine_region_and_patterns() {
     assert_eq!(ncnames.count(&any_length()), Count::ZERO);
     let rest = cell(Family::Strings, 6, Target::Text, &[(&p, false)]);
     assert_eq!(rest.count(&lengths(2, Some(2))), Count::exact(52 * 52 - 2));
+}
+
+/// Appendix G of XML Schema 1.1 Part 2 bounds no part of an expression.
+#[test]
+fn a_large_expression_is_read() {
+    let of = |before: &str, inner: &str, after: &str| {
+        let source = format!("{}{inner}{}", before.repeat(20_000), after.repeat(20_000));
+        pattern(&source).expect("an expression").dfa.clone()
+    };
+    let once = of("(", "a", ")");
+    assert!(once.matches("a") && !once.matches("") && !once.matches("aa"));
+    let any = of("(", "a", ")*");
+    assert!(any.matches("") && any.matches("aaa") && !any.matches("b"));
+    // `[a]` less `[a]` less `[a]` …: an even number of times leaves `a`.
+    let class = of("[a-", "[a]", "]");
+    assert!(class.matches("a") && !class.matches("b"));
+}
+
+/// An expression that this reader can't take is an error like any other.
+#[test]
+fn an_expression_past_the_bound_is_an_error() {
+    let of = |n: usize| pattern(&format!("{}a{}", "(".repeat(n), ")".repeat(n)));
+    assert!(of(1 << 16).is_ok());
+    assert!(of((1 << 16) + 1).is_err());
 }

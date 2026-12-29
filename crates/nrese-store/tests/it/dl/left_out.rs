@@ -28,9 +28,10 @@ fn says_left_out(reasons: &[String]) -> bool {
         .any(|r| r.contains("left out") && r.contains("may still read"))
 }
 
-/// (case, data, read): every read not entailed, the last case's answer `false` (a broken
-/// list no rule reads), each told `unsound` all the same: the mark asks whether the reader
-/// left anything out, not whether a rule read it.
+/// (case, data, read): every read not entailed by what is read, the last case's answer
+/// `false` (a broken list no rule reads), each told `unsound` all the same: the mark asks
+/// whether the reader left anything out, not whether a rule read it. The axiom on an annotating
+/// node is OWL 2 (*Mapping to RDF* Table 16), and its read entailed: the reader loses it.
 fn cases() -> Vec<(&'static str, String, &'static str)> {
     let value = format!("<{RDF}value>");
     let (first, rest, nil) = (
@@ -103,6 +104,18 @@ fn cases() -> Vec<(&'static str, String, &'static str)> {
             "ASK { :x a :C }",
         ),
         (
+            "malformed-data-range-as-class",
+            ":x a [ a rdfs:Datatype ; owl:intersectionOf ( :C :D ) ] .".into(),
+            "ASK { :x a :C }",
+        ),
+        (
+            "lost-axiom-on-an-annotating-node",
+            format!(
+                ":q rdfs:subPropertyOf :p . _:x a owl:Axiom , owl:Class ; owl:annotatedSource :q ; owl:annotatedProperty rdfs:subPropertyOf ; owl:annotatedTarget :p ; owl:intersectionOf ( :C ) ; rdfs:subClassOf :D . :x a :C . {q} {p}"
+            ),
+            "ASK { :x a :D }",
+        ),
+        (
             "broken-list-two-firsts",
             format!(
                 ":A a owl:Class ; owl:intersectionOf _:l . _:l {first} :C, :D ; {rest} {nil} . :x a :A ."
@@ -146,7 +159,7 @@ fn every_read_over_an_axiom_the_reader_leaves_out_is_unsound() {
         }
     }
     assert!(wrong.is_empty(), "{} reads: {wrong:#?}", wrong.len());
-    assert_eq!(cases.len(), 13, "the table's rows");
+    assert_eq!(cases.len(), 15, "the table's rows");
 }
 
 /// A key with no property, `owl:hasKey ()`, is outside OWL 2 DL (*Structural Specification*
