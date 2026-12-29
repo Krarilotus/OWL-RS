@@ -1189,6 +1189,27 @@ mod commit_tests {
     }
 
     #[test]
+    fn the_statements_are_counted_after_the_adding_commits_and_after_the_last() {
+        // Added and removed again: a lost insert and its lost delete leave no trace at the end, so
+        // the count between them shows it. What was there before, and stays, counts in both.
+        let said = |verb: &str, s: u64| format!("{verb} DATA {{ <{EX}s{s}> <{EX}p> 1, 2 }}");
+        let all = [
+            said("INSERT", 0),
+            said("INSERT", 1),
+            said("INSERT", 2),
+            said("DELETE", 1),
+            said("DELETE", 2),
+        ];
+        for (updates, adding, last) in [(&all[..], 6, 2), (&all[..3], 6, 6), (&all[..4], 6, 4)] {
+            let commits = &run("counted", updates, None)["commits"];
+            let n = updates.len();
+            assert_eq!(commits["commits"], n);
+            assert_eq!(commits["statements_after_adding"], adding, "of {n}");
+            assert_eq!(commits["statements_after"], last, "of {n}");
+        }
+    }
+
+    #[test]
     fn a_refused_commit_s_time_is_its_own_reading_and_no_commit_s() {
         let disjoint = "<http://www.w3.org/2002/07/owl#disjointWith>";
         let sections = run(
