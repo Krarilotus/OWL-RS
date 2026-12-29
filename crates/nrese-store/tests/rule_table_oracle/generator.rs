@@ -65,7 +65,7 @@ pub fn case(shape: &'static str, watch: [&str; 3], writes: Vec<Write>) -> Case {
 }
 
 // Xorshift and the bounded coverage extension follow the reasoner's seed harness.
-fn rng(seed: u64) -> impl FnMut(usize) -> usize {
+pub fn rng(seed: u64) -> impl FnMut(usize) -> usize {
     let mut state = (seed ^ 0x9e37_79b9_7f4a_7c15).max(1);
     move |n| {
         state ^= state << 13;

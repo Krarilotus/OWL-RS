@@ -153,8 +153,9 @@ impl MutationPipeline {
 
     /// [`Self::retire`] of a removed repository's pipeline: no other takes over its store, so a
     /// write that has stopped looking and hasn't claimed its commit is refused too. Waits for a
-    /// commit already claimed to be published.
+    /// commit already claimed to be published. The reasoning kept for later reads ends too.
     pub(crate) fn retire_removed(&self) {
+        self.store.dl().bounds.end();
         self.preparation.retire(true);
     }
 

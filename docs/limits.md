@@ -343,10 +343,11 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   cardinality, or compared), the consistency is `unknown` and no read is `complete`; a date
   nothing reads changes nothing. Use `xsd:dateTime`, which is in the map, where you can
   ([`owl2-dl`](spec/reasoning-semantics.md#owl2-dl-owl-2-dl-answers-with-their-completeness)).
-- <a id="outside-datatype-map"></a>Under `owl2-dl`, the exact engines count only the values of the OWL 2
-  datatype map, so where an ontology's data ranges leave out every datatype of the map, neither
-  `complete` nor `sound-only` can be relied on: an answer or a report can hold what doesn't
-  follow, and a write that is consistent can be refused.
+- <a id="outside-datatype-map"></a>Under `owl2-dl`, where an ontology's data ranges leave
+  out every datatype of the OWL 2 map and a value beside them has a datatype that isn't defined
+  there (a stored `xsd:date`, or one only your ontology names), neither `complete` nor
+  `sound-only` can be relied on: an answer or a report can hold what doesn't follow, and a write
+  that is consistent can be refused.
 - <a id="unnamed-unions-changed"></a>With `reasoner.unnamed_classes = "skip"`, a write that changes which
   unnamed unions are left out is judged with the memberships from before it: a write that
   contradicts the data can be accepted, and the store says so only after the inferences are
@@ -416,12 +417,9 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
 - <a id="zero-length-paths-on-the-ql-route"></a>On the QL rewriting route (`owl2-ql`, or
   `owl2-rl` with `reasoner.ql_rewriting = "on"`), a property path that can match zero steps
   (`p*`, `p?`) can be told `complete` while it misses answers, wherever the closure lacks a fact
-  the schema entails about a named term. Examples: under `owl2-ql`, a transitive property or a
-  property chain; under `owl2-rl`, a reflexive property; an inclusion only the rewriting
-  applies; a stored `owl:sameAs`, or an equality an OWL 2 RL schema concludes (a functional
-  property, a key). Where an equality outside the profile, or an axiom left out for the user,
-  reaches every term, such a path is given a reason. Version 1.5.0 has the same gap. A fix is
-  planned for a later 1.5 release.
+  the schema entails about a named term: under `owl2-ql`, by a transitive property or a property
+  chain; under `owl2-rl`, by a reflexive property; under both, by an inclusion only the rewriting
+  applies. Version 1.5.0 has the same gap. A fix is planned for a later 1.5 release.
 - Under `owl2-ql`, a data `someValuesFrom` whose range is one value
   (`:A rdfs:subClassOf [ owl:onProperty :d ; owl:someValuesFrom [ owl:oneOf ("1"^^xsd:integer) ] ]`,
   `:x a :A`) gives no row for `?x :d ?v`, where `(:x, "1")` follows. With
@@ -453,9 +451,9 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
 - Under `owl2-dl`, a key or a negative property assertion over a value the store's quick
   proof of consistency can't read (an `xsd:date` written two ways; also, stricter than needed,
   an integer beyond 128 bits or a string with a base direction) leaves the consistency
-  `unknown`. Keys on strings and language-tagged strings are decided. Once the store met
-  such a value, later commits are decided without that proof, by the slower checks, until
-  the store is restarted or its inferences are rebuilt (`POST …/reasoning/rematerialise`).
+  `unknown`. Keys on strings and language-tagged strings are decided. Commits are then
+  decided by the slower checks, until the last such value is deleted; one that an axiom
+  itself states counts as long as the axiom stands.
 - Under `owl2-dl`, a literal OWL 2 DL gives no meaning is told as the rules tell it where
   they can. An ill-typed literal of the map (`"abc"^^xsd:integer`) alone is accepted, but
   while the store holds one, with no other clash, the store's consistency is `unknown` and no
@@ -482,11 +480,12 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   has an OWL use, their statements are read as SHACL content, with no OWL meaning: a shape's
   `sh:targetClass ex:Animal` gives `ex:Animal` no kind and makes no punned name
   ([`owl2-dl`](spec/reasoning-semantics.md)). With annotation-property
-  axioms every answer is `unsound`; with punning, every answer is `unsound` where an
-  `owl:sameAs` reaches a punned name. Each is the whole ontology's, not the query's
+  axioms every answer is `unsound`. So is every answer where an `owl:sameAs` links a class, a
+  property or a datatype to another name, punned or not. Each is the whole ontology's, not the
+  query's
   ([`owl2-dl`](spec/reasoning-semantics.md#owl2-dl-owl-2-dl-answers-with-their-completeness)).
-  Remove such axioms, give the individual its own IRI, or use `owl2-rl`, whose promise
-  is the rules' reading.
+  Remove such axioms, write `owl:equivalentClass` or `owl:equivalentProperty` instead, give the
+  individual its own IRI, or use `owl2-rl`, whose promise is the rules' reading.
 - Under `owl2-dl`, a status is a promise for data that is an OWL 2 DL ontology, and it
   doesn't certify that the data are one. A literal of a datatype the ontology names but
   doesn't define (`:born a owl:DatatypeProperty . :a :born "x"^^:T`) isn't OWL 2 DL, and on the
@@ -504,8 +503,8 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   doesn't decide whether the data is consistent under OWL 2 DL: the commit is refused,
   saying so, and data loaded with such a clash is `undecided` and quarantined, with the
   reason in `/dataset/info` (`consistency_reason`). The check is the whole ontology's, so a
-  real clash beside an unrelated punned name or empty list reads `undecided` too, and a DL engine's later
-  verdict at a query doesn't change readiness. In quarantine, each commit rebuilds the
+  real clash beside an unrelated punned name or empty list reads `undecided` too, until a query's
+  check finds the data `inconsistent`. The store is quarantined either way. In quarantine, each commit rebuilds the
   inferences in full, and under `owl2-dl` reads the asserted ontology once more to tell
   `undecided` from `inconsistent`. Remove the statements behind the clash, remove the
   annotation property's domain, range, super-property or sub-property or the empty list, give
@@ -576,9 +575,10 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   term as `_`; a read that finds the part itself names no term). Only the first is named, and
   no log or endpoint lists the others. Remove such statements, or use `owl2-rl`, whose promise
   is the rules' reading.
-- Under `owl2-dl`, a variable the query doesn't return is read existentially: it may stand
-  for an element that has no name. The SPARQL entailment regime binds every variable of the
-  pattern to a name of the ontology, so the store may return a row the regime doesn't
+- Under `owl2-dl`, a variable may stand for an element that has no name where the query doesn't
+  need its value. The SPARQL entailment regime binds every variable to a name, so the store may
+  return a row the regime doesn't. The query needs what it returns and, outside an `OPTIONAL`, a
+  `MINUS` or an `EXISTS`, what a filter, a count, a group or a computed column can't do without
   ([`owl2-dl`](spec/reasoning-semantics.md#owl2-dl-owl-2-dl-answers-with-their-completeness)).
 - An undeclared property used with literal values is read as a data property. Declare
   annotation properties other than the built-in ones, such as `skos:prefLabel`
@@ -601,16 +601,14 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
         && !STRSTARTS(STR(?property), STR(owl:)))
   }
   ```
-- For a reader of every graph, an explanation of what the rules derived (`/explain`) examines
-  at most 4,096 inferred statements and keeps up to 16 ordinary derivations of each, plus any
-  axiom candidate.
-  A statement that holds but whose derivation it doesn't find within those limits is answered
-  422, an incomplete answer with its reason from `rules`, unless under `owl2-dl` OWL 2 DL
-  explains it. Justifications
-  (`justifications=…`) say `complete: false` when a budget cut them short, and under `owl2-dl`
-  a set of axioms past `dl.explanation_tests` or `dl.timeout` comes back unminimised, with
-  `minimal: false`. Where OWL 2 DL doesn't decide it, the answer is a 422 that says why, not a
-  404 ([HTTP interface](ops/http-api.md#engine-api-apiv1)).
+- For a reader of every graph, `/explain` examines at most 4,096 inferred statements and keeps
+  up to 16 ordinary derivations of each, plus any axiom candidate. It answers 422 with the
+  reason, not 404, where these don't suffice and OWL 2 DL doesn't explain the statement either,
+  where OWL 2 DL doesn't decide it, and where nothing gives it but an import that isn't loaded
+  or, under `owl2-dl`, rules of your own may. Justifications (`justifications=…`) say
+  `complete: false` when a budget cut them short and, under `owl2-dl`, for all but `one`, unless
+  the OWL 2 RL rules alone decide the ontology. The axioms by which OWL 2 DL explains a statement
+  come back unminimised, with `minimal: false`, past `dl.explanation_tests` or `dl.timeout` ([HTTP interface](ops/http-api.md#engine-api-apiv1)).
 - Bulk loads and the ontology file loaded at start-up skip the commit checks
   ([what a commit does](what-it-covers.md#what-a-commit-does),
   [storage](spec/02-storage-and-transactions.md#bulk-loads)), so neither SHACL nor the OWL 2 DL
@@ -650,6 +648,8 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   every `owl2-dl` read waits for) runs on past the query timeout, until it ends or until
   [`dl.timeout`](ops/config-reference.md#dl.timeout) (30 min), on the server's shared workers:
   the work can outlive the read that began it, and the store keeps the bounds for later reads.
+  It ends sooner only where the repository is removed or, if it isn't the default one, becomes
+  unavailable, or the server stops.
   Meanwhile reads on other repositories of the same server can slow down or time out, and
   further `owl2-dl` reads on that repository wait for the same work until their own deadline,
   then answer over the OWL 2 RL closure, saying why, or under `dl-answers=exact` are refused
@@ -906,7 +906,7 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   - A refusal can name a reason found in the graphs the user can read, or a limit on the check.
   - Stores without reasoning or an enforcing gate don't run this check, and neither does a bulk load.
 - **Readiness.** `/readyz` needs no access grant. It answers `503` with `quarantined` while the default repository
-  is held, for example because the closure's rules found a contradiction, in whichever graph. So anyone who can reach
+  is held, for example because the closure's rules or, under `owl2-dl`, a later check found a contradiction, in whichever graph. So anyone who can reach
   the endpoint can see that the default repository is held, even when the reason lies in graphs they can't read.
 - **Unnamed classes.** With `reasoner.unnamed_classes = "skip"`, an unnamed class expression in a graph a user can't
   read can change the types the user's own queries find for one of its individuals. Under the default, `derive`, our

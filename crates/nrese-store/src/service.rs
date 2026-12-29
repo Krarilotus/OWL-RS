@@ -659,6 +659,16 @@ impl Certificate {
         }
         *cell
     }
+
+    /// [`Self::ill_typed`] as far as a need before has found it out: no search, and no wait for
+    /// one that runs (`None` then too).
+    pub(crate) fn known_ill_typed(&self) -> IllTyped {
+        match self.ill_typed.as_ref()?.try_lock() {
+            Ok(cell) => *cell,
+            Err(std::sync::TryLockError::Poisoned(cell)) => *cell.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
 }
 
 /// The memory stop of one operation ([`StoreService::memory_stop`]).
@@ -4237,8 +4247,9 @@ impl StoreService {
     /// minimal sets of asserted statements it follows from, as `mode` asks
     /// ([`crate::reasoning::justify_fact`]). `None` if the rules don't hold it;
     /// [`StoreError::Incomplete`] if they do and the search found none within its limits. Under
-    /// `owl2-dl` OWL 2 DL may have justifications the rules don't know, so only [`One`] can be
-    /// complete. `Core` and `Union` aren't sound there, nor where a limit cut the search. Whether
+    /// `owl2-dl` OWL 2 DL may have justifications the rules don't know: only [`One`] can be
+    /// complete then, and `Core` and `Union` aren't sound; nor where a limit cut the search. Of a
+    /// membership on the rules' route they know every one (`why_not_every_reason`). Whether
     /// OWL 2 DL entails the statement is [`Self::explain_held`]'s to say.
     /// Requires a grant to read every graph.
     ///
@@ -4252,20 +4263,22 @@ impl StoreService {
     ) -> StoreResult<Option<StatementJustification>> {
         scope.require_explanation_access()?;
         let program = program.into();
-        let (under_dl, _) = self.dl().mode_of(&program);
+        let dl = self.dl().mode_of(&program);
         let snapshot = self.explanation_snapshot();
-        self.justify_statement_at(&snapshot, under_dl, program, statement, mode)
+        self.justify_statement_at(&snapshot, dl, program, statement, mode)
     }
 
-    /// [`Self::justify_statement`] at `snapshot`, for a reader of every graph.
+    /// [`Self::justify_statement`] at `snapshot`, for a reader of every graph; whether the
+    /// statement is asked under `owl2-dl`, and beside user rules.
     pub(crate) fn justify_statement_at(
         &self,
         snapshot: &Snapshot,
-        under_dl: bool,
+        (under_dl, user_rules): (bool, bool),
         program: nrese_reasoner::RuleProgram,
         statement: [nrese_rdf::TermRef<'_>; 3],
         mode: crate::reasoning::JustificationMode,
     ) -> StoreResult<Option<StatementJustification>> {
+        use crate::dl::explain::{PART, stands_alone, why_not_every_reason};
         let envelope = self.explanation_envelope();
         self.view_of(snapshot, None, || envelope.clone(), None)?;
         let regime = nrese_sparql::Regime::of_ruleset(&program.name());
@@ -4273,19 +4286,30 @@ impl StoreService {
         let Some(fact) = Self::fact_of(snapshot, statement) else {
             return Ok(None);
         };
+        // `one` asks for no more than it gets.
+        let of_all = under_dl && mode != crate::reasoning::JustificationMode::One;
+        let beyond = of_all
+            .then(|| why_not_every_reason(snapshot, user_rules, statement))
+            .flatten();
         let found = self.proof_within(|stop| {
-            nrese_reasoner::engine::justify_fact_until(&program, snapshot, fact, mode, None, stop)
+            let stands = |set: &[[u64; 3]]| stands_alone(snapshot, set, stop);
+            let stands =
+                (of_all && beyond.is_none()).then_some(&stands as &dyn Fn(&[[u64; 3]]) -> bool);
+            nrese_reasoner::engine::justify_fact_until(
+                &program, snapshot, fact, mode, None, stands, stop,
+            )
         })?;
         let found = (found.transpose())
             .map_err(|exhausted| self.unexplained(snapshot, regime, "rules", exhausted))?;
         Ok(found.map(|answer| {
+            let beyond = beyond.or_else(|| (!answer.stand).then(|| PART.to_owned()));
             let claim = self.assess(
                 Revision::Committed(snapshot),
                 Evidence::Justified {
                     regime,
                     mode,
                     cut: !answer.complete,
-                    under_dl,
+                    beyond,
                     open: Vec::new(),
                 },
             );

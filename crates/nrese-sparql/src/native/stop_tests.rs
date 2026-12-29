@@ -90,20 +90,21 @@ fn run(
 }
 
 /// The loops over a query's parts, in its preparation and its planning, that these queries reach.
-const LOOPS: usize = 24;
+const LOOPS: usize = 25;
 
 /// Queries whose parts grow with `n`: a chain of labels on both sides of a `BIND`, one pattern of `n`
 /// triples, the same under a `LIMIT`, from a known row, with a constant nobody knows, there too,
 /// `n` groups after a label on both sides of a `BIND`, and before it, `n` `BIND`s, a condition
 /// on each triple, `n` labels that nothing ties, a subquery that hands out `n` names, a `MINUS` that
-/// shares them, `n` groups beside an `EXISTS` that a predicate from outside may open, and an
-/// `OPTIONAL`'s `n` conditions.
-fn queries(n: usize) -> [String; 15] {
+/// shares them, `n` groups beside an `EXISTS` that a predicate from outside may open, an
+/// `OPTIONAL`'s `n` conditions, and `n` groups beside two searches of a node from outside, a score before both.
+fn queries(n: usize) -> [String; 16] {
     let chain: String = (0..n)
         .map(|i| format!("_:b{i} :q _:b{} . ", i + 1))
         .collect();
     let star: String = (0..n).map(|i| format!("?x :q ?y{i} . ")).collect();
     let known = "VALUES ?x { :a }";
+    let luc = "<http://www.ontotext.com/owlim/lucene#";
     let each = |text: &dyn Fn(usize) -> String| (0..n).map(text).collect::<String>();
     let made = each(&|i| format!("BIND({i} AS ?k{i}) "));
     let asked = each(&|i| format!("FILTER(isIRI(?y{i})) "));
@@ -131,6 +132,10 @@ fn queries(n: usize) -> [String; 15] {
             "{ ?x ?p ?o } ".repeat(n)
         ),
         format!("SELECT ?x {{ ?x :p ?o OPTIONAL {{ {star} {asked} }} }}"),
+        format!(
+            "SELECT ?x {{ {known} LATERAL {{ ?x {luc}score> ?r ; {luc}idx> \"a\", \"b\" }} {} }}",
+            "{ ?x :q ?y } ".repeat(n)
+        ),
     ]
 }
 

@@ -787,6 +787,7 @@ pub(crate) fn compile(
                 if written.is_some() {
                     covered.insert(axiom);
                 }
+                let (from, mut narrow) = (rules.len(), false);
                 let mut make_walk = |members: &[u64], mut used: Vec<[u64; 3]>, unary: bool| {
                     let before = rules.len();
                     make(subject, members, rules);
@@ -812,6 +813,15 @@ pub(crate) fn compile(
                         premises.push(used.clone());
                     }
                 };
+                // Whether a member's one walk ([`ListVocabulary::each_member`]) can leave another
+                // way to it out: some cell has several members or ways on, but for a list of one
+                // position, from whose head the only way is to nil, where the walk ends.
+                let one_of_several = |cells: &HashMap<u64, Cell>| {
+                    let only_nil = |cell: &Cell| cell.rests.iter().all(|&rest| rest == voc.nil);
+                    let one_position = only_nil(&cells[&head]) && cells[&voc.nil].rests.is_empty();
+                    let several = |cell: &Cell| cell.firsts.len() > 1 || cell.rests.len() > 1;
+                    !one_position && cells.values().any(several)
+                };
                 match list {
                     List::Walks(walks, extra_members) => {
                         let mut seen = HashSet::new();
@@ -833,6 +843,7 @@ pub(crate) fn compile(
                             make_walk(&members, used, false);
                         }
                         if let Some(cells) = extra_members {
+                            narrow = one_of_several(&cells);
                             voc.each_member(facts, &cells, head, |member, used| {
                                 if seen.insert(member) {
                                     make_walk(&[member], used, true);
@@ -842,6 +853,7 @@ pub(crate) fn compile(
                     }
                     List::Cells(cells) => {
                         if matches!(kind, ListKind::Union | ListKind::Intersection) {
+                            narrow = one_of_several(&cells);
                             voc.each_member(facts, &cells, head, |member, used| {
                                 make_walk(&[member], used, true);
                             });
@@ -951,6 +963,9 @@ pub(crate) fn compile(
                             );
                         }
                     }
+                }
+                if narrow {
+                    predicates.narrow(axiom, &rules[from..]);
                 }
             }
         }
