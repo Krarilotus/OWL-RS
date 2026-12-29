@@ -23,27 +23,44 @@ const SHAPES: &str = "ex:S sh:targetNode ex:a ; sh:property [ sh:path ex:p ; sh:
 
 type Outcome = Result<ValidationReport, QueryEvaluationError>;
 
-/// The report of a change that leaves an old finding and brings a new one, both states read
-/// from the store, `stops` the callback of the state before and of the state after.
-fn stored(by_shapes: bool, stops: [&(dyn Fn() -> bool + Sync); 2]) -> Outcome {
-    let engine = engine("ex:a ex:p ex:b .", SHAPES);
-    let before = engine.snapshot();
-    let shapes = SparqlFreeShapes::new(compiled(&before)).expect("no query");
-    insert(&engine, "ex:b ex:q 1 .", None);
-    let after = engine.snapshot();
-    let changed: Vec<_> = after
-        .quads_for_pattern_in(ReadModel::Asserted, &QuadPattern::all())
-        .filter(|quad| !before.contains_in(ReadModel::Asserted, quad))
-        .collect();
-    assert_eq!(changed.len(), 1);
-    let before = StoredRead::new(&before, &|_| true, stops[0]);
-    let after = StoredRead::new(&after, &|_| true, stops[1]);
-    let resources = Resources::default();
-    match by_shapes {
-        true => {
-            validate_shapes_change(&before, Some(&shapes), &after, &shapes, DEFAULT, &resources)
+/// A change that leaves an old finding and brings a new one.
+struct Change {
+    states: [Snapshot; 2],
+    changed: Vec<EncodedQuad>,
+    shapes: SparqlFreeShapes,
+}
+
+impl Change {
+    fn new() -> Self {
+        let engine = engine("ex:a ex:p ex:b .", SHAPES);
+        let before = engine.snapshot();
+        let shapes = SparqlFreeShapes::new(compiled(&before)).expect("no query");
+        insert(&engine, "ex:b ex:q 1 .", None);
+        let after = engine.snapshot();
+        let changed: Vec<_> = after
+            .quads_for_pattern_in(ReadModel::Asserted, &QuadPattern::all())
+            .filter(|quad| !before.contains_in(ReadModel::Asserted, quad))
+            .collect();
+        assert_eq!(changed.len(), 1);
+        Self {
+            states: [before, after],
+            changed,
+            shapes,
         }
-        false => validate_changes(&before, &after, &shapes, DEFAULT, &changed, &resources),
+    }
+
+    /// Its report, taken as a change of the shapes or of the data, both states read as stored:
+    /// `stops` are the callbacks of the state before and of the state after.
+    fn report(&self, by_shapes: bool, stops: [&(dyn Fn() -> bool + Sync); 2]) -> Outcome {
+        let before = StoredRead::new(&self.states[0], &|_| true, stops[0]);
+        let after = StoredRead::new(&self.states[1], &|_| true, stops[1]);
+        let (shapes, resources) = (&self.shapes, Resources::default());
+        match by_shapes {
+            true => {
+                validate_shapes_change(&before, Some(shapes), &after, shapes, DEFAULT, &resources)
+            }
+            false => validate_changes(&before, &after, shapes, DEFAULT, &self.changed, &resources),
+        }
     }
 }
 
@@ -56,8 +73,10 @@ fn never() -> bool {
 /// its end, it gives the one new finding, and the state isn't clean.
 #[test]
 fn a_stored_read_its_caller_ends_gives_no_report() {
+    let change = Change::new();
     for by_shapes in [false, true] {
-        let whole = stored(by_shapes, [&never, &never]).expect("read to its end");
+        let whole = change.report(by_shapes, [&never, &never]);
+        let whole = whole.expect("read to its end");
         assert_eq!((whole.results.len(), whole.clean), (1, false), "{whole:?}");
         for side in [0, 1] {
             let mut ended = 0;
@@ -66,7 +85,7 @@ fn a_stored_read_its_caller_ends_gives_no_report() {
                 let once = || asked.fetch_add(1, Ordering::Relaxed) == ended;
                 let mut stops: [&(dyn Fn() -> bool + Sync); 2] = [&never, &never];
                 stops[side] = &once;
-                let outcome = stored(by_shapes, stops);
+                let outcome = change.report(by_shapes, stops);
                 let at = format!("shapes {by_shapes}, state {side}, question {ended}");
                 if asked.load(Ordering::Relaxed) <= ended {
                     assert_eq!(outcome.expect(&at), whole, "{at}: never ended");
