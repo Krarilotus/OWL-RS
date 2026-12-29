@@ -4,7 +4,7 @@
 //! envelope. Each stage is forced by an envelope sized from the stages' own charges.
 
 use nrese_exec::Envelope;
-use nrese_owl::{Axiom, ClassExpr, ExprId, ObjProp, Ontology, Options, normalise_with};
+use nrese_owl::{Axiom, ClassExpr, ExprId, ObjProp, Ontology, Options, Term, normalise_with};
 
 use super::program::Program;
 use super::{Answer, Config, consistency};
@@ -114,4 +114,152 @@ fn a_run_stopped_at_any_stage_gives_up_and_releases_its_charge() {
     let (answer, peak, after) = run(&o, limit, |c| c.max_nodes = Some(60));
     assert_stopped("solving", &answer, limit, peak, after);
     assert!(peak > s.clauses + s.program, "solving: {peak}");
+}
+
+/// Spec (reasoning-semantics.md, budgets): a run past its deadline stops, also where it only
+/// looks. 1,500 individuals with `∃p.A` have one `p`-neighbour in `A`: the ≥-rule has
+/// nothing to add for any of them.
+#[test]
+fn a_look_at_met_restrictions_keeps_the_deadline() {
+    use super::engine::{Engine, Stop};
+    use super::search::{End, Seed};
+    let mut o = Ontology::default();
+    let a = ExprId(o.classes.intern(ClassExpr::Class(1)));
+    let some = ExprId(o.classes.intern(ClassExpr::Some(ObjProp::Named(10), a)));
+    o.axioms.push(Axiom::ClassAssertion(a, 1));
+    for i in 1_000..2_500 {
+        o.axioms.push(Axiom::ObjectPropertyAssertion(10, i, 1));
+        o.axioms.push(Axiom::ClassAssertion(some, i));
+    }
+    o.sources.resize_with(o.axioms.len(), Vec::new);
+    let program = compiled(&o);
+    let mut engine = Engine::new(&program, &Config::default());
+    assert_eq!(engine.run(&Seed::none()), End::Model);
+    let nodes = engine.g.nodes.len();
+    assert_eq!(
+        engine.look_at_every_node().ok(),
+        Some(false),
+        "nothing to add"
+    );
+    assert_eq!(engine.g.nodes.len(), nodes);
+
+    engine.config.deadline = Some(std::time::Instant::now());
+    let stopped = engine.look_at_every_node();
+    assert!(
+        matches!(stopped, Err(Stop::GaveUp(_))),
+        "looked past its deadline"
+    );
+}
+
+/// `o` compiled, its at-most restrictions kept as atoms.
+fn compiled(o: &Ontology) -> Program {
+    let options = Options {
+        expand_at_most_up_to: 0,
+        ..Options::default()
+    };
+    let normalised = normalise_with(o, options);
+    let poll = &mut nrese_owl::Poll::unstopped();
+    Program::compile_within(o, &normalised, poll).expect("never stops")
+}
+
+/// The individual 1 in the class `of` makes of `owl:Thing`, with a `p`-edge to each of
+/// `others`; the last `different` of them are all different.
+fn star(
+    of: impl FnOnce(ExprId) -> ClassExpr,
+    others: std::ops::Range<Term>,
+    different: usize,
+) -> Ontology {
+    let mut o = Ontology::default();
+    let thing = ExprId(o.classes.intern(ClassExpr::Thing));
+    let class = ExprId(o.classes.intern(of(thing)));
+    o.axioms.push(Axiom::ClassAssertion(class, 1));
+    let edge = |i| Axiom::ObjectPropertyAssertion(10, 1, i);
+    o.axioms.extend(others.clone().map(edge));
+    let last = others.clone().skip(others.count() - different);
+    o.axioms.push(Axiom::DifferentIndividuals(last.collect()));
+    o
+}
+
+/// Spec (reasoning-semantics.md, budgets): an answer that is complete stands, whatever the
+/// clock says by then. 256 different neighbours meet `≥ 256 p`, and the look at the end of a
+/// run is through with all of them.
+#[test]
+fn a_look_that_ran_to_its_end_answers_past_the_deadline() {
+    use super::engine::Engine;
+    use super::search::{End, Seed};
+    let min = |thing| ClassExpr::Min(256, ObjProp::Named(10), thing);
+    let mut o = star(min, 1_000..1_256, 256);
+    o.sources.resize_with(o.axioms.len(), Vec::new);
+    let program = compiled(&o);
+    let mut engine = Engine::new(&program, &Config::default());
+    assert_eq!(engine.run(&Seed::none()), End::Model);
+
+    engine.config.deadline = Some(std::time::Instant::now());
+    let looked = engine.look_at_every_node().ok();
+    assert_eq!(looked, Some(false), "every node was looked at");
+}
+
+/// Spec (reasoning-semantics.md, budgets): a look that a stop cuts short decides nothing,
+/// also in the middle of one node. Of 60 neighbours only the last three are known to be
+/// different: `≥ 3 p` is met, after many comparisons.
+#[test]
+fn a_look_stopped_among_one_nodes_neighbours_decides_nothing() {
+    use super::engine::{Engine, Stop};
+    use super::search::{End, Seed};
+    let min = |thing| ClassExpr::Min(3, ObjProp::Named(10), thing);
+    let mut o = star(min, 1_000..1_060, 3);
+    o.sources.resize_with(o.axioms.len(), Vec::new);
+    let program = compiled(&o);
+    let mut engine = Engine::new(&program, &Config::default());
+    assert_eq!(engine.run(&Seed::none()), End::Model);
+    assert_eq!(engine.look_at_every_node().ok(), Some(false), "it is met");
+
+    engine.config.deadline = Some(std::time::Instant::now());
+    let stopped = engine.look_at_every_node();
+    assert!(matches!(stopped, Err(Stop::GaveUp(_))), "cut short");
+}
+
+/// Spec (reasoning-semantics.md, budgets): a refutation at hand is not lost to the deadline.
+/// `≤ 3 p` with four different `p`-neighbours clashes in the ≤-rule; the ≥-rule before it has
+/// nothing to do at any of 1,500 individuals, and leaves the answer to it.
+#[test]
+fn a_refutation_at_hand_is_not_lost_to_the_deadline() {
+    use super::engine::{Engine, Stop};
+    use super::search::Seed;
+    let max = |thing| ClassExpr::Max(3, ObjProp::Named(10), thing);
+    let mut o = star(max, 1_000..1_004, 4);
+    let a = ExprId(o.classes.intern(ClassExpr::Class(1)));
+    let members = (2_000..3_500).map(|i| Axiom::ClassAssertion(a, i));
+    o.axioms.extend(members);
+    o.sources.resize_with(o.axioms.len(), Vec::new);
+    let program = compiled(&o);
+    let mut engine = Engine::new(&program, &Config::default());
+    assert!(engine.init(&Seed::none()).is_ok() && engine.saturate().is_ok());
+
+    engine.config.deadline = Some(std::time::Instant::now());
+    assert_eq!(engine.expand_at_least().ok(), Some(false), "nothing to add");
+    let end = engine.at_most();
+    assert!(
+        matches!(end, Err(Stop::Clash(_))),
+        "four are more than three"
+    );
+}
+
+/// The answer doesn't depend on the thread it runs on.
+#[test]
+fn a_large_restriction_is_checked() {
+    use super::engine::Engine;
+    use super::search::{End, Seed};
+    let min = |thing| ClassExpr::Min(1_000, ObjProp::Named(10), thing);
+    let mut o = star(min, 1_000..2_000, 1_000);
+    o.sources.resize_with(o.axioms.len(), Vec::new);
+    let program = compiled(&o);
+    let mut engine = Engine::new(&program, &Config::default());
+    assert_eq!(engine.run(&Seed::none()), End::Model);
+    let looked = std::thread::scope(|scope| {
+        let small = std::thread::Builder::new().stack_size(64 << 10);
+        let look = || engine.look_at_every_node().ok();
+        small.spawn_scoped(scope, look).expect("starts").join()
+    });
+    assert_eq!(looked.expect("ends"), Some(false), "it is met");
 }

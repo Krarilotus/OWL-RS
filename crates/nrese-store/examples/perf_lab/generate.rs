@@ -2,7 +2,7 @@
 //!
 //! Every kind is deterministic for its parameters and seed, written as N-Triples (RDF 1.2
 //! where it holds triple terms; the multi-graph kinds `geo4` and `social4` as N-Quads over four
-//! named graphs, `ex:graph0` to `ex:graph3`; `turtle` as Turtle), and computes here,
+//! named graphs, `ex:graph0` to `ex:graph3`, `listed` over more; `turtle` as Turtle), and computes here,
 //! independently of the store, the answers the suite checks before a time counts. They go to standard output as one JSON
 //! object (`expect`), with the statement count and the parameters used. Kinds that need
 //! commits also write `OUT.commits.ru`: one SPARQL update per line, one commit each;
@@ -153,6 +153,7 @@ pub fn main(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "kinds" => kinds(&params, &mut nt)?,
         "labels" => labels(&params, &mut nt)?,
         "outer" => outer(&params, &mut nt)?,
+        "listed" => listed(&params, &mut nt)?,
         "pages" => pages(&params, &mut nt)?,
         "ql-memberships" => ql_memberships(&params, &mut nt, &commits)?,
         "batches" => batches(&params, &mut nt, &commits)?,
@@ -1021,6 +1022,24 @@ fn kinds(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     }
     let mut e = Expect::new();
     e.insert("kept".into(), json!(rows / keep));
+    Ok(e)
+}
+
+/// `graphs` named graphs of `things` each, for a query that lists the last two: every thing with one
+/// of `things` values, and one value that all have. The names sort as they are written, so the last
+/// two graphs' things come after the others'.
+fn listed(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
+    let (graphs, things) = (p.get("graphs", 512), p.get("things", 100));
+    for g in 0..graphs {
+        for i in 0..things {
+            let thing = ex(format!("s{g:03}-{i:03}"));
+            nt.q(&thing, &ex("own"), &ex(format!("o{i}")), g)?;
+            nt.q(&thing, &ex("is"), &ex("all"), g)?;
+            nt.count += 2;
+        }
+    }
+    let mut e = Expect::new();
+    e.insert("in_two".into(), json!(2 * things));
     Ok(e)
 }
 
