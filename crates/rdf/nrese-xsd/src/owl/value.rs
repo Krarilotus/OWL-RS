@@ -568,6 +568,10 @@ mod tests {
             ),
             ("NMTOKENS", &["1a b"], &["", "a ,", "a\u{c}b"]),
             ("QName", &["a", "a:b"], &["", ":a", "a:", "a:b:c"]),
+            // §3.3.19: a name in the form of a QName. §3.4.11, §3.4.12: an NCName, a list of them.
+            ("NOTATION", &["a", "a:b"], &["", "1", "a:b:c"]),
+            ("ENTITY", &["a"], &["", "1", "a:b", "a b"]),
+            ("ENTITIES", &["a", "a b"], &["", "a 1b", "a  b"]),
         ];
         let told = |name: &str, lexical: &str| {
             is_ill_typed_outside_map(&format!("http://www.w3.org/2001/XMLSchema#{name}"), lexical)
@@ -580,8 +584,8 @@ mod tests {
                 assert!(told(name, lexical), "{name}: {lexical:.40} is ill-typed");
             }
         }
-        // Not read here, or not XML Schema's.
-        assert!(!told("NOTATION", "1") && !is_ill_typed_outside_map("http://example.com/T", ""));
+        // Not XML Schema's.
+        assert!(!is_ill_typed_outside_map("http://example.com/T", ""));
     }
 
     #[test]
