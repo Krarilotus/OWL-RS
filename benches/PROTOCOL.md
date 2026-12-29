@@ -282,7 +282,7 @@ reading, still fails.
 - *Not reported.* What a release's own tools don't print at all is declared once, at the release
   (`UNREPORTED`, [suite/suitekit/cases.py](suite/suitekit/cases.py)). Its value must then be missing, its time is
   compared as any other, and the verdict says "not checked", with the path and the reason. A value that is missing
-  without a declaration fails on every side.
+  without a declaration fails, on every side whose perf lab knows `--routes` (v1.5.0 and later).
 - *Its cost.* A third side adds its share of the timed minutes; `release_gate.py jobs` prints it.
 
 The verdict also counts, over all parts, the catalogue's cases none of them planned ("Not planned"),

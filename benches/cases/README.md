@@ -92,10 +92,14 @@ Paths in a perf-lab result: `reason.inferred`, `reason.rounds`, `reason.p50_ms`,
 `whole_ms`, their telemetry's counters (`branch_points`, `clauses`, `nodes_created`, ...),
 `hash`.
 
-- `commits.statements_after_adding`, `commits.statements_after`: the asserted statements in the store,
-  read one by one before the first commit that doesn't insert, and at the end. The commits' data are
-  added and removed again, so a lost insert and its lost delete leave no trace at the end: only the first
-  count shows them. Neither is in a commit's time.
+- `commits.statements_after_adding`: without reasoning, the asserted statements before the first commit that
+  doesn't insert, by the store's own number. The commits' data are added and removed again, so a lost insert
+  and its lost delete leave no trace at the end: only this number shows them.
+- `commits.statements_after`: those at the end, read one by one once the readers have stopped. The store's own
+  number must be the same, or the run fails: so a write that was counted and lost, at once or in a later
+  merge or checkpoint, is found.
+- What neither shows: the same wrong graph or term in an insert and its delete; one statement lost and one too
+  many before the same count; what is missing on the disk alone (`disk.proof` checks that).
 - `commits.refused_ms`: the time of the commit that was refused (it ends the commits, and is
   none of `commits.p50_ms`'s).
 - `first_reads.p50_ms`, `first_reads.p99_ms`: with `--first-read`, the query run right after each

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use nrese_engine::{QuadPattern, ReadModel};
 use nrese_store::{
     CancellationToken, MutationCommand, MutationPipeline, MutationTicket, PreparedQuery, ReadScope,
     Requester, ShaclGate, ShaclValidation, ShaclValidationRequest, SparqlUpdateRequest,
@@ -298,13 +299,17 @@ pub fn gate(
     ))
 }
 
-/// How many asserted statements a reader finds in the store, one by one: not what the commits say of
-/// themselves.
-fn statements(store: &StoreService) -> Result<usize, Box<dyn std::error::Error>> {
-    use nrese_engine::{QuadPattern, ReadModel};
+/// How many asserted statements a reader finds in the store, one by one. The store's own number,
+/// which a merge and a checkpoint carry over unread, must say the same: else a write was counted
+/// and lost.
+fn statements(store: &StoreService) -> Result<u64, Box<dyn std::error::Error>> {
     let snapshot = store.read_snapshot(None)?;
     let all = snapshot.quads_for_pattern_in(ReadModel::Asserted, &QuadPattern::all());
-    Ok(all.count())
+    let (found, said) = (all.count() as u64, snapshot.len_in(ReadModel::Asserted));
+    if found != said {
+        return Err(format!("a read finds {found} statements, the store says {said}").into());
+    }
+    Ok(found)
 }
 
 /// Applies every line of `file` (one SPARQL update each) as a commit through `pipeline`,
@@ -317,8 +322,9 @@ fn statements(store: &StoreService) -> Result<usize, Box<dyn std::error::Error>>
 /// lags behind its commit finds too few after the ones and too many after the others. `receipts`
 /// counts the commits and those the SHACL gate checked, read after each commit's time is taken.
 /// `watch` sees each commit's syncs of a file's data, and probes the disk between the commits.
-/// `statements_after_adding` and `statements_after`: the asserted statements in the store before the
-/// first commit that doesn't insert, and at the end; counted in no commit's time, nor the whole's.
+/// Without reasoning, `statements_after_adding`: the store's own number of asserted statements before
+/// the first commit that doesn't insert (one addition, between two commits' times), and
+/// `statements_after`: those a read finds once the readers have stopped ([`statements`]).
 pub fn commits(
     pipeline: &MutationPipeline,
     file: &Path,
@@ -350,8 +356,8 @@ pub fn commits(
     let (mut times, mut inserted, mut deleted, mut rounds) = (Vec::new(), 0u64, 0u64, 0usize);
     // The maintenance's work over the commits, in counts (equality cases compare these).
     let mut work = [0u64; 9];
+    let counted = pipeline.reasoner().mode() == nrese_reasoner::ReasoningMode::Disabled;
     let mut added = None;
-    let mut counting = Duration::ZERO;
     let started = Instant::now();
     let mut failure = None;
     let mut revision = store.current_revision();
@@ -359,10 +365,8 @@ pub fn commits(
         receipts.kept = receipt(&store) != format!("{NoReceipt:?}");
     }
     for update in &updates {
-        if added.is_none() && !update.starts_with("INSERT") {
-            let at = Instant::now();
-            added = Some(statements(&store)?);
-            counting = at.elapsed();
+        if counted && added.is_none() && !update.starts_with("INSERT") {
+            added = Some(store.read_snapshot(None)?.len_in(ReadModel::Asserted));
         }
         let syncs_before = crate::disk::syncs();
         let at = Instant::now();
@@ -429,13 +433,18 @@ pub fn commits(
             }
         }
     }
-    let whole = started.elapsed() - counting;
+    let whole = started.elapsed();
     // Written by the time the commits ended, before the readers stop: overlapping both.
     let checkpoints = store.engine_stats().checkpoints - checkpoints_before;
     stop.store(true, Ordering::Relaxed);
     let mut reads = join_readers(handles)?;
-    let left = statements(&store)?;
-    let read_qps = reads.len() as f64 / (whole + counting).as_secs_f64();
+    let mut kept = String::new();
+    if counted {
+        let left = statements(&store)?;
+        let adding = added.unwrap_or(left);
+        kept = format!("\"statements_after_adding\": {adding}, \"statements_after\": {left}, ");
+    }
+    let read_qps = reads.len() as f64 / whole.as_secs_f64();
     let incremental = store.last_materialisation().map(|m| m.revision) == rematerialised_before;
     let (p50, p99, max) = percentiles(&mut times);
     let p95 = at_share(&times, 0.95);
@@ -469,12 +478,10 @@ pub fn commits(
          \"inferred_inserted\": {inserted}, \"inferred_deleted\": {deleted}, \"max_rounds\": {rounds}, \
          \"incremental\": {incremental}, \"readers\": {readers}, \"reads\": {}, \"read_p50_ms\": {r50:.TIME_DIGITS$}, \
          \"read_p99_ms\": {r99:.TIME_DIGITS$}, \"read_qps\": {read_qps:.1}, \"checkpoints\": {checkpoints}, \
-         \"statements_after_adding\": {}, \"statements_after\": {left}, \
-         \"samples_ms\": [{}], \"work\": {{{}}}{}}}",
+         {kept}\"samples_ms\": [{}], \"work\": {{{}}}{}}}",
         times.len(),
         whole.as_secs_f64(),
         reads.len(),
-        added.unwrap_or(left),
         samples,
         work.join(", "),
         failure.map_or(String::new(), |(took, why)| format!(
@@ -1005,7 +1012,6 @@ pub fn catch_up<E: std::error::Error + 'static>(
 
 /// Every asserted statement `snapshot` holds, decoded, as N-Quads lines, sorted.
 pub fn contents(snapshot: &nrese_engine::Snapshot) -> Result<Vec<String>, String> {
-    use nrese_engine::{QuadPattern, ReadModel};
     let mut lines = snapshot
         .quads_for_pattern_in(ReadModel::Asserted, &QuadPattern::all())
         .map(|q| {
