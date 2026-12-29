@@ -27,6 +27,7 @@ mod explanation_tests;
 #[cfg(target_os = "linux")]
 mod full_volume_tests;
 mod graph_alias_input_tests;
+mod header_properties_tests;
 mod hidden_union_writes;
 mod ill_typed_literal_status_tests;
 mod image_backup_tests;
@@ -61,6 +62,7 @@ mod query_cache_tests;
 mod query_execution_tests;
 mod rdf12_tests;
 mod rdf12_version_tests;
+mod readable_graphs_tests;
 mod reasoner_ttl_fixture_tests;
 mod replica_fail_closed_tests;
 mod replica_local_write_tests;
