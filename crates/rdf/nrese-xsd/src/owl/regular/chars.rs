@@ -107,6 +107,13 @@ impl CharSet {
         self.0.iter().filter_map(bounds)
     }
 
+    /// How many other cases its characters have.
+    pub(super) fn cases(&self) -> usize {
+        let cases = cases();
+        let before = |c: u32| cases.partition_point(|case| case.0 < c);
+        self.0.iter().map(|&(a, b)| before(b + 1) - before(a)).sum()
+    }
+
     /// Its characters and their other cases ([`cases`]).
     pub(super) fn with_cases(self) -> Self {
         let cases = cases();

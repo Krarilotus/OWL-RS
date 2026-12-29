@@ -383,6 +383,10 @@ fn a_pattern_within_the_size_limit_is_matched_and_an_invalid_one_is_an_error() {
     ] {
         assert_eq!(labels_kept(condition), Ok(kept), "{condition}");
     }
+    let many = &format!(
+        r#"COALESCE(REGEX(?l, "{}(?=w)"), true)"#,
+        r"\\w".repeat(1_300)
+    );
     // One with what no search here can do is refused before a row is read, wherever it stands in the
     // query; from the data it is an error of its row, also where the row is one that a join leaves out.
     for condition in [
@@ -392,6 +396,7 @@ fn a_pattern_within_the_size_limit_is_matched_and_an_invalid_one_is_an_error() {
         r#"REPLACE(?l, "[[:alpha:]]", "x") = "x""#,
         r#"EXISTS { ?s ?p ?o FILTER REGEX(?o, "(o)\\1") }"#,
         r#"?l = "none" && REGEX(?l, "o*+")"#,
+        many.as_str(),
     ] {
         let refused = labels_kept(condition).unwrap_err();
         assert!(

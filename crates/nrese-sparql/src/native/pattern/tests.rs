@@ -615,6 +615,7 @@ fn many_small_classes_are_no_large_ones() {
         (vec!["[a-z]"; 4097].join("|"), "K".to_owned()),
         (vec!["[!-~]"; 1000].join("|"), "7".to_owned()),
         (vec!["[a-cx-z0-9_-]"; 3200].join("|"), "7".to_owned()),
+        ("[0&&0]".repeat(61), "0".repeat(61)),
     ] {
         let mut library = regex::RegexBuilder::new(&text);
         library.case_insensitive(true).size_limit(build::PROGRAM);

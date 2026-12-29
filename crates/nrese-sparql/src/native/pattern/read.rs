@@ -70,7 +70,7 @@ pub(super) fn read(
     Ok(Read { hir, groups })
 }
 
-/// The longest pattern that [`construct`] looks at: what reading it holds isn't charged.
+/// The longest pattern that [`construct`] looks at, uncharged: it keeps nothing of what it reads.
 const JUDGED: usize = 4 << 10;
 
 /// What a pattern written in a query has that is refused by its name, whatever the rows: such a query is
@@ -78,9 +78,60 @@ const JUDGED: usize = 4 << 10;
 fn construct(text: &str, letters: &str) -> Option<PatternError> {
     let none = text.len() > JUDGED || !text.contains(['\\', '[', '?', '+']);
     let flags = flags(letters).filter(|_| !none)?;
-    let read = read(text, flags, 1 << 20, &mut |_| Ok(()), &|| false);
-    read.err()
-        .filter(|error| matches!(error, PatternError::Construct(_)))
+    let refused = xpath::read(text, flags, DEEPEST, &mut Judge).err()?;
+    refused.0.map(PatternError::Construct)
+}
+
+/// Reads a pattern for what is refused by its name, and builds nothing.
+struct Judge;
+
+/// The name of what is refused, if it has one.
+struct Judged(Option<&'static str>);
+
+impl From<xpath::PatternError> for Judged {
+    fn from(_: xpath::PatternError) -> Self {
+        Self(None)
+    }
+}
+
+impl Build for Judge {
+    type Node = ();
+    type Error = Judged;
+
+    fn refused(&mut self, refused: Refused, _: usize) -> Judged {
+        match refused {
+            Refused::Construct(name) => Judged(Some(name)),
+            Refused::Open(_) => Judged(None),
+        }
+    }
+
+    fn work(&mut self, _: usize) -> Result<(), Judged> {
+        Ok(())
+    }
+
+    fn class(&mut self, _: CharSet) -> Result<(), Judged> {
+        Ok(())
+    }
+
+    fn concat(&mut self, _: Vec<()>) -> Result<(), Judged> {
+        Ok(())
+    }
+
+    fn alternation(&mut self, _: Vec<()>) -> Result<(), Judged> {
+        Ok(())
+    }
+
+    fn repeat(&mut self, (): (), _: u32, _: Option<u32>, _: bool) -> Result<(), Judged> {
+        Ok(())
+    }
+
+    fn group(&mut self, (): (), _: u32, _: Option<String>) -> Result<(), Judged> {
+        Ok(())
+    }
+
+    fn look(&mut self, _: Look) -> Result<(), Judged> {
+        Ok(())
+    }
 }
 
 /// Why the pattern that a `REGEX` or `REPLACE` is written with is refused by name, if it is.
@@ -147,7 +198,8 @@ impl Reader<'_> {
     }
 
     /// Any one of `branches`: neighbours that are classes become one, since each takes one character and
-    /// the same follows; and what all begin with is taken off them.
+    /// the same follows; and what all begin with is taken off them, where it matches in one way only. Else
+    /// it would choose between them: `a*(ab)|a*b` finds "ab" behind an `a` in "aab", `a*(?:(ab)|b)` its `b`.
     fn alternatives(&mut self, branches: Vec<Hir>) -> Result<Hir, PatternError> {
         let mut all: Vec<Hir> = Vec::with_capacity(branches.len());
         let mut run: Vec<ClassUnicodeRange> = Vec::new();
@@ -161,7 +213,17 @@ impl Reader<'_> {
         }
         all.extend(self.joined(&mut run)?);
         let shared = shared(&all);
-        if shared == 0 {
+        let steady = match all.first().map(Hir::kind) {
+            Some(HirKind::Concat(parts)) => {
+                parts[..shared].iter().take_while(|p| is_steady(p)).count()
+            }
+            _ => 0,
+        };
+        if steady == 0 {
+            if shared > 0 {
+                // The library takes off whatever all begin with: this one, which never matches, has no beginning.
+                all.push(Hir::fail());
+            }
             return Ok(Hir::alternation(all));
         }
         let (mut front, mut rest) = (Vec::new(), Vec::with_capacity(all.len()));
@@ -169,7 +231,7 @@ impl Reader<'_> {
             let HirKind::Concat(mut parts) = hir.into_kind() else {
                 unreachable!("each has parts, or none are shared")
             };
-            rest.push(Hir::concat(parts.split_off(shared)));
+            rest.push(Hir::concat(parts.split_off(steady)));
             if front.is_empty() {
                 front = parts;
             }
@@ -186,6 +248,17 @@ impl Reader<'_> {
         self.step(SORTED * run.len())?;
         let class = ClassUnicode::new(std::mem::take(run));
         Ok(Some(Hir::class(Class::Unicode(class))))
+    }
+}
+
+/// Whether `hir` matches in one way at most, wherever it stands.
+fn is_steady(hir: &Hir) -> bool {
+    match hir.kind() {
+        HirKind::Empty | HirKind::Literal(_) | HirKind::Class(_) | HirKind::Look(_) => true,
+        HirKind::Repetition(of) => of.max == Some(of.min) && is_steady(&of.sub),
+        HirKind::Capture(group) => is_steady(&group.sub),
+        HirKind::Concat(parts) => parts.iter().all(is_steady),
+        HirKind::Alternation(_) => false,
     }
 }
 
@@ -220,7 +293,7 @@ impl Build for Reader<'_> {
     type Node = Node;
     type Error = PatternError;
 
-    fn refused(&mut self, refused: Refused) -> PatternError {
+    fn refused(&mut self, refused: Refused, _: usize) -> PatternError {
         match refused {
             Refused::Open(_) => PatternError::Limit(PatternLimit::Nesting),
             Refused::Construct(name) => PatternError::Construct(name),
@@ -233,10 +306,9 @@ impl Build for Reader<'_> {
 
     fn class(&mut self, set: CharSet) -> Result<Node, PatternError> {
         let ranges = Vec::from_iter(set.chars().map(|(a, b)| ClassUnicodeRange::new(a, b)));
-        // A character is no class.
-        if !matches!(ranges[..], [one] if one.start() == one.end()) {
-            self.step(KEPT * ranges.len())?;
-        }
+        // A character is no class, but asks for a stop: a text may have many.
+        let single = matches!(ranges[..], [one] if one.start() == one.end());
+        self.step(if single { 0 } else { KEPT * ranges.len() })?;
         self.ranges += ranges.len();
         if self.ranges > self.covered {
             // By an eighth more, so that few are asked for.

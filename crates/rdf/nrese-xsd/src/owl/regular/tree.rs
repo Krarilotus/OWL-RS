@@ -47,12 +47,12 @@ impl Build for Tree {
     type Node = Ast;
     type Error = PatternError;
 
-    fn refused(&mut self, refused: Refused) -> PatternError {
+    fn refused(&mut self, refused: Refused, at: usize) -> PatternError {
         let message = match refused {
             Refused::Open(most) => format!("more than {most} are open"),
             Refused::Construct(name) => format!("{name} isn't supported"),
         };
-        PatternError { at: 0, message }
+        PatternError { at, message }
     }
 
     fn work(&mut self, _: usize) -> Result<(), PatternError> {
@@ -86,6 +86,6 @@ impl Build for Tree {
     }
 
     fn look(&mut self, _: Look) -> Result<Ast, PatternError> {
-        Err(self.refused(Refused::Construct("an anchor")))
+        Err(self.refused(Refused::Construct("an anchor"), 0))
     }
 }

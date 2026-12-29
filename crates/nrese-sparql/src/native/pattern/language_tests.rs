@@ -103,6 +103,9 @@ fn what_the_standard_does_not_have_is_read_or_refused_by_name() {
         ("a*+b", "a possessive quantifier"),
         ("[[:alpha:]]", "a '[' in a class"),
         ("[a[b]]", "a '[' in a class"),
+        ("[]", "a ']' that begins a class"),
+        ("[]]", "a ']' that begins a class"),
+        ("[^]a]", "a ']' that begins a class"),
         (r"\v", "'\\v'"),
         (r"\p{age=16.0}", "the property 'age'"),
         (r"\P{Is_A-ge:3.0}", "the property 'age'"),
@@ -122,7 +125,6 @@ fn what_the_standard_does_not_have_is_read_or_refused_by_name() {
         "*a",
         "a{2,1}",
         "a{,2}",
-        "[]",
         "[b-a]",
         r"\q",
         r"\p{Nope}",
@@ -146,7 +148,7 @@ fn what_the_standard_does_not_have_is_read_or_refused_by_name() {
 
 /// Spec (F&O 7.6.3, `fn:replace`): of alternatives that match at one place the first is taken, and `$1` is
 /// what its group matched: joining those of one character, and what all begin with, changes neither. Held
-/// against the library's own reading, where the two languages agree.
+/// against the library's own reading, where the two languages agree, for beginnings that match in one way.
 #[test]
 fn seeded_alternatives_are_taken_in_order() {
     let mut x = nrese_seed::seed().unwrap_or(0) | 1 << 40;
@@ -155,9 +157,27 @@ fn seeded_alternatives_are_taken_in_order() {
         (x >> 33) as usize % most
     };
     let parts = [
-        "a", "b", r"\s", "[ab]", "[^a]", r"\d", "ab", r"a\s", r"\sa", "abc", r"\s\d", "", "a+",
-        "(b)", r"(\s|b)", r"\s*?b", "a[bc]", r"a\sb",
+        "a", "b", r"\s", "[ab]", "[^a]", r"\d", "ab", r"a\s", r"\sa", "abc", r"\s\d", "", "(b)",
+        r"(\s|b)", "a[bc]", r"a\sb",
     ];
+    // What all begin with decides nothing, however often it may match: the library takes `a*` off, and
+    // finds the second one first.
+    for (text, pattern, expected) in [
+        ("aabx", "a*(abx)|a*b", "[abx]"),
+        ("aab", "a{1,2}(ab)|a{1,2}b", "[ab]"),
+        ("aab", "a+?(ab)|a+?b", "[ab]"),
+        ("xaab", "x(?:a*(ab)|a*b)", "[ab]"),
+        ("aab", "a{2}(b)|a{2}", "[b]"),
+        ("ab", "(a)b|(a)", "[a]"),
+    ] {
+        let ours = patterns().get(pattern, "", true).unwrap();
+        let marked = xpath_replacement("[$1]", ours.groups()).unwrap();
+        assert_eq!(
+            ours.replace_all(text, &marked),
+            expected,
+            "{pattern} on {text:?}"
+        );
+    }
     let mut replaced = 0;
     for _ in 0..3_000 {
         let mut branches = |from: usize| {

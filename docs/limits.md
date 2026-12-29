@@ -816,9 +816,9 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
     names (`\p{Alphabetic}`), a sign of ASCII after `\`, `}` and `]` by themselves, `(?i)`, `(?m)` and `(?s)`, also for
     one group (`(?i:a)`), and named groups.
   - **Refused by name:** back-references (`\1`), look-arounds (`(?=`), possessive quantifiers (`*+`), a `[` in a class
-    that isn't escaped (`[[:alpha:]]`), `\v`, `\p{age=…}`, and other flags in `(?…)`. In a pattern that the query is
-    written with (up to 4 KiB) they refuse the query before it runs. In one from the data they are an error of its row,
-    as in an expression that isn't valid.
+    that isn't escaped (`[[:alpha:]]`), a `]` that begins one (`[]a]`), `\v`, `\p{age=…}`, and other flags in `(?…)`. In
+    a pattern that the query is written with (up to 4 KiB) they refuse the query before it runs. In one from the data
+    they are an error of its row, as in an expression that isn't valid.
 - A regular expression is refused by name where its text is longer than
   [`budgets.pattern_text`](ops/config-reference.md#budgets.pattern_text) (by default 256 KiB, a list of about 29,000
   words), its parts nest more than 250 deep, or it compiles to more than 1 MiB. So is one whose character classes

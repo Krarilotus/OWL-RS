@@ -46,7 +46,8 @@ pub trait Build {
     type Node;
     type Error: From<PatternError>;
 
-    fn refused(&mut self, refused: Refused) -> Self::Error;
+    /// What stands at character `at` isn't read.
+    fn refused(&mut self, refused: Refused, at: usize) -> Self::Error;
     /// Before `ranges` ranges of characters are put in order or gone through.
     fn work(&mut self, ranges: usize) -> Result<(), Self::Error>;
     /// One character of `set`.
@@ -230,7 +231,7 @@ impl<'b, B: Build> Parser<'b, B> {
     }
 
     fn construct(&mut self, name: &'static str) -> B::Error {
-        self.build.refused(Refused::Construct(name))
+        self.build.refused(Refused::Construct(name), self.at)
     }
 
     /// `regExp ::= branch ( '|' branch )*`, `branch ::= piece*`, `piece ::= atom quantifier?`,
@@ -310,7 +311,7 @@ impl<'b, B: Build> Parser<'b, B> {
     /// Whether one more may be open beside `open`.
     fn room(&mut self, open: usize) -> Result<(), B::Error> {
         if open == self.open {
-            return Err(self.build.refused(Refused::Open(self.open)));
+            return Err(self.build.refused(Refused::Open(self.open), self.at));
         }
         Ok(())
     }
@@ -410,6 +411,7 @@ impl<'b, B: Build> Parser<'b, B> {
             return Err(self.error("a quantity ends with '}'"));
         }
         if max.is_some_and(|m| m < min) {
+            self.at += 1;
             return Err(self.error(format!("{{{min},{max:?}}} is empty")));
         }
         Ok((min, max))
@@ -544,6 +546,25 @@ mod tests {
         let negated = parse("[^a-z]").unwrap();
         let Ast::Class(set) = &negated else { panic!() };
         assert!(!set.contains('q') && set.contains('Q'));
+    }
+
+    /// Spec ([`PatternError`]): a mistake is told with the number of characters read before it.
+    #[test]
+    fn a_mistake_is_told_with_its_place() {
+        let open = "(".repeat(MAX_OPEN + 1);
+        let classes = "[a-".repeat(MAX_OPEN + 1);
+        for (text, at) in [
+            ("a{2,1}", 6),
+            ("a{x}", 2),
+            ("ab)", 2),
+            (r"ab\q", 3),
+            ("[z-a]", 4),
+            (open.as_str(), MAX_OPEN),
+            (classes.as_str(), 3 * MAX_OPEN + 1),
+        ] {
+            let error = parse(text).unwrap_err();
+            assert_eq!(error.at, at, "{error}");
+        }
     }
 
     /// Spec (XML 1.0, `Char`): no string has a control character but tab and the line ends, so no class of an

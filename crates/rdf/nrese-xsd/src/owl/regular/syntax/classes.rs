@@ -188,6 +188,9 @@ impl<B: Build> Parser<'_, B> {
                     self.at += 2;
                     break true;
                 }
+                Some(']') if self.xpath => {
+                    return Err(self.construct("a ']' that begins a class and isn't escaped"));
+                }
                 _ => {}
             }
             first = false;
@@ -235,9 +238,9 @@ impl<B: Build> Parser<'_, B> {
         };
         self.build.work(written.len() + ranges.len())?;
         if self.flags.cases {
-            let cases = CharSet::of(written).with_cases();
-            self.build.work(cases.ranges().len())?;
-            written = cases.into_ranges();
+            let set = CharSet::of(written);
+            self.build.work(set.cases())?;
+            written = set.with_cases().into_ranges();
         }
         written.append(&mut ranges);
         let set = CharSet::of(written);
