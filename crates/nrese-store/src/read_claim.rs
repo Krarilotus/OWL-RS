@@ -21,7 +21,8 @@ const QL_UNDECIDED: &str = "consistency under OWL 2 QL is undecided (";
 const QL_PREMISE_UNDECIDED: &str = "the OWL 2 QL premise is undecided (";
 
 /// The store's assessment of an answer, composed once from the publication and its route.
-/// A route supplies evidence ([`Completeness`]); only `StoreService::assess` issues a claim.
+/// A route supplies evidence ([`Completeness`]); only `StoreService::assess` issues a claim, but for
+/// a read of data nothing was ever reasoned over.
 ///
 /// ```compile_fail
 /// use nrese_sparql::Completeness;
@@ -58,12 +59,12 @@ impl std::ops::Deref for Claim {
 }
 
 impl Claim {
-    /// The unreported claim of a bare, unreasoned published query (no certificate, no QL
-    /// assessment, no reasoner ever registered, empty inferred stack, and no QL rewriting).
-    pub(crate) fn bare_unreported() -> Self {
+    /// The claim of a read without the QL rewriting of data nothing was ever reasoned over, as its
+    /// check says: none, unreported. The one claim [`StoreService::assess`] doesn't make.
+    pub(crate) fn unreasoned(_checked: Unreasoned) -> Self {
         Self {
-            status: Completeness::default(),
             reported: false,
+            status: Completeness::default(),
             consistency: ConsistencyStatus::Unknown,
             ql: None,
             dl_verdict: None,
@@ -171,12 +172,29 @@ impl Claim {
     }
 }
 
+/// That nothing was ever reasoned over what a read reads: made by the check alone.
+pub(crate) struct Unreasoned(());
+
+impl Unreasoned {
+    pub(crate) fn check(at: Revision<'_>) -> Option<Self> {
+        use super::PublicationBasis;
+        let (snapshot, basis) = (at.snapshot(), at.base());
+        let bare = |of| PublicationBasis::of(of).is_some_and(|b| b.bare_unreasoned);
+        (bare(basis)
+            && snapshot.shared_state().is_some()
+            && snapshot.len_in(crate::ReadModel::Inferred) == 0
+            && (snapshot.same_version(basis) || bare(snapshot)))
+        .then_some(Self(()))
+    }
+}
+
 pub(crate) enum Evidence<'a> {
+    /// A read by support before it runs: its status is its view's.
+    Unviewed,
     Query {
         prepared: &'a PreparedQuery,
-        /// Its route's status, worked out only where the read's own rests on it.
-        route: &'a dyn Fn() -> Option<Completeness>,
-        rewritten: bool,
+        /// The QL rewriting's certified report, where it answered.
+        rewriting: Option<&'a nrese_sparql::ql::QlReport>,
         cache: Option<&'a mut Vec<u8>>,
     },
     DlQuery {
@@ -185,9 +203,22 @@ pub(crate) enum Evidence<'a> {
         verdict: Option<Verdict>,
         cache: Option<(crate::DlAnswers, &'a mut Vec<u8>)>,
     },
-    Service {
-        status: Completeness,
-        verdict: Option<Verdict>,
+    /// Justifications of a statement, found by the rules or the engines.
+    Justified {
+        regime: nrese_sparql::Regime,
+        mode: crate::reasoning::JustificationMode,
+        /// Whether a limit cut the search.
+        cut: bool,
+        /// Whether OWL 2 DL may have others ([`crate::dl::explain::limit_claim`]).
+        under_dl: bool,
+        /// What the engines' proof leaves open.
+        open: Vec<String>,
+    },
+    /// No answer on a statement: which `source` can't give one, and why.
+    Unexplained {
+        regime: nrese_sparql::Regime,
+        source: &'static str,
+        why: String,
     },
     Classification {
         incomplete: &'a [String],
@@ -255,12 +286,21 @@ impl StoreService {
         let mut dl_answer = None;
         let mut header_cache = None;
         let (status, consistency, dl_verdict) = match evidence {
+            Evidence::Unviewed => (
+                Some(Completeness::not_certified()),
+                ConsistencyStatus::Unknown,
+                None,
+            ),
             Evidence::Query {
                 prepared,
-                route,
-                rewritten,
+                rewriting,
                 cache,
             } => {
+                let rewritten = rewriting.is_some();
+                let route = || match rewriting {
+                    Some(report) => Some(report.completeness.clone()),
+                    None => self.status_without_dl_at(prepared, at),
+                };
                 let mut status = self.compose_query_status(prepared, at, route, rewritten);
                 if !restricted && let (Some(ql), Some(status)) = (ql, status.as_mut()) {
                     ql.mark(basis, status, prepared.reads());
@@ -304,8 +344,28 @@ impl StoreService {
                 let verdict = verdict.filter(|_| prepared.access().is_none());
                 (told, ConsistencyStatus::Unknown, verdict)
             }
-            Evidence::Service { status, verdict } => {
-                (Some(status), ConsistencyStatus::Unknown, verdict)
+            Evidence::Justified {
+                regime,
+                mode,
+                cut,
+                under_dl,
+                open,
+            } => {
+                let mut status = Completeness::under(regime);
+                for why in open {
+                    status.incomplete("dl", why);
+                }
+                crate::dl::explain::limit_claim(&mut status, mode, cut, under_dl);
+                (Some(status), ConsistencyStatus::Unknown, None)
+            }
+            Evidence::Unexplained {
+                regime,
+                source,
+                why,
+            } => {
+                let mut status = Completeness::under(regime);
+                status.incomplete(source, why);
+                (Some(status), ConsistencyStatus::Unknown, None)
             }
             Evidence::Classification {
                 incomplete,
@@ -433,6 +493,7 @@ impl StoreService {
                 (Some(status), ConsistencyStatus::Unknown, Some(premise))
             }
         };
+        // Every field by name: one added later has to be decided here.
         let mut claim = Claim {
             reported: status.is_some(),
             status: status.unwrap_or_default(),

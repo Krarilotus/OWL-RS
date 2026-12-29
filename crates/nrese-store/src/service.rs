@@ -2832,25 +2832,12 @@ impl StoreService {
         at: Revision<'_>,
         cache: &mut Option<&mut Vec<u8>>,
     ) -> Option<Claim> {
-        let snapshot = at.snapshot();
-        let basis = at.base();
-        let base_basis = PublicationBasis::of(basis)?;
-        if !base_basis.bare_unreasoned
-            || snapshot.shared_state().is_none()
-            || snapshot.len_in(ReadModel::Inferred) != 0
-        {
-            return None;
-        }
-        if !snapshot.same_version(basis)
-            && !PublicationBasis::of(snapshot).is_some_and(|b| b.bare_unreasoned)
-        {
-            return None;
-        }
+        let unreasoned = claim::Unreasoned::check(at)?;
         if let Some(cache) = cache.as_deref_mut() {
             cache.clear();
             cache.extend_from_slice(&[0u8, b'N', 0u8]);
         }
-        Some(Claim::bare_unreported())
+        Some(Claim::unreasoned(unreasoned))
     }
 
     fn status_outside_dl_full(
@@ -2860,16 +2847,11 @@ impl StoreService {
         at: Revision<'_>,
         cache: Option<&mut Vec<u8>>,
     ) -> Claim {
-        let route = || match ql {
-            Some(ql) => Some(ql.completeness.clone()),
-            None => self.status_without_dl_at(prepared, at),
-        };
         self.assess(
             at,
             Evidence::Query {
                 prepared,
-                route: &route,
-                rewritten: ql.is_some(),
+                rewriting: ql,
                 cache,
             },
         )
@@ -3003,13 +2985,7 @@ impl StoreService {
         let reasoned = !Certificate::bare(&snapshot, ever);
         let at = Revision::Committed(&snapshot);
         if reasoned && prepared.access().is_some_and(|a| a.inferred_by_support) {
-            return Some(self.assess(
-                at,
-                Evidence::Service {
-                    status: nrese_sparql::Completeness::not_certified(),
-                    verdict: None,
-                },
-            ));
+            return Some(self.assess(at, Evidence::Unviewed));
         }
         self.status_outside_dl(prepared, None, at, None)
             .into_report()
@@ -4191,13 +4167,12 @@ impl StoreService {
         regime: nrese_sparql::Regime,
         exhausted: impl fmt::Display,
     ) -> StoreError {
-        let mut status = nrese_sparql::Completeness::under(regime);
-        status.incomplete("rules", exhausted.to_string());
         let claim = self.assess(
             Revision::Committed(snapshot),
-            Evidence::Service {
-                status,
-                verdict: None,
+            Evidence::Unexplained {
+                regime,
+                source: "rules",
+                why: exhausted.to_string(),
             },
         );
         StoreError::Incomplete(Box::new(crate::IncompleteAnswer {
@@ -4252,13 +4227,14 @@ impl StoreService {
         let found = (found.transpose())
             .map_err(|exhausted| self.unexplained(snapshot, regime, exhausted))?;
         Ok(found.map(|answer| {
-            let mut status = nrese_sparql::Completeness::under(regime);
-            crate::dl::explain::limit_claim(&mut status, mode, !answer.complete, under_dl);
             let claim = self.assess(
                 Revision::Committed(snapshot),
-                Evidence::Service {
-                    status,
-                    verdict: None,
+                Evidence::Justified {
+                    regime,
+                    mode,
+                    cut: !answer.complete,
+                    under_dl,
+                    open: Vec::new(),
                 },
             );
             StatementJustification {
