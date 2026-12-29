@@ -1048,7 +1048,10 @@ impl<V: ReadView> Compiler<'_, V> {
             }
         };
         if let Some(problem) = sparql::prebinding_problem(pattern, pre_bound) {
-            self.error(shape, format!("a SPARQL query {problem} (SHACL §5.6.2)"));
+            self.error(
+                shape,
+                format!("a SPARQL query {problem} (SHACL Appendix A)"),
+            );
             return None;
         }
         Some(query)
