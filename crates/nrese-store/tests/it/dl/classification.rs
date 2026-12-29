@@ -1208,3 +1208,63 @@ fn a_nominal_of_one_individual_is_classified() {
         "{found:?}"
     );
 }
+
+/// Spec (OWL 2 Structural Specification §5.7: a literal's form is in its datatype's lexical
+/// space), without reasoning and under `owl2-rl` as under `owl2-dl`: beside an integer `"abc"` the
+/// store is not known to be consistent, so no list is complete and no statement is shown not to
+/// follow, also where an axiom names the literal and no value is ever compared with it. As a label
+/// it takes nothing away: the Direct Semantics gives annotations no meaning.
+#[test]
+fn without_owl2_dl_too_nothing_is_complete_or_refuted_beside_a_literal_of_no_value() {
+    use nrese_reasoner::ReasoningMode;
+    use nrese_store::dl::entailment::Entailed;
+    let mut wrong = Vec::new();
+    for mode in [ReasoningMode::Disabled, ReasoningMode::Owl2Rl] {
+        for (stated, sure_of_it) in [
+            (r#":a :born "29"^^xsd:integer ."#, true),
+            (r#":a :born "abc"^^xsd:integer ."#, false),
+            (r#":a rdfs:label "abc"^^xsd:integer ."#, true),
+            (
+                r#":born rdfs:range [ a rdfs:Datatype ; owl:oneOf ( "29"^^xsd:integer ) ] ."#,
+                true,
+            ),
+            (
+                r#":born rdfs:range [ a rdfs:Datatype ; owl:oneOf ( "abc"^^xsd:integer ) ] ."#,
+                false,
+            ),
+        ] {
+            let store = nrese_store::StoreService::new(crate::support::in_memory_store_config());
+            let store = nrese_store::MutationPipeline::new(
+                std::sync::Arc::new(store.expect("store")),
+                std::sync::Arc::new(ReasonerService::new(ReasonerConfig::for_mode(mode))),
+            );
+            let data = format!(
+                ":A a owl:Class . :B a owl:Class . :born a owl:DatatypeProperty . :a a :A . {stated}"
+            );
+            insert(&store, &data).expect("a commit");
+            let store = store.store();
+            let classes = store.classify(&ReadScope::All).expect("classes");
+            let types = store.realise(&ReadScope::All).expect("types");
+            let other =
+                (store.entails_dl(&super::entailment::turtle(":a a :B ."))).expect("entails");
+            let told = [
+                ("the classes", classes.complete(), classes.consistency),
+                ("the types", types.complete(), types.consistency),
+                (
+                    "a refuted type",
+                    other.answer == Entailed::No,
+                    other.premise,
+                ),
+            ];
+            for (what, sure, consistency) in told {
+                let consistent = consistency.as_str() == "consistent";
+                if (sure, consistent) != (sure_of_it, sure_of_it) {
+                    wrong.push(format!(
+                        "{mode:?}, {stated}, {what}: sure {sure}, {consistency:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

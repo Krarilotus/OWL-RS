@@ -517,3 +517,51 @@ fn pinned_input_hashes_must_match_their_inputs() {
         input_hash_mismatch(&inputs, &hashes).is_some_and(|problem| problem.contains("missing"))
     );
 }
+
+/// Spec (OWL 2 Structural Specification §5.7): a draft with an integer `"abc"` is not told to be
+/// consistent, nor its check to be complete, also where a range names it and no value is compared
+/// with it. With a number it is, and with `"abc"` in a label, which has no meaning.
+#[test]
+fn a_draft_with_a_literal_of_no_value_is_not_told_consistent() {
+    let integer = |text: &str| format!("\"{text}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    let (rdf, rdfs, owl) = (
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
+        "http://www.w3.org/2000/01/rdf-schema#",
+        "http://www.w3.org/2002/07/owl#",
+    );
+    let (a, born) = (ex("a"), ex("born"));
+    let has = |property: &str, text: &str| format!("{a} {property} {} .\n", integer(text));
+    let range = |text: &str| {
+        format!(
+            "{born} <{rdfs}range> _:r .\n_:r {RDF_TYPE} <{rdfs}Datatype> .\n\
+             _:r <{owl}oneOf> _:l .\n_:l <{rdf}first> {} .\n_:l <{rdf}rest> <{rdf}nil> .\n",
+            integer(text)
+        )
+    };
+    let told = |stated: String| {
+        let class = ex("A");
+        let data = format!(
+            "{a} {RDF_TYPE} {class} .\n{born} {RDF_TYPE} <{owl}DatatypeProperty> .\n{stated}"
+        );
+        let inputs = DraftInputs {
+            data: Some(data),
+            ..DraftInputs::default()
+        };
+        check(DraftOperation::Reasoning, inputs)
+    };
+    let label = format!("<{rdfs}label>");
+    let mut wrong = Vec::new();
+    for (stated, due) in [
+        (has(&born, "29"), (Some(true), true)),
+        (has(&label, "abc"), (Some(true), true)),
+        (range("29"), (Some(true), true)),
+        (has(&born, "abc"), (None, false)),
+        (range("abc"), (None, false)),
+    ] {
+        let outcome = told(stated.clone());
+        if (outcome.logical_consistent, outcome.complete) != due {
+            wrong.push(format!("{stated}due {due:?}: {outcome:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

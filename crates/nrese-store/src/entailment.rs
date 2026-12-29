@@ -640,14 +640,34 @@ impl StoreService {
         let treatments = &self.config().dl.treatments;
         let deadline = task.deadline;
         let stop = || cancel.is_cancelled() || task.reached();
+        let unread = || {
+            let why = source::stopped("the premise", task);
+            Ok(DlEvidence {
+                answer: Entailed::Unknown(format!("the premise: {why}")),
+                premise: Verdict::Unknown(why),
+            })
+        };
+        // As the memory watch's own stop: the store's refusal, not an answer.
+        let out_of_room = |refused: nrese_exec::BudgetExceeded| {
+            let memory = Some(match refused.unread {
+                true => MemoryStopCause::Unread,
+                false => MemoryStopCause::OverLimit,
+            });
+            let error = task
+                .memory
+                .error(nrese_reasoner::delta::Interrupted { memory });
+            error.expect("a refusal's cause is its error")
+        };
         let Ok((mut premise, read_statements)) =
             source::read_premise(snapshot, treatments, true, &stop)
         else {
-            let why = source::stopped("the premise", task);
-            return Ok(DlEvidence {
-                answer: Entailed::Unknown(format!("the premise: {why}")),
-                premise: Verdict::Unknown(why),
-            });
+            return unread();
+        };
+        let room = task.memory.watch();
+        let in_an_axiom = match query::axiom_holds_ill_typed(&premise, snapshot, &stop, room) {
+            Ok(found) => found,
+            Err(Stop::Memory(refused)) => return Err(out_of_room(refused)),
+            Err(_) => return unread(),
         };
         let budget = gate::budget(self, Some(cancel), &memory);
         // The engines run without what `doubt` names: a model of theirs then settles nothing.
@@ -668,7 +688,8 @@ impl StoreService {
         }
         #[cfg(test)]
         crate::service::hooks::run(&crate::service::hooks::BEFORE_DL_JUDGED);
-        checked.verdict = self.judged(snapshot, checked.verdict, &|| task.reached());
+        let judged = self.judged(snapshot, checked.verdict, in_an_axiom, &|| task.reached());
+        checked.verdict = judged;
         // A model settles nothing beside what leaves the premise's consistency open.
         let doubt = checked.verdict.reason().map(str::to_owned);
         #[cfg(test)]
@@ -824,17 +845,7 @@ impl StoreService {
                 );
                 return reply(checked.verdict, Entailed::Unknown(why));
             }
-            // As the memory watch's own stop: the store's refusal, not an answer.
-            Err(Stop::Memory(refused)) => {
-                let memory = Some(match refused.unread {
-                    true => MemoryStopCause::Unread,
-                    false => MemoryStopCause::OverLimit,
-                });
-                let error = task
-                    .memory
-                    .error(nrese_reasoner::delta::Interrupted { memory });
-                return Err(error.expect("a refusal's cause is its error"));
-            }
+            Err(Stop::Memory(refused)) => return Err(out_of_room(refused)),
             Err(_) => {
                 let why = source::stopped("the conclusion", task);
                 return reply(checked.verdict, Entailed::Unknown(why));

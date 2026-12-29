@@ -97,15 +97,27 @@ fn sorted_iris(snapshot: &Snapshot, ids: &[u64]) -> Vec<String> {
 }
 
 impl StoreService {
-    /// `engines`, but unknown where the store holds a literal of no value, which they need not read.
-    pub(crate) fn judged(&self, at: &Snapshot, engines: Verdict, stop: Stop<'_>) -> Verdict {
-        if engines != Verdict::Consistent || crate::service::Certificate::of(at).is_none() {
+    /// `engines`, but unknown beside a literal of no value, which they need not read: one an axiom
+    /// holds (`in_an_axiom`, as the reading they had says), and under a certified `owl2-dl` one the
+    /// store holds anywhere (`Certificate::ill_typed`).
+    pub(crate) fn judged(
+        &self,
+        at: &Snapshot,
+        engines: Verdict,
+        in_an_axiom: bool,
+        stop: Stop<'_>,
+    ) -> Verdict {
+        if engines != Verdict::Consistent {
             return engines;
         }
-        match crate::dl::bounds::holds_ill_typed(self, at, stop) {
-            Some(false) => engines,
-            Some(true) => Verdict::Unknown(crate::dl::gate::ILL_TYPED.to_owned()),
-            None => Verdict::Unknown(crate::dl::query::UNCHECKED.to_owned()),
+        if in_an_axiom {
+            return Verdict::Unknown(crate::dl::gate::ILL_TYPED.to_owned());
+        }
+        match crate::service::Certificate::of(at) {
+            None => engines,
+            Some(_) => {
+                crate::dl::gate::consistent_beside(crate::dl::bounds::ill_typed(self, at, stop))
+            }
         }
     }
 
@@ -170,7 +182,8 @@ impl StoreService {
                 (lists, &c.consistency, taxonomy.profile.path, why)
             }
         };
-        let consistency = &self.judged(&snapshot, consistency.clone(), stop);
+        let in_an_axiom = (answer.as_ref().err()).is_some_and(|(t, _)| t.left_out.ill_typed);
+        let consistency = &self.judged(&snapshot, consistency.clone(), in_an_axiom, stop);
         let listed = *consistency != Verdict::Inconsistent;
         let mut subsumptions: Vec<(String, String)> = pairs
             .iter()
@@ -226,7 +239,8 @@ impl StoreService {
         let r = crate::dl::classification::realisation(self, &snapshot, stop)
             .ok_or(crate::StoreError::ClassificationCancelled)?;
         let engines = r.taxonomy.classification.consistency.clone();
-        let consistency = self.judged(&snapshot, engines, stop);
+        let in_an_axiom = r.taxonomy.left_out.ill_typed;
+        let consistency = self.judged(&snapshot, engines, in_an_axiom, stop);
         let mut types: Vec<(String, Vec<String>)> = r
             .individuals
             .iter()
