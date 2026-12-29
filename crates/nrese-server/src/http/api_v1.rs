@@ -173,7 +173,7 @@ fn reasons_with(
     request_body(content = Option<crate::repository_config::RepositorySettings>, description = "Its settings; none for the server's"),
     responses((status = 201, description = "Created: its `id` and `path`", body = serde_json::Value, headers(("Location"))),
         (status = 400, description = "Invalid id or settings", body = crate::http::openapi::Problem), (status = 404, description = "Administration is switched off in this deployment", body = crate::http::openapi::Problem),
-        (status = 409, description = "It exists already, or is being created or removed", body = crate::http::openapi::Problem)))]
+        (status = 409, description = "It exists already or is being created or removed; or its directory holds something else, or an earlier try's leftover that can't be deleted", body = crate::http::openapi::Problem)))]
 /// Creates repository `id`, empty, with the settings in the JSON body (`title`,
 /// `reasoning` by mode name, `rules`; an empty body for the server's): 201 with its path,
 /// 409 if it exists.

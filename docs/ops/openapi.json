@@ -5249,7 +5249,7 @@
                 }
               }
             },
-            "description": "It exists already, or is being created or removed"
+            "description": "It exists already or is being created or removed; or its directory holds something else, or an earlier try's leftover that can't be deleted"
           },
           "413": {
             "$ref": "#/components/responses/TooLarge"

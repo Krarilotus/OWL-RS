@@ -31,7 +31,7 @@ mod creation;
 #[cfg(test)]
 mod creation_tests;
 
-use creation::{Unlocked, lock_folder};
+use creation::Unlocked;
 
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, RuleFormat, UserRules};
 use parking_lot::{Mutex, RwLock};
@@ -661,20 +661,19 @@ impl Catalog {
         // Locked before it is listed: no other server makes or removes anything here between
         // the listing and what this start decides by it. Only a lock another server holds stops
         // the start; one that can't be taken (a full disk, a folder this server may read but not
-        // write) leaves the start as it was, clearing nothing, for without it this start doesn't
-        // know whether another makes something here. A creation tries it again.
+        // write) leaves the start as it was, clearing and finishing nothing, for without it this
+        // start doesn't know whether another makes something here. A creation tries it again.
         let held = match &repositories.root {
-            Some(root) if removal::present(root).unwrap_or(false) => match lock_folder(root) {
-                Ok(lock) => {
-                    *repositories.folder.lock() = Some(lock);
-                    true
+            Some(root) if removal::present(root).unwrap_or(false) => {
+                match repositories.hold_folder(root) {
+                    Ok(()) => true,
+                    Err(unlocked @ Unlocked { held: true, .. }) => return Err(unlocked.into()),
+                    Err(Unlocked { why, .. }) => {
+                        tracing::warn!(error = %why, "folder of repositories not locked: no old trash deleted, no removal finished and no removal mark beside no directory cleared at this start");
+                        false
+                    }
                 }
-                Err(unlocked @ Unlocked { held: true, .. }) => return Err(unlocked.into()),
-                Err(Unlocked { why, .. }) => {
-                    tracing::warn!(error = %why, "folder of repositories not locked: no old trash deleted and no removal mark beside no directory cleared at this start");
-                    false
-                }
-            },
+            }
             // Nothing there, or what is there can't be told: the listing says which.
             _ => false,
         };
@@ -725,7 +724,7 @@ impl Catalog {
                 if folder.as_ref().is_ok_and(|kind| !kind.is_dir()) || !decided.insert(key(&id)) {
                     continue;
                 }
-                match removal::decide(root, &id, synced) {
+                match removal::decide(root, &id, synced, held) {
                     Decision::Open => {}
                     Decision::Gone => continue,
                     Decision::Unavailable(why) => {
@@ -803,7 +802,7 @@ impl Catalog {
             }
             // Marks of no listed directory: cleared, or held where the probe finds one.
             for id in marks.into_iter().filter(|id| decided.insert(key(id))) {
-                if let Decision::Unavailable(why) = removal::decide(root, &id, synced) {
+                if let Decision::Unavailable(why) = removal::decide(root, &id, synced, held) {
                     unavailable(id, why);
                 }
             }
@@ -1605,6 +1604,16 @@ impl Catalog {
         let repository = self.others.read().get(id).cloned();
         if repository.is_none() && !self.unavailable.read().contains_key(id) {
             return Err(CatalogError::NotFound(format!("no repository '{id}'")));
+        }
+        // Not in a folder another server holds; one whose lock can't be taken (a full disk) still
+        // lets a repository go.
+        if let Some(root) = &self.root
+            && let Err(unlocked) = self.hold_folder(root)
+        {
+            if unlocked.held {
+                return Err(CatalogError::Conflict(unlocked.why));
+            }
+            tracing::warn!(repository = %id, error = %unlocked.why, "removed without the lock on the folder of repositories");
         }
         // Through its own handle: the repository's is dropped before the move.
         let lifecycle = repository.as_ref().map(|r| Arc::clone(&r.lifecycle));

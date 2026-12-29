@@ -9,9 +9,9 @@ use crate::removal::{self, Mark, TRASH};
 /// The file in `repositories/` that one server at a time holds locked, as each store holds its
 /// `LOCK`: two data directories whose `repositories/` is one folder (a link) aren't served
 /// twice. A leftover file means nothing; no repository's name holds a `~`.
-const FOLDER_LOCK: &str = "~lock";
+pub(super) const FOLDER_LOCK: &str = "~lock";
 
-/// Why the folder of repositories isn't locked ([`lock_folder`]).
+/// Why the folder of repositories isn't locked ([`Catalog::hold_folder`]).
 pub(super) struct Unlocked {
     /// Another server holds it; else the lock couldn't be taken (a full disk, a folder this
     /// server may read but not write).
@@ -26,7 +26,7 @@ impl From<Unlocked> for CatalogError {
 }
 
 /// Locks the folder of repositories `root` ([`FOLDER_LOCK`]), or says why not.
-pub(super) fn lock_folder(root: &std::path::Path) -> Result<nrese_engine::StoreLock, Unlocked> {
+fn lock_folder(root: &std::path::Path) -> Result<nrese_engine::StoreLock, Unlocked> {
     #[cfg(test)]
     let fails = tests::folder_lock_fails();
     #[cfg(not(test))]
@@ -39,7 +39,7 @@ pub(super) fn lock_folder(root: &std::path::Path) -> Result<nrese_engine::StoreL
         nrese_engine::EngineError::Locked(_) => Unlocked {
             held: true,
             why: format!(
-                "{}: another server uses this folder of repositories (it holds {FOLDER_LOCK} there), so this one doesn't serve it. Repair: give each server's data directory a folder of repositories of its own, or stop the other server",
+                "{}: another server uses this folder of repositories, or this one does a second time (it holds {FOLDER_LOCK} there), so it isn't served here. Repair: give each server's data directory a folder of repositories of its own, or stop the other server",
                 root.display()
             ),
         },
@@ -68,7 +68,58 @@ fn cleared(staged: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
+/// Nothing at `dir`, the repository's own name: a directory there, an empty one too, is no
+/// repository of the catalogue. Asked, not left to the rename: on Linux a rename replaces an
+/// empty directory without a word (Windows refuses it).
+fn free(dir: &Path) -> Result<(), CatalogError> {
+    match removal::present(dir) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(CatalogError::Conflict(format!(
+            "{} exists already and is no repository of the catalogue",
+            dir.display()
+        ))),
+        Err(error) => Err(CatalogError::Store(format!("{}: {error}", dir.display()))),
+    }
+}
+
+/// An error before the rename, told as one that created nothing (a store's own text may say
+/// "published"); a stop for the process's memory as it is.
+fn not_created(id: &str, error: CatalogError) -> CatalogError {
+    match error {
+        stopped @ CatalogError::MemoryStopped { .. } => stopped,
+        error => CatalogError::Store(format!("repository '{id}' was not created: {error}")),
+    }
+}
+
+/// The moments of a creation on disk at which a test's step runs ([`at_creation`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// The repository is whole under its staging name; its error is the rename's.
+    Rename,
+    /// Just after the rename, before the sync after it.
+    Renamed,
+    /// Just after that sync; its error is the open's under its own name.
+    Synced,
+}
+
+/// A test's step at the moment `step` (which a test arms); nothing outside tests.
+#[cfg(not(test))]
+fn at_creation(_: Step) -> Result<(), CatalogError> {
+    Ok(())
+}
+#[cfg(test)]
+use tests::at_creation;
+
 impl Catalog {
+    /// Holds the lock on the folder of repositories `root` from now on, where it doesn't yet.
+    pub(super) fn hold_folder(&self, root: &Path) -> Result<(), Unlocked> {
+        let mut folder = self.folder.lock();
+        if folder.is_none() {
+            *folder = Some(lock_folder(root)?);
+        }
+        Ok(())
+    }
+
     /// [`Catalog::create`] of `id` with `settings` in the folder of repositories `root`, from
     /// its checks on disk to the answer after the open under its own name.
     pub(super) fn create_on_disk(
@@ -79,7 +130,7 @@ impl Catalog {
     ) -> Result<(), CatalogError> {
         let dir = root.join(id);
         // The directory is gone, its store not yet: the last request that holds it ends it.
-        if !dir.exists() && nrese_engine::StoreLock::held_here(&dir) {
+        if matches!(removal::present(&dir), Ok(false)) && nrese_engine::StoreLock::held_here(&dir) {
             return Err(CatalogError::Conflict(format!(
                 "repository '{id}' is still being removed (a request holds its store); try again later"
             )));
@@ -98,11 +149,7 @@ impl Catalog {
             )));
         }
         // A folder made now, which the start didn't find: locked before anything is made in it.
-        let mut folder = self.folder.lock();
-        if folder.is_none() {
-            *folder = Some(lock_folder(root)?);
-        }
-        drop(folder);
+        self.hold_folder(root)?;
         // A removal whose files weren't deleted: done now, or the id stays taken. An earlier
         // version's mark beside no directory is cleared; what can't be read refuses.
         let conflict = |why: &str| Err(CatalogError::Conflict(format!("repository '{id}' {why}")));
@@ -147,41 +194,29 @@ impl Catalog {
                 staged.display()
             ));
         }
-        // A directory that exists already, an empty one too, is no repository of the
-        // catalogue. Asked here and not left to the rename: on Linux a rename replaces an
-        // empty directory without a word (Windows refuses it).
-        match removal::present(&dir) {
-            Ok(false) => {}
-            Ok(true) => {
-                return Err(CatalogError::Conflict(format!(
-                    "{} exists already and is no repository of the catalogue",
-                    dir.display()
-                )));
-            }
-            Err(error) => {
-                return Err(CatalogError::Store(format!("{}: {error}", dir.display())));
-            }
-        }
+        free(&dir)?;
         // Nothing is visible before the rename: a failure is answered as it is, and what it
-        // leaves under the staging name goes now, or with the next try or start.
-        let renamed = (self.stage(&staged, &settings)).and_then(|()| {
-            #[cfg(test)]
-            tests::at_creation(tests::Step::Rename)?;
-            nrese_engine::place::rename(&staged, &dir).map_err(|error| {
-                CatalogError::Store(format!(
-                    "{} couldn't be renamed to {}: {error}",
-                    staged.display(),
-                    dir.display()
-                ))
-            })
-        });
-        if let Err(error) = renamed {
-            let _ = cleared(&staged);
-            // Nothing is visible: what may not be durable is no repository either.
-            return Err(match error {
-                CatalogError::Unsettled(why) => CatalogError::Store(why),
-                error => error,
+        // leaves under the staging name goes now, or with the next try or start. The name is
+        // asked again just before: what came there meanwhile isn't renamed over.
+        let renamed = (self.stage(&staged, &settings))
+            .and_then(|()| at_creation(Step::Rename))
+            .map_err(|error| not_created(id, error))
+            .and_then(|()| free(&dir))
+            .and_then(|()| {
+                nrese_engine::place::rename(&staged, &dir).map_err(|error| {
+                    let why = format!(
+                        "{} couldn't be renamed to {}: {error}",
+                        staged.display(),
+                        dir.display()
+                    );
+                    not_created(id, CatalogError::Store(why))
+                })
             });
+        if let Err(error) = renamed {
+            if let Err(left) = cleared(&staged) {
+                tracing::warn!(dir = %staged.display(), error = %left, "a creation's staging folder not deleted; the next creation of the id or the next start deletes it");
+            }
+            return Err(error);
         }
         // From here the repository is there: nothing is deleted or renamed back. Listed as
         // unavailable where it can't be served, in memory: a start opens it if it can.
@@ -192,11 +227,9 @@ impl Catalog {
                 .write()
                 .insert(id.to_owned(), (why, title.clone()));
         };
-        #[cfg(test)]
-        let synced = tests::at_creation(tests::Step::Renamed).map_err(|error| error.to_string());
-        #[cfg(not(test))]
-        let synced = Ok(());
-        let synced = synced.and_then(|()| crate::metadata::sync(root).map_err(|e| e.to_string()));
+        let synced = at_creation(Step::Renamed)
+            .map_err(|error| error.to_string())
+            .and_then(|()| crate::metadata::sync(root).map_err(|e| e.to_string()));
         if let Err(error) = synced {
             let why = format!(
                 "it isn't known whether repository '{id}' was created: {} couldn't be synced after its rename ({error}). The next start opens it if it is there",
@@ -205,11 +238,7 @@ impl Catalog {
             unavailable(why.clone());
             return Err(CatalogError::Unsettled(why));
         }
-        #[cfg(test)]
-        let opened =
-            tests::at_creation(tests::Step::Synced).and_then(|()| self.start(id, settings));
-        #[cfg(not(test))]
-        let opened = self.start(id, settings);
+        let opened = at_creation(Step::Synced).and_then(|()| self.start(id, settings));
         let repository = opened.map_err(|error| {
             let why = format!(
                 "repository '{id}' is created, but it can't be opened now: {error}. The next start opens it if it can; DELETE removes it"
@@ -232,10 +261,6 @@ impl Catalog {
         staged: &std::path::Path,
         settings: &RepositorySettings,
     ) -> Result<(), CatalogError> {
-        debug_assert!(
-            rayon::current_thread_index().is_none(),
-            "a store closed on a pool thread may leave its maintenance holding it"
-        );
         nrese_engine::place::create_dir(staged)
             .map_err(|error| CatalogError::Store(format!("{}: {error}", staged.display())))?;
         write_settings(&staged.join(SETTINGS_FILE), settings)?;
@@ -250,19 +275,10 @@ impl Catalog {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use super::Step;
+
     /// A test's step at a moment of a creation ([`at_creation`]): its error is that moment's.
     type CreationStep = Box<dyn FnOnce() -> Result<(), super::CatalogError>>;
-
-    /// The moments of a creation on disk at which a test's step runs.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum Step {
-        /// The repository is whole under its staging name; its error is the rename's.
-        Rename,
-        /// Just after the rename; its error is the sync's after it.
-        Renamed,
-        /// Just after that sync; its error is the open's under its own name.
-        Synced,
-    }
 
     thread_local! {
         /// The step a test runs at the next creation's moment of this kind, on this thread.

@@ -85,12 +85,9 @@ fn repositories_outlive_the_catalogue_that_made_them() {
     // finish (a renamed directory whose files were still held) is swept at the next one.
     let root = dir.path().join("repositories");
     let left = |root: &std::path::Path| {
-        std::fs::read_dir(root)
-            .map(|entries| entries.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|name| name != "~lock")
-            .collect::<Vec<_>>()
+        let entries = std::fs::read_dir(root).into_iter().flatten().flatten();
+        let names = entries.map(|entry| entry.file_name());
+        names.filter(|name| name != "~lock").collect::<Vec<_>>()
     };
     std::fs::create_dir_all(root.join("~trash-old-0")).unwrap();
     std::fs::write(root.join("~trash-old-0").join("file"), b"x").unwrap();

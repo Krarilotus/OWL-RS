@@ -3,7 +3,8 @@
 
 use std::path::Path;
 
-use super::creation::tests::{Step, arm, folder_lock_failing};
+use super::creation::Step;
+use super::creation::tests::{arm, folder_lock_failing};
 use crate::catalog::{Catalog, CatalogError, Removal, RepositorySettings};
 
 /// The id the tests create.
@@ -42,9 +43,9 @@ fn after_a_start(dir: &Path, id: &str) -> Shown {
     let catalog = on_disk(dir);
     match (catalog.get(id), catalog.unavailable(id)) {
         (None, None) => Shown::None,
-        (Some(repository), None) => match repository.settings.read().title.as_deref() {
-            Some(TITLE) => Shown::Whole,
-            title => Shown::Other(format!("served with the title {title:?}")),
+        (Some(repository), None) => match &*repository.settings.read() {
+            served if *served == settings() => Shown::Whole,
+            served => Shown::Other(format!("served with the settings {served:?}")),
         },
         (_, Some(why)) => Shown::Other(format!("unavailable: {why}")),
     }
@@ -300,8 +301,24 @@ fn failed() -> Result<(), CatalogError> {
     Err(CatalogError::Store("failed (a test's)".to_owned()))
 }
 
+/// A creation of [`ID`] in `catalog` with a fault at `step`: after the rename the folder's
+/// sync fails itself, at the open under its own name a test's step; syncs work again after it.
+fn created_with_fault(catalog: &Catalog, step: Step) -> Result<(), CatalogError> {
+    match step {
+        Step::Renamed => arm(step, || {
+            crate::metadata::tests::FAIL_DIR_SYNC.set(true);
+            Ok(())
+        }),
+        step => arm(step, failed),
+    }
+    let created = catalog.create(ID, settings());
+    crate::metadata::tests::FAIL_DIR_SYNC.set(false);
+    created
+}
+
 /// Spec (`Catalog::create`): a creation whose rename fails leaves nothing visible: it is told as
-/// it is, nothing is left under its staging name, and the next start finds no such repository.
+/// one that created nothing, nothing is left under its staging name, and the next start finds
+/// no such repository.
 #[test]
 fn a_creation_whose_rename_fails_leaves_none() {
     let dir = tempfile::tempdir().unwrap();
@@ -310,9 +327,10 @@ fn a_creation_whose_rename_fails_leaves_none() {
         let catalog = on_disk(dir.path());
         arm(Step::Rename, failed);
         let created = catalog.create(ID, settings());
+        let told = |why: &str| why.contains("'made' was not created") && why.contains("a test's");
         assert!(
-            matches!(&created, Err(CatalogError::Store(why)) if why.contains("a test's")),
-            "the rename's failure told as it is: {created:?}"
+            matches!(&created, Err(CatalogError::Store(why)) if told(why)),
+            "the rename's failure told as one that created nothing: {created:?}"
         );
         assert!(catalog.unavailable(ID).is_none(), "listed");
     }
@@ -345,8 +363,7 @@ fn a_creation_that_fails_after_its_rename_is_listed_and_whole_after_a_start() {
         let dir = tempfile::tempdir().unwrap();
         {
             let catalog = on_disk(dir.path());
-            arm(step, failed);
-            let created = catalog.create(ID, settings());
+            let created = created_with_fault(&catalog, step);
             let kind = match (step, &created) {
                 (Step::Renamed, Err(CatalogError::Unsettled(why))) => why.contains(told),
                 (Step::Synced, Err(CatalogError::Store(why))) => why.contains(told),
@@ -371,8 +388,7 @@ fn a_creation_that_fails_after_its_rename_is_listed_and_whole_after_a_start() {
         let dir = tempfile::tempdir().unwrap();
         {
             let catalog = on_disk(dir.path());
-            arm(step, failed);
-            let _ = catalog.create(ID, settings());
+            let _ = created_with_fault(&catalog, step);
             let removed = catalog.delete(ID);
             let made = catalog.create(ID, settings());
             if removed.is_err() || made.is_err() {
@@ -399,4 +415,139 @@ fn a_creation_stopped_after_its_rename_is_whole_after_a_start() {
         stopped_at(dir.path(), step);
         assert_eq!(after_a_start(dir.path(), ID), Shown::Whole, "{step}");
     }
+}
+
+/// Spec (`Catalog::create`): what an earlier try left under the staging name goes before a
+/// creation of the id: the creation works, and the repository holds nothing of it.
+#[test]
+fn a_leftover_staging_folder_goes_before_the_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = on_disk(dir.path());
+    let root = dir.path().join("repositories");
+    let staged = root.join(format!("{}~{ID}", crate::removal::TRASH));
+    std::fs::create_dir_all(staged.join("wal")).unwrap();
+    std::fs::write(staged.join("left.txt"), "of an earlier try").unwrap();
+    let earlier = r#"{"title": "an earlier try"}"#;
+    std::fs::write(staged.join(crate::catalog::SETTINGS_FILE), earlier).unwrap();
+    catalog.create(ID, settings()).unwrap();
+    assert!(!staged.exists(), "the leftover stayed");
+    assert!(
+        !root.join(ID).join("left.txt").exists(),
+        "the leftover's file came along"
+    );
+    drop(catalog);
+    assert_eq!(after_a_start(dir.path(), ID), Shown::Whole);
+}
+
+/// Spec (`Catalog::open`): a removal decided but not finished (its mark beside its folder) is
+/// finished only by a start that holds the folder's lock: without it the folder stays and is
+/// listed as unavailable, saying so; with it the repository is gone.
+#[test]
+fn a_removal_is_finished_only_under_the_folder_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    on_disk(dir.path()).create(ID, settings()).unwrap();
+    let root = dir.path().join("repositories");
+    std::fs::File::create(crate::removal::mark_path(&root, ID)).unwrap();
+    folder_lock_failing(true);
+    let catalog = on_disk(dir.path());
+    folder_lock_failing(false);
+    let listed = catalog.unavailable(ID).unwrap_or_default();
+    assert!(
+        listed.contains("finished at a start that can lock the folder"),
+        "listed as {listed:?}"
+    );
+    let settings_file = root.join(ID).join(crate::catalog::SETTINGS_FILE);
+    assert!(settings_file.exists(), "its folder moved without the lock");
+    drop(catalog);
+    let catalog = on_disk(dir.path());
+    assert!(catalog.get(ID).is_none() && catalog.unavailable(ID).is_none());
+    assert!(!root.join(ID).exists(), "its folder stayed under the lock");
+}
+
+/// The variable that makes [`a_folder_lock_held_elsewhere`] act: the folder of repositories
+/// and the file it makes once it holds the lock there.
+const LOCK_CHILD: &str = "NRESE_FOLDER_LOCK_CHILD";
+
+/// In the child of [`a_folder_of_repositories_locked_by_another_process_isnt_served`]: holds
+/// the lock on the folder it is given, as another server would, says so by a file, and lets go
+/// when its input ends. In a test run (no variable) it does nothing.
+#[test]
+fn a_folder_lock_held_elsewhere() {
+    let Ok(spec) = std::env::var(LOCK_CHILD) else {
+        return;
+    };
+    let (root, held) = spec.split_once('\t').unwrap();
+    let lock = nrese_engine::StoreLock::acquire_file(Path::new(root), super::creation::FOLDER_LOCK);
+    let lock = lock.unwrap();
+    std::fs::write(held, "").unwrap();
+    let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
+    drop(lock);
+    std::process::exit(0);
+}
+
+/// Spec (`Catalog::open`): the folder's lock holds between processes, not only within one: while
+/// another process holds it, a start is refused, saying that another server uses the folder;
+/// once it lets go, a start serves the folder.
+#[test]
+fn a_folder_of_repositories_locked_by_another_process_isnt_served() {
+    let dir = tempfile::tempdir().unwrap();
+    on_disk(dir.path()).create(ID, settings()).unwrap();
+    let signs = tempfile::tempdir().unwrap();
+    let held = signs.path().join("held");
+    let root = dir.path().join("repositories");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "catalog::creation_tests::a_folder_lock_held_elsewhere",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(
+            LOCK_CHILD,
+            format!("{}\t{}", root.display(), held.display()),
+        )
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !held.exists() {
+        let ended = child.try_wait().unwrap();
+        assert!(
+            ended.is_none() && std::time::Instant::now() < until,
+            "the set-up: the other process holds the lock ({ended:?})"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let store = crate::StoreService::new(crate::StoreConfig::on_disk(dir.path())).unwrap();
+    let reasoner = nrese_reasoner::ReasonerService::new(Default::default());
+    let told = match Catalog::open(store, reasoner) {
+        Err(error) => error.to_string(),
+        Ok(_) => "served".to_owned(),
+    };
+    drop(child.stdin.take());
+    let status = child.wait().unwrap();
+    assert!(told.contains("another server uses this folder"), "{told}");
+    assert!(status.success(), "the other process: {status}");
+    assert_eq!(after_a_start(dir.path(), ID), Shown::Whole);
+}
+
+/// Not in the suite: 300 creations in a row, each of a new id, so that a rename refused while a
+/// scanner holds a file just written shows. Run once on Windows with `--ignored`.
+#[test]
+#[ignore = "run once by hand on Windows: 300 creations in a row"]
+fn three_hundred_creations_in_a_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = on_disk(dir.path());
+    let failed: Vec<String> = (0..300)
+        .filter_map(|n| {
+            let id = format!("r{n}");
+            let created = catalog.create(&id, settings());
+            created.err().map(|error| format!("{id}: {error}"))
+        })
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "{} of 300 failed: {failed:#?}",
+        failed.len()
+    );
 }
