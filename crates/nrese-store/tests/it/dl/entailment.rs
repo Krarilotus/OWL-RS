@@ -8,6 +8,7 @@ use nrese_store::dl::entailment::Entailed;
 use super::{PREFIXES, pipeline};
 
 mod admission;
+mod imports;
 
 pub(super) fn turtle(text: &str) -> Vec<Triple> {
     let prefixes = PREFIXES

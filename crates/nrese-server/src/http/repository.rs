@@ -2,7 +2,7 @@
 //! the `{id}` of the route's path, or the default repository where the route has none.
 //! Handlers take [`Repository`] instead of the server's state, so one handler serves a
 //! capability for the default repository (`/dataset/…`) and for every repository
-//! (`/api/v1/repositories/{id}/…`).
+//! (`/api/v1/repositories/{id}/…`, and the graph store of RDF4J's `/repositories/{id}/…`).
 
 use std::collections::HashMap;
 

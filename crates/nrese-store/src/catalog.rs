@@ -814,6 +814,14 @@ impl Catalog {
         Ok(repositories)
     }
 
+    /// The server stops and waits for no more requests: the reasoning a read left running for
+    /// the reads after it ends in every repository, and lets go of its store.
+    pub fn end_bounds(&self) {
+        let end = |of: &Repository| of.pipeline.read().store().dl().bounds.end();
+        end(&self.default);
+        self.others.read().values().for_each(end);
+    }
+
     /// The default repository.
     pub fn default_repository(&self) -> &Repository {
         &self.default
@@ -899,19 +907,21 @@ impl Catalog {
         );
         store.make_unavailable(why.clone());
         if id != DEFAULT_REPOSITORY {
-            self.move_unavailable(id, why);
+            self.move_unavailable(id, store, why);
         }
     }
 
     /// Moves repository `id` (not the default) from those that serve to those that can't,
-    /// with why and the title of its last published settings.
-    fn move_unavailable(&self, id: &str, why: String) {
+    /// with why and the title of its last published settings. It has no later reads until a
+    /// start opens it anew, so the reasoning kept for them in its `store` ends.
+    fn move_unavailable(&self, id: &str, store: &StoreService, why: String) {
         let title = self
             .others
             .write()
             .remove(id)
             .and_then(|repository| repository.settings.read().title.clone());
         self.unavailable.write().insert(id.to_owned(), (why, title));
+        store.dl().bounds.end();
     }
 
     /// Why repository `id` (not the default) can't serve, if it can't: it didn't open at
@@ -1103,7 +1113,7 @@ impl Catalog {
                     ));
                     if id != DEFAULT_REPOSITORY {
                         let why = store.unavailable().unwrap_or_default().to_owned();
-                        self.move_unavailable(id, why);
+                        self.move_unavailable(id, &store, why);
                     }
                 }
                 (failed, error.renamed)

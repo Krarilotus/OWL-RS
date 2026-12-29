@@ -1,0 +1,3 @@
+# By object alone: the same statements, in another order of the index.
+PREFIX e: <http://example.org/fast/>
+SELECT ?s WHERE { ?s ?any e:prof7 }

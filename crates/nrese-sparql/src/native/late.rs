@@ -138,6 +138,7 @@ impl super::Context<'_> {
             distinct_counts: RefCell::new(nrese_exec::ChargedMap::new(std::sync::Arc::clone(
                 &self.budget,
             ))),
+            counts: RefCell::default(),
             decodes: std::sync::atomic::AtomicU64::new(0),
             numbers: RefCell::default(),
             since: RefCell::default(),

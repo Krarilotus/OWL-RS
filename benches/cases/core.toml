@@ -445,10 +445,10 @@ what = "20,000 commits without reasoning: the store's own write path, 4 readers 
 semantics = "none"
 data = "churn people=200000 changes=10000"
 args = ["--commits", "{data}.commits.ru", "--readers", "4"]
-queries = "churn"
+queries = "churn-stated"
 metric = "commits.p50_ms"
-check = { "commits.commits" = 20000, "commits.statements_after_adding" = 630008, "commits.statements_after" = 600008 }
-pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the statements: three for each person, eight of the schema, three more for each one added"
+check = { "commits.commits" = 20000, "commits.statements_after_adding" = 630008, "commits.statements_after" = 600008, "commits.read_rows.advised.least" = 400, "commits.read_rows.advised.most" = 420, "commits.read_rows.linked.least" = 400, "commits.read_rows.linked.most" = 420, "commits.read_rows.person.least" = 3, "commits.read_rows.person.most" = 3, "q.advised.rows" = 400, "q.linked.rows" = 400, "q.person.rows" = 3 }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the statements: three for each person, eight of the schema, three more for each one added; the rows: one person in 500 has the professor asked for, a person has three statements"
 route = {}
 cap_gb = 4
 systems = ["rdf4j:plain", "oxigraph:plain", "jena:plain"]
@@ -3093,6 +3093,23 @@ systems = []
 est_min = 1
 
 [[case]]
+name = "vector-nobody"
+absent = { main = "vector search" }
+area = "service"
+what = "a vector search joined with 10,000 rows under a FILTER outside that none passes"
+semantics = "none"
+data = "vectors items=10000 dim=4 kinds=10"
+args = ["--runs", "20"]
+queries = "vector-nobody"
+metric = "sum_p50_ms"
+check = { "q.none.rows" = 0 }
+pinned = "no item is e:none, the one the FILTER asks for"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
 name = "exists-ql"
 area = "query"
 what = "FILTER EXISTS over 20 outer rows, half of them without a value, and 20 rows inside, under OWL 2 QL, beside 200,000 statements that it doesn't touch: what preparing a tiny one costs in a store like a user's. Five rows have a value that isn't inside, and fail"
@@ -3597,10 +3614,10 @@ semantics = "none"
 data = "churn people=200000 changes=5000"
 args = ["--commits", "{data}.commits.ru"]
 sweep = [["--readers", "0"], ["--readers", "8"], ["--readers", "32"]]
-queries = "churn"
+queries = "churn-stated"
 metric = "commits.p99_ms"
-check = { "commits.commits" = 10000, "commits.statements_after_adding" = 615008, "commits.statements_after" = 600008 }
-pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the statements: three for each person, eight of the schema, three more for each one added"
+check = { "commits.commits" = 10000, "commits.statements_after_adding" = 615008, "commits.statements_after" = 600008, "commits.read_rows.advised.least" = 400, "commits.read_rows.advised.most" = 410, "commits.read_rows.linked.least" = 400, "commits.read_rows.linked.most" = 410, "commits.read_rows.person.least" = 3, "commits.read_rows.person.most" = 3, "q.advised.rows" = 400, "q.linked.rows" = 400, "q.person.rows" = 3 }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the statements: three for each person, eight of the schema, three more for each one added; the rows: one person in 500 has the professor asked for, a person has three statements"
 route = {}
 cap_gb = 6
 systems = []
@@ -3666,10 +3683,10 @@ semantics = "none"
 data = "churn people=200000 changes=2500"
 setup = ["--store", "{scratch}/store", "--load", "{data}"]
 args = ["--store", "{scratch}/store", "--commits", "{data}.commits.ru", "--readers", "8", "--checkpoint-after-wal-bytes", "131072"]
-queries = "churn"
+queries = "churn-stated"
 metric = "commits.read_p99_ms"
-check = { "commits.commits" = 5000, "commits.statements_after_adding" = 607508, "commits.statements_after" = 600008, "commits.checkpoints" = ">= 4" }
-pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the statements: three for each person, eight of the schema, three more for each one added"
+check = { "commits.commits" = 5000, "commits.statements_after_adding" = 607508, "commits.statements_after" = 600008, "commits.read_rows.advised.least" = 400, "commits.read_rows.advised.most" = 405, "commits.read_rows.linked.least" = 400, "commits.read_rows.linked.most" = 405, "commits.read_rows.person.least" = 3, "commits.read_rows.person.most" = 3, "q.advised.rows" = 400, "q.linked.rows" = 400, "q.person.rows" = 3, "commits.checkpoints" = ">= 4" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the statements: three for each person, eight of the schema, three more for each one added; the rows: one person in 500 has the professor asked for, a person has three statements"
 route = {}
 cap_gb = 6
 systems = []
@@ -3682,10 +3699,10 @@ semantics = "none"
 data = "churn people=200000 changes=2500"
 setup = ["--store", "{scratch}/store", "--load", "{data}"]
 args = ["--store", "{scratch}/store", "--commits", "{data}.commits.ru", "--readers", "8", "--checkpoint-after-wal-bytes", "131072"]
-queries = "churn"
+queries = "churn-stated"
 metric = "commits.p99_ms"
-check = { "commits.commits" = 5000, "commits.statements_after_adding" = 607508, "commits.statements_after" = 600008, "commits.checkpoints" = ">= 4" }
-pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the statements: three for each person, eight of the schema, three more for each one added"
+check = { "commits.commits" = 5000, "commits.statements_after_adding" = 607508, "commits.statements_after" = 600008, "commits.read_rows.advised.least" = 400, "commits.read_rows.advised.most" = 405, "commits.read_rows.linked.least" = 400, "commits.read_rows.linked.most" = 405, "commits.read_rows.person.least" = 3, "commits.read_rows.person.most" = 3, "q.advised.rows" = 400, "q.linked.rows" = 400, "q.person.rows" = 3, "commits.checkpoints" = ">= 4" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the statements: three for each person, eight of the schema, three more for each one added; the rows: one person in 500 has the professor asked for, a person has three statements"
 route = {}
 cap_gb = 6
 systems = []
@@ -3698,10 +3715,10 @@ semantics = "none"
 data = "churn people=200000 changes=2500"
 setup = ["--store", "{scratch}/store", "--load", "{data}"]
 args = ["--store", "{scratch}/store", "--commits", "{data}.commits.ru", "--readers", "8", "--checkpoint-after-wal-bytes", "131072", "--threads", "1"]
-queries = "churn"
+queries = "churn-stated"
 metric = "commits.read_p99_ms"
-check = { "commits.commits" = 5000, "commits.statements_after_adding" = 607508, "commits.statements_after" = 600008, "commits.checkpoints" = ">= 4" }
-pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the statements: three for each person, eight of the schema, three more for each one added"
+check = { "commits.commits" = 5000, "commits.statements_after_adding" = 607508, "commits.statements_after" = 600008, "commits.read_rows.advised.least" = 400, "commits.read_rows.advised.most" = 405, "commits.read_rows.linked.least" = 400, "commits.read_rows.linked.most" = 405, "commits.read_rows.person.least" = 3, "commits.read_rows.person.most" = 3, "q.advised.rows" = 400, "q.linked.rows" = 400, "q.person.rows" = 3, "commits.checkpoints" = ">= 4" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the statements: three for each person, eight of the schema, three more for each one added; the rows: one person in 500 has the professor asked for, a person has three statements"
 route = {}
 cap_gb = 6
 systems = []

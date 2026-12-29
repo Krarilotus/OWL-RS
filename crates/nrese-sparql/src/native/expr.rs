@@ -513,6 +513,11 @@ impl Evaluator {
                 _ => None,
             }
         };
+        // One without a language tag, as a pattern, its flags and a replacement have to be.
+        let untagged = |term: &Term| match string(term)? {
+            (value, None) => Some(value),
+            _ => None,
+        };
         // Two string arguments whose language tags are compatible (SPARQL §17.4.3.1.2).
         let pair = || -> Option<(String, String, Option<String>)> {
             let (a, la) = string(&arg(0)?)?;
@@ -578,14 +583,10 @@ impl Evaluator {
             }
             Function::Replace => {
                 let (text, language) = string(&arg(0)?)?;
-                let simple = |term: Term| match string(&term)? {
-                    (value, None) => Some(value),
-                    _ => None,
-                };
-                let pattern = simple(arg(1)?)?;
-                let replacement = simple(arg(2)?)?;
+                let pattern = untagged(&arg(1)?)?;
+                let replacement = untagged(&arg(2)?)?;
                 let flags = if args.len() > 3 {
-                    simple(arg(3)?)?
+                    untagged(&arg(3)?)?
                 } else {
                     String::new()
                 };
@@ -752,9 +753,9 @@ impl Evaluator {
             Function::LCase => string(&arg(0)?).map(|(v, l)| plain(v.to_lowercase(), l)),
             Function::Regex => {
                 let (text, _) = string(&arg(0)?)?;
-                let (pattern, _) = string(&arg(1)?)?;
+                let pattern = untagged(&arg(1)?)?;
                 let flags = match args.get(2) {
-                    Some(_) => string(&arg(2)?)?.0,
+                    Some(_) => untagged(&arg(2)?)?,
                     None => String::new(),
                 };
                 let regex = self.pattern(&pattern, &flags, false, [args.get(1), args.get(2)])?;

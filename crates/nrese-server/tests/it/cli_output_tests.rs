@@ -828,3 +828,24 @@ fn help_output_is_pinned() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(output.stderr, "Error: unsupported argument: \"--help\"\n");
     Ok(())
 }
+
+/// Spec (docs/limits.md, SHACL): a load can store shapes that don't compile, and
+/// `nrese-server load` warns of them; of shapes that compile it says nothing.
+#[test]
+fn a_load_warns_of_shapes_that_dont_compile() -> Result<(), Box<dyn std::error::Error>> {
+    for (path, warned) in [("<urn:p>", false), ("\"bad\"", true)] {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("shapes.ttl");
+        let shape = "<urn:S> a <http://www.w3.org/ns/shacl#PropertyShape>";
+        let path = format!("<http://www.w3.org/ns/shacl#path> {path}");
+        std::fs::write(&source, format!("{shape} ; {path} .\n"))?;
+        let loaded = run(nrese(dir.path(), &dir.path().join("data"))
+            .args(["load", "--graph", nrese_store::DEFAULT_SHAPES_GRAPH])
+            .arg(&source))?;
+        assert!(loaded.status.success(), "{}", loaded.stderr);
+        let warning = "warning: the stored shapes don't compile: shape <urn:S>";
+        let told = loaded.stderr.contains(warning);
+        assert_eq!(told, warned, "{path}: {}", loaded.stderr);
+    }
+    Ok(())
+}

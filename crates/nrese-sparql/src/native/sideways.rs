@@ -31,8 +31,7 @@ use nrese_sparql_syntax::internal;
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 use nrese_sparql_syntax::visit::Node;
 
-use super::exists::mentioned;
-use super::exists::reads_and_draws;
+use super::exists::{Looked, mentioned, reads_and_draws};
 use super::spatial::constant;
 use super::{Context, NativeResult, PROBE_FACTOR, Solutions, as_path, bound_variables, pushdown};
 
@@ -263,9 +262,7 @@ impl Context<'_> {
                     .iter()
                     .map(|triple| match self.scan_pattern(triple) {
                         _ if self.is_spatial(triple) && free(triple) => large,
-                        Some(scan) => {
-                            self.snapshot.estimate_in(self.model, &scan.quad_pattern()) as f64
-                        }
+                        Some(scan) => self.counted(&scan) as f64,
                         None => 0.0,
                     })
                     .fold(f64::INFINITY, f64::min)
@@ -516,10 +513,14 @@ impl Context<'_> {
             {
                 // Where every name it hands out is known, all that is asked is which values hold.
                 let known = variables.iter().all(|v| seed.column(v).is_some());
-                let looked = known.then(|| self.looked_up(&seed, projected));
-                let found = match looked.transpose()?.flatten() {
-                    None => self.set_from(&seed, inner, variables)?,
-                    looked => looked,
+                let looked = match known {
+                    true => self.looked_up(&seed, projected)?,
+                    false => Looked::Not,
+                };
+                let found = match looked {
+                    Looked::Found(rows) => Some(rows),
+                    Looked::Many => None,
+                    Looked::Not => self.set_from(&seed, inner, variables)?,
                 };
                 match found {
                     Some(rows) => self.join(seed, rows),
@@ -607,8 +608,7 @@ impl Context<'_> {
         plain.into_iter().any(|triple| {
             shares(triple)
                 && self.scan_pattern(triple).is_some_and(|scan| {
-                    (seed.table.len() as u64).saturating_mul(PROBE_FACTOR)
-                        < self.snapshot.estimate_in(self.model, &scan.quad_pattern())
+                    (seed.table.len() as u64).saturating_mul(PROBE_FACTOR) < self.counted(&scan)
                 })
         })
     }

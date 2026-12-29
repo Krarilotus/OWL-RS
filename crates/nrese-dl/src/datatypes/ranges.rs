@@ -23,7 +23,8 @@
 //! map's values only, so beside them a range says whether it may hold values outside the map
 //! (`foreign_over`) and whether it holds every such value (`foreign_under`): a datatype of
 //! the map holds none, `rdfs:Literal` all, a complement those its operand doesn't certainly
-//! hold, and a datatype outside the map, or an enumeration of a literal of one, may hold some.
+//! hold, and a datatype outside the map, or an enumeration of a literal of one or of an
+//! ill-typed one, may hold some.
 //! So a range with no value of the map may still have values, and one that holds every value
 //! of the map may still miss a value outside it.
 
@@ -97,8 +98,8 @@ impl Eval {
         self.over.combines(&other.over) && self.under.combines(&other.under)
     }
 
-    /// The intersection; past `MAX_PATTERNS`, bounded by this one's superset and the
-    /// empty subset.
+    /// The intersection; past `MAX_PATTERNS`, which only the map's texts have, bounded by
+    /// this one's superset and the empty subset.
     fn and(self, other: &Eval) -> Self {
         let approximate = self
             .approximate
@@ -111,8 +112,8 @@ impl Eval {
                 under: ValueSet::empty(),
                 approximate,
                 limited: Some(TOO_MANY_PATTERNS.into()),
-                foreign_over: self.foreign_over,
-                foreign_under: false,
+                foreign_over: self.foreign_over && other.foreign_over,
+                foreign_under: self.foreign_under && other.foreign_under,
             };
         }
         Self {
@@ -125,7 +126,8 @@ impl Eval {
         }
     }
 
-    /// The union; past `MAX_PATTERNS`, bounded by every value and this one's subset.
+    /// The union; past `MAX_PATTERNS`, bounded by every value of the map and this one's
+    /// subset.
     fn or(self, other: &Eval) -> Self {
         let approximate = self
             .approximate
@@ -138,8 +140,8 @@ impl Eval {
                 under: self.under,
                 approximate,
                 limited: Some(TOO_MANY_PATTERNS.into()),
-                foreign_over: true,
-                foreign_under: self.foreign_under,
+                foreign_over: self.foreign_over || other.foreign_over,
+                foreign_under: self.foreign_under || other.foreign_under,
             };
         }
         Self {
@@ -311,27 +313,30 @@ impl Ranges {
 
     /// The value of the literal `term`.
     pub fn value(&self, term: Term) -> Result<Value, String> {
-        let Some(literal) = self.data.literals.get(&term) else {
-            return Err(format!("term {term} isn't a literal the source gives"));
-        };
-        let iri = literal
-            .datatype
-            .as_deref()
-            .ok_or_else(|| format!("the source gives no datatype of {:?}", literal.lexical))?;
-        let datatype = Datatype::from_iri(iri)
-            .ok_or_else(|| format!("{iri} isn't a datatype of the OWL 2 datatype map"))?;
-        Value::parse(&literal.lexical, datatype, literal.language.as_deref()).map_err(|e| match e {
-            LiteralError::IllTyped(why) => format!("an ill-typed literal: {why}"),
-            LiteralError::Unsupported(why) => why,
-        })
+        self.read(term).map_err(|(why, _)| why)
     }
 
-    /// Whether the literal `term` has a datatype of the OWL 2 datatype map, so that a value
-    /// it has is one of the map's (a literal the source doesn't describe: no).
-    fn of_the_map(&self, term: Term) -> bool {
-        (self.data.literals.get(&term))
-            .and_then(|literal| literal.datatype.as_deref())
-            .is_some_and(|iri| Datatype::from_iri(iri).is_some())
+    /// [`Self::value`]; where there is none, why, and whether the literal surely has a value of
+    /// the map all the same: its datatype is one of the map's and its form one of the
+    /// datatype's, only the value isn't represented here.
+    fn read(&self, term: Term) -> Result<Value, (String, bool)> {
+        let unknown = |why| (why, false);
+        let Some(literal) = self.data.literals.get(&term) else {
+            let why = format!("term {term} isn't a literal the source gives");
+            return Err(unknown(why));
+        };
+        let iri = literal.datatype.as_deref().ok_or_else(|| {
+            unknown(format!(
+                "the source gives no datatype of {:?}",
+                literal.lexical
+            ))
+        })?;
+        let datatype = Datatype::from_iri(iri)
+            .ok_or_else(|| unknown(format!("{iri} isn't a datatype of the OWL 2 datatype map")))?;
+        Value::parse(&literal.lexical, datatype, literal.language.as_deref()).map_err(|e| match e {
+            LiteralError::IllTyped(why) => unknown(format!("an ill-typed literal: {why}")),
+            LiteralError::Unsupported(why) => (why, true),
+        })
     }
 
     fn datatype(&self, term: Term) -> Result<Datatype, String> {
@@ -406,15 +411,16 @@ impl Ranges {
                     DataRange::OneOf(literals) => {
                         let mut values = Vec::with_capacity(literals.len());
                         let mut approximate = None;
-                        // Only a literal of a datatype outside the map may be a value outside
-                        // it; a value of the map's that isn't represented here is still the map's.
+                        // A literal of a datatype outside the map may be a value outside it, and
+                        // of an ill-typed one nothing is known; a value of the map's that isn't
+                        // represented here is still the map's.
                         let mut foreign = false;
                         for l in literals {
                             poll.tick(1)?;
-                            match self.value(l) {
+                            match self.read(l) {
                                 Ok(v) => values.push(v),
-                                Err(why) => {
-                                    foreign |= !self.of_the_map(l);
+                                Err((why, of_the_map)) => {
+                                    foreign |= !of_the_map;
                                     approximate.get_or_insert(why);
                                 }
                             }
@@ -481,7 +487,14 @@ impl Ranges {
             Ok(d) => d,
             Err(why) => return Eval::unknown(why),
         };
-        let mut e = Eval::exact(ValueSet::of(d));
+        let mut e = match d {
+            // No facet is `rdfs:Literal`'s: what one leaves of the domain isn't known.
+            Datatype::Literal => Eval {
+                foreign_under: facets.is_empty(),
+                ..Eval::every_value()
+            },
+            d => Eval::exact(ValueSet::of(d)),
+        };
         for &(f, v) in facets {
             let decided = (|| -> Result<ValueSet, String> {
                 let iri = self

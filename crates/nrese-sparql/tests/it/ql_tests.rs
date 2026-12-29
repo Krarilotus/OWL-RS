@@ -295,6 +295,7 @@ fn queries_without_tree_witnesses_plan_as_before() {
         // Nothing rewritten, and nothing missing (complete under the closure's regime).
         let mut nothing = nrese_sparql::ql::QlReport::<nrese_sparql::Completeness>::default();
         nothing.completeness.regime = with.ql.as_ref().and_then(|r| r.completeness.regime);
+        nothing.completeness.state(nrese_sparql::Rows::Rewritten);
         assert_eq!(with.ql.unwrap_or_default(), nothing);
     }
     let plain = engine(
@@ -317,6 +318,7 @@ fn queries_without_tree_witnesses_plan_as_before() {
         // Nothing rewritten, and nothing missing (complete under the closure's regime).
         let mut nothing = nrese_sparql::ql::QlReport::<nrese_sparql::Completeness>::default();
         nothing.completeness.regime = with.ql.as_ref().and_then(|r| r.completeness.regime);
+        nothing.completeness.state(nrese_sparql::Rows::Rewritten);
         assert_eq!(with.ql.unwrap_or_default(), nothing);
     }
 }
@@ -362,6 +364,32 @@ fn rewritings_stay_within_their_bounds() {
     };
     let plan = plan_query(&snapshot, &parse(&chain(8)), &tight).unwrap();
     assert!(plan.rewrites.contains(&"ql-limit"));
+}
+
+/// Spec (design §8: a printed query answers as the store with the rewriting does): the
+/// printed query carries the rewriting's own word. `complete` where the rewriting follows all
+/// that the query reads, over no data too; not where it reads what the rewriting doesn't follow.
+#[test]
+fn a_printed_query_carries_the_rewritings_word() {
+    use nrese_sparql::ql::{PrintForm, Printed};
+    let transitive = format!("{STAFF} :worksFor a owl:TransitiveProperty .");
+    let reads = "SELECT ?x WHERE { ?x :worksFor ?y }";
+    for (data, query, word) in [
+        ("", "ASK {}", "complete"),
+        (STAFF, "ASK {}", "complete"),
+        (STAFF, reads, "complete"),
+        (transitive.as_str(), reads, "sound-only"),
+    ] {
+        let snapshot = engine(data).snapshot();
+        for form in [PrintForm::Values, PrintForm::Paths] {
+            let printed = nrese_sparql::ql::print(&snapshot, &parse(query), form).unwrap();
+            let Printed::Query { completeness, .. } = printed else {
+                panic!("{query}: {printed:?}")
+            };
+            let told = (completeness.as_str(), completeness.reasons.is_empty());
+            assert_eq!(told, (word, word == "complete"), "{query}, {}", form.name());
+        }
+    }
 }
 
 /// Incompleteness is never silent (design §7): what the rewriting doesn't follow is

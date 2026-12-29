@@ -9,13 +9,42 @@ use std::fmt;
 
 use crate::native::cache_key::Encoder;
 
-/// A query's completeness. The default: sound and complete, nothing to say.
+/// Why every certain answer is there: the grounds a route may state ([`Completeness::state`]). A
+/// closed list: an answer none of these is stated for isn't told `complete`. It says that a ground
+/// was given, not that it is true.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Rows {
+    /// No reasoning path takes part: the stated facts are all there is to answer from.
+    Asserted,
+    /// The rules decide the ontology alone: their closure holds every certain fact.
+    RulesAlone,
+    /// The upper bound has nothing beyond the lower one on what the query reads, or only
+    /// individuals no answer names.
+    Closed,
+    /// The two bounds give the query the same rows. They are compared as a set, so where a row
+    /// is due twice, once by cases alone, a copy can be missing.
+    EqualBounds,
+    /// Every candidate between the bounds was decided, or one certain row was enough.
+    Decided,
+    /// The OWL 2 QL rewriting follows every axiom the query's reads can meet, or says which not.
+    Rewritten,
+    /// A search that ended: a list of classes or types, an entailment, justifications.
+    Finished,
+}
+
+/// A query's completeness. The default: sound, and no ground stated for its rows ([`Rows`]), so
+/// not complete.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Completeness {
     /// Every answer is certain.
     pub sound: bool,
-    /// Every certain answer is there.
+    /// Every certain answer is there: a ground is stated for it, and nothing known speaks
+    /// against it.
     pub complete: bool,
+    /// The ground stated first.
+    rows: Option<Rows>,
+    /// Whether something known speaks against every row being there.
+    doubted: bool,
     /// Neither guarantee is asserted ([`Self::not_certified`]): no assessment of the
     /// answers, not a finding that they are wrong.
     pub certification_withheld: bool,
@@ -96,6 +125,12 @@ impl Regime {
         }
     }
 
+    /// Whether it reads the data as an OWL 2 ontology, which means its import closure (OWL 2
+    /// Structural Specification §3.4).
+    pub fn reads_imports(self) -> bool {
+        matches!(self, Self::Owl2Ql | Self::Owl2Rl | Self::Owl2Dl)
+    }
+
     /// The regime of a ruleset's closure, by its name.
     pub fn of_ruleset(name: &str) -> Self {
         match name {
@@ -141,7 +176,9 @@ impl Default for Completeness {
     fn default() -> Self {
         Self {
             sound: true,
-            complete: true,
+            complete: false,
+            rows: None,
+            doubted: false,
             certification_withheld: false,
             reasons: Vec::new(),
             bounds: None,
@@ -161,6 +198,8 @@ impl Completeness {
         Self {
             sound: false,
             complete: false,
+            rows: None,
+            doubted: true,
             certification_withheld: true,
             reasons: Vec::new(),
             bounds: None,
@@ -169,12 +208,37 @@ impl Completeness {
         }
     }
 
-    /// Sound and complete under `regime`, nothing more to say.
+    /// Sound under `regime`, no ground stated yet.
     pub fn under(regime: Regime) -> Self {
         Self {
             regime: Some(regime),
             ..Self::default()
         }
+    }
+
+    /// States why every row is there. `complete` then, unless something speaks against it, noted
+    /// before or after.
+    pub fn state(&mut self, rows: Rows) {
+        self.rows.get_or_insert(rows);
+        self.complete = !self.doubted;
+    }
+
+    /// This, with its ground stated ([`Self::state`]).
+    pub fn stated(mut self, rows: Rows) -> Self {
+        self.state(rows);
+        self
+    }
+
+    /// Whether nothing known speaks against every row being there, stated or not: what a check
+    /// asks that would only repeat it.
+    pub fn undoubted(&self) -> bool {
+        !self.doubted
+    }
+
+    /// Takes the word, the reason being noted apart.
+    pub fn doubt(&mut self) {
+        self.doubted = true;
+        self.complete = false;
     }
 
     /// Writes every field to `out` with the result cache's own key writers
@@ -185,6 +249,8 @@ impl Completeness {
         let Self {
             sound,
             complete,
+            rows,
+            doubted,
             certification_withheld,
             reasons,
             bounds,
@@ -193,9 +259,10 @@ impl Completeness {
         } = self;
         let mut e = Encoder::default();
         e.bytes = std::mem::take(out);
-        for flag in [*sound, *complete, *certification_withheld] {
+        for flag in [*sound, *complete, *doubted, *certification_withheld] {
             e.tag(u8::from(flag));
         }
+        e.tag(rows.map_or(0, |rows| rows as u8 + 1));
         e.number(reasons.len() as u64);
         for Reason { source, text: said } in reasons {
             e.text(source);
@@ -254,7 +321,7 @@ impl Completeness {
             *self = Self::not_certified();
             return;
         }
-        self.complete = false;
+        self.doubt();
         if !self
             .reasons
             .iter()
@@ -278,7 +345,9 @@ impl Completeness {
             return;
         }
         self.sound &= other.sound;
-        self.complete &= other.complete;
+        self.rows = self.rows.and(other.rows);
+        self.doubted |= other.doubted;
+        self.complete = self.rows.is_some() && !self.doubted;
         for r in other.reasons {
             if !self.reasons.contains(&r) {
                 self.reasons.push(r);
@@ -377,6 +446,8 @@ mod tests {
         let base = Completeness {
             sound: true,
             complete: false,
+            rows: Some(Rows::Closed),
+            doubted: true,
             certification_withheld: false,
             reasons: vec![reason("a"), reason("b")],
             bounds: Some(Bounds {
@@ -392,9 +463,12 @@ mod tests {
                 not_guaranteed: "n",
             }),
         };
-        let changed: [fn(&mut Completeness); 19] = [
+        let changed: [fn(&mut Completeness); 22] = [
             |c| c.sound = false,
             |c| c.complete = true,
+            |c| c.doubted = false,
+            |c| c.rows = None,
+            |c| c.rows = Some(Rows::Decided),
             |c| c.certification_withheld = true,
             |c| c.reasons[1].text = "c".to_owned(),
             |c| c.reasons[0].source = "dl",
@@ -503,6 +577,8 @@ mod tests {
     #[test]
     fn headers_say_the_status_and_its_reasons_in_ascii() {
         let mut c = Completeness::under(Regime::Owl2Rl);
+        assert_eq!(c.header(), "sound-only; regime=owl2-rl", "no ground stated");
+        c.state(Rows::Rewritten);
         assert_eq!(c.header(), "complete; regime=owl2-rl");
         c.incomplete("ql", "<http://e/partOf> is transitive".to_owned());
         c.incomplete("ql", "<http://e/partOf> is transitive".to_owned());
@@ -520,6 +596,8 @@ mod tests {
             ..Completeness::default()
         };
         dl.incomplete("dl", "2 candidates unresolved".to_owned());
+        dl.state(Rows::Decided);
+        assert!(!dl.complete, "a ground stated late takes no doubt away");
         c.merge(dl);
         assert!(c.header().starts_with(
             "sound-only; regime=owl2-rl; lower=10; upper=12; unresolved=2; reasons=\""
@@ -551,7 +629,7 @@ mod tests {
     /// the profile gave names what is outside and the procedure, before the reasons.
     #[test]
     fn an_answer_inside_the_profile_prints_as_before_and_one_outside_says_so() {
-        let inside = Completeness::under(Regime::Owl2Dl);
+        let inside = Completeness::under(Regime::Owl2Dl).stated(Rows::Closed);
         assert_eq!(inside.header(), "complete; regime=owl2-dl");
         assert_eq!(
             format!("{inside:?}"),

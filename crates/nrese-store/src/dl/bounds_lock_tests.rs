@@ -15,6 +15,9 @@ use crate::{
 use nrese_engine::QuadPattern;
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
 
+#[path = "bounds_end_tests.rs"]
+mod end_tests;
+
 /// Not OWL 2 RL (an existential on the right), so U1 is compiled; a few classes, so the
 /// taxonomy's waves have more than one class; 32 members, so a change has parallel parts.
 const SCHEMA: &str = "PREFIX : <urn:test:> PREFIX owl: <http://www.w3.org/2002/07/owl#>
@@ -1205,8 +1208,13 @@ fn lowered() -> Arc<StoreService> {
         ..StoreConfig::in_memory()
     })
     .unwrap();
-    store.update_str_ungated(LOWERED).unwrap();
+    written(&store, LOWERED);
     Arc::new(store)
+}
+
+/// Writes `data` to `store` by no pipeline commit, so that a read builds its bounds.
+fn written(store: &StoreService, data: &str) {
+    store.update_str_ungated(data).unwrap();
 }
 
 /// Spec (the TBox's taxonomy: one its run stopped short is never kept; the reads that waited
