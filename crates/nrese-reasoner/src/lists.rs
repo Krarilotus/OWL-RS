@@ -812,12 +812,14 @@ pub(crate) fn compile(
                         premises.push(used.clone());
                     }
                 };
-                // Some position beside the member's of which not every way is tried. Nil is a
-                // cell of every list read this far: its walks end there.
-                let one_walk = |cells: &HashMap<u64, Cell>| {
-                    cells.len() > 2
-                        && (cells.values())
-                            .any(|cell| cell.firsts.len() > 1 || cell.rests.len() > 1)
+                // Whether a member's one walk ([`ListVocabulary::each_member`]) can leave another
+                // way to it out: some cell has several members or ways on, but for a list of one
+                // position, from whose head the only way is to nil, where the walk ends.
+                let one_of_several = |cells: &HashMap<u64, Cell>| {
+                    let only_nil = |cell: &Cell| cell.rests.iter().all(|&rest| rest == voc.nil);
+                    let one_position = only_nil(&cells[&head]) && cells[&voc.nil].rests.is_empty();
+                    let several = |cell: &Cell| cell.firsts.len() > 1 || cell.rests.len() > 1;
+                    !one_position && cells.values().any(several)
                 };
                 match list {
                     List::Walks(walks, extra_members) => {
@@ -840,7 +842,7 @@ pub(crate) fn compile(
                             make_walk(&members, used, false);
                         }
                         if let Some(cells) = extra_members {
-                            if one_walk(&cells) {
+                            if one_of_several(&cells) {
                                 predicates.narrowed.insert(axiom);
                             }
                             voc.each_member(facts, &cells, head, |member, used| {
@@ -852,7 +854,7 @@ pub(crate) fn compile(
                     }
                     List::Cells(cells) => {
                         if matches!(kind, ListKind::Union | ListKind::Intersection) {
-                            if one_walk(&cells) {
+                            if one_of_several(&cells) {
                                 predicates.narrowed.insert(axiom);
                             }
                             voc.each_member(facts, &cells, head, |member, used| {
