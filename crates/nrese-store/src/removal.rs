@@ -198,18 +198,24 @@ pub(crate) enum Decision {
 
 /// Decides id `id` by probing its marks and directory by path: open it, nothing (gone), or
 /// list it unavailable. `synced`: the start's sync of the folder held, so that clearing a
-/// mark without a directory can be made durable.
-pub(crate) fn decide(root: &Path, id: &str, synced: bool) -> Decision {
+/// mark without a directory can be made durable. `locked`: the start holds the folder's lock,
+/// so that no other server makes or removes anything there meanwhile; without it no removal is
+/// finished.
+pub(crate) fn decide(root: &Path, id: &str, synced: bool, locked: bool) -> Decision {
     let mark_file = mark_path(root, id);
     let probed = mark(root, id).and_then(|mark| Ok((mark, present(&root.join(id))?)));
     match probed {
         Err(error) => Decision::Unavailable(format!(
-            "its removal marks {} and {} or its directory can't be read ({error}); neither opened nor deleted until a start can read them",
+            "its removal marks {} and {} or its directory can't be read ({error}); neither opened nor deleted until a start can read them. Repair: let the server's user read and search the folder of repositories, then start again",
             mark_file.display(),
             held_path(root, id).display()
         )),
         Ok((Mark::None, true)) => Decision::Open,
         Ok((Mark::None, false)) => Decision::Gone,
+        Ok((Mark::Decided, true)) if !locked => Decision::Unavailable(format!(
+            "being removed; finished at a start that can lock the folder of repositories {}: nothing is moved until then",
+            root.display()
+        )),
         // Moved aside, its trash or mark left for later, it is gone; else it stays listed.
         Ok((Mark::Decided, true)) => match reclaim(root, id) {
             Removal::Pending if present(&root.join(id)).unwrap_or(true) => {
@@ -254,6 +260,27 @@ pub(crate) mod tests {
         /// refused open, or its entry at the mark's name.
         pub(crate) static AT_MARK: std::cell::RefCell<Option<Box<MarkHook>>> =
             const { std::cell::RefCell::new(None) };
+        /// Names of entries that a start's listing of the repositories' folder reads as an
+        /// error in their place.
+        pub(crate) static UNREADABLE: std::cell::RefCell<Vec<String>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// An entry of a start's listing, or an error in its place where [`UNREADABLE`] names it.
+    pub(crate) fn listed(
+        entry: std::io::Result<std::fs::DirEntry>,
+    ) -> std::io::Result<std::fs::DirEntry> {
+        let entry = entry?;
+        let name = entry.file_name();
+        let unreadable = UNREADABLE.with_borrow(|names| {
+            names
+                .iter()
+                .any(|unreadable| name.to_str() == Some(unreadable))
+        });
+        match unreadable {
+            true => Err(std::io::Error::other("a test's unreadable entry")),
+            false => Ok(entry),
+        }
     }
 
     pub(crate) type MarkHook =

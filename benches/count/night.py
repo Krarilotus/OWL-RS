@@ -2,6 +2,7 @@
 
     night.py release                      the release's commit and tree (night-job.sh)
     night.py named COMMIT                 COMMIT, or the release's with the same tree (night.sh)
+    night.py released VERSION             name, commit and tree of the release that VERSION is, else nothing (benches/kept)
     night.py check CRATES                 the rows for CRATES (`all`, or a comma list); exit 2 where one has none
     night.py run CRATES WORK OUT          the data, each row asked once, then its counted runs (night-job.sh)
     night.py report JOB [--json] [--best TABLE...]   its table; stdin: the fleet's answer for JOB; TABLE: earlier --json
@@ -63,8 +64,13 @@ def release(which: str = "release") -> dict[str, str] | None:
 
 def named(commit: str) -> str:
     """COMMIT, or the one that night.toml names for a release with its tree: a table is known by the commits it is of."""
-    tree = (git("rev-parse", f"{commit}^{{tree}}") or "").strip()
-    return next((one["commit"] for one in (release(), release("first")) if one and one["tree"] == tree), commit)
+    return one["commit"] if (one := released(commit)) else commit
+
+
+def released(version: str) -> dict[str, str] | None:
+    """The release that VERSION is: its name, or a commit with its tree."""
+    tree = (git("rev-parse", f"{version}^{{tree}}") or "").strip()
+    return next((one for one in (release(), release("first")) if one and (one["tree"] == tree or one.get("name") == version)), None)
 
 
 def simulated() -> dict:
@@ -82,10 +88,10 @@ def listed(crates: str = "all") -> dict[str, dict]:
     if crates == "all":
         return rows
     asked = set(crates.split(","))
-    if missing := asked - {crate for row in rows.values() for crate in row["crates"]}:
-        full = [f"nrese-{crate}" for crate in sorted(missing) if any(f"nrese-{crate}" in row["crates"] for row in rows.values())]
-        hint = f"the name is {', '.join(full)}" if full else "leave it out, and say so beside the table"
-        raise ValueError(f"no row covers {', '.join(sorted(missing))}: {hint}")
+    known = {file.parent.name for file in (HERE.parents[1] / "crates").glob("**/Cargo.toml")}
+    if unknown := asked - known:
+        full = [f"nrese-{crate}" for crate in sorted(unknown) if f"nrese-{crate}" in known]
+        raise ValueError(f"no such crate: {', '.join(sorted(unknown))}{f': the name is ' * bool(full)}{', '.join(full)}")
     planted = {x for name, row in rows.items() if "planted" in row for x in (name, row["planted"])}
     return {name: row for name, row in rows.items() if name in planted or asked & set(row["crates"])}
 
@@ -94,11 +100,15 @@ def listed(crates: str = "all") -> dict[str, dict]:
 
 def generate(rows: dict, work: Path) -> dict[str, Path]:
     """Every data set of the rows, written once: both sides read the same bytes."""
+    # Here and not above: who asks this file for a release's name needs no suite beside it.
+    sys.path.insert(1, str(HERE.parent / "suite"))
+    from suitekit.workloads import fast_data_name
+
     files = {}
     for spec in dict.fromkeys(x for row in rows.values() if "landing" not in row for x in (row["data"], row.get("twice")) if x):
         kind, *settings = spec.split()
         # One character each: a name's length is a part of what a process sees at its start.
-        files[spec] = work / f"data-{(string.digits + string.ascii_lowercase)[len(files)]}.{'ttl' if 'turtle' in kind else 'nt'}"
+        files[spec] = work / f"data-{(string.digits + string.ascii_lowercase)[len(files)]}{Path(fast_data_name(spec)).suffix}"
         subprocess.run([work / "bin/lab-after", "generate", kind, files[spec], *settings], check=True, timeout=900, stdout=subprocess.DEVNULL)
     return files
 
@@ -226,9 +236,14 @@ def count(key: tuple, argv: list[str], flags: list[str], hashes: dict, work: Pat
     return "\t".join(map(str, (*key, counted[1] if counted else 0, code, says)))
 
 
+def without(crates: str) -> list[str]:
+    """Those of CRATES that no row runs: the table names them, as nothing was counted for them."""
+    return [] if crates == "all" else sorted(set(crates.split(",")) - {crate for row in listed().values() for crate in row["crates"]})
+
+
 def plan(crates: str) -> dict:
     """What a job counts, for its report: the list may have changed by then."""
-    return {"start": START, "code": simulated(), "runs": RUNS, "release": release(), "first": release("first"), "crates": crates, "of": len(listed()), "rows": listed(crates)}
+    return {"start": START, "code": simulated(), "runs": RUNS, "release": release(), "first": release("first"), "crates": crates, "without": without(crates), "of": len(listed()), "rows": listed(crates)}
 
 
 def job(crates: str, work: Path, out: Path) -> None:
@@ -308,11 +323,12 @@ def judge(counts: dict, name: str, plan: dict, asked: dict, last: bool = False) 
     apart = ["as many rows on both sides, but not the same ones"] if row.get("compare") != "rows" and len({once.get("digest") for once in answered.values()}) > 1 else []
     if "fits" in row and not wrong and not apart:
         says = {(): "fits", ("after",): "no longer fits"}.get(tuple(refused), "no count")
-        return says != "no count", {"says": says, "why": [f"{side} at {row['fits']:,} bytes: {why}" for side, why in refused.items()] + off_route(row, answered)}
+        doubt = off_route(row, answered)
+        return says != "no count", {"says": says, "doubt": doubt, "why": [f"{side} at {row['fits']:,} bytes: {why}" for side, why in refused.items()] + doubt}
     wrong += [f"{side}: {why}" for side, why in refused.items()]
     sides = [] if wrong or "fits" in row else [per_call(counts, side, name, row, plan["runs"]) for side in SIDES]
     if wrong := wrong + [why for why in sides if isinstance(why, str)]:
-        return False, {"says": "no count", "why": wrong}
+        return False, {"says": "no count", "why": wrong, "failed": [side for side in SIDES if any(one.startswith(side) for one in wrong)]}
     if not sides:
         return False, {"says": "not comparable", "why": apart}
     (old, old_apart, before), (new, new_apart, after) = sides
@@ -323,7 +339,8 @@ def judge(counts: dict, name: str, plan: dict, asked: dict, last: bool = False) 
     counted = {"ratio": new / old, "spread": spread, "answered": after + whole}
     if apart:
         return False, {"says": "not comparable", "why": apart, **counted}
-    return says != "unsteady", {**counted, "says": says, "change": change, "before": old, "after": new, "why": [why] * bool(why) + off_route(row, found)}
+    doubt = off_route(row, found)
+    return says != "unsteady", {**counted, "says": says, "change": change, "before": old, "after": new, "doubt": doubt, "why": [why] * bool(why) + doubt}
 
 
 def plant(rows: dict, found: dict) -> str | None:
@@ -467,23 +484,31 @@ def labs(out: Path) -> str:
     return f"The perf labs don't have the same features: {'; '.join(alone)}." if alone else "The perf labs have the same features on both sides; the server is built with fewer."
 
 
+def unpacked(given: dict) -> Path | None:
+    """The run's files: its own folder, else the job's where the fleet says that it holds this very run; nothing where neither does."""
+    same = (given.get("run") or {}).get("incarnation", "") == given["result"].get("id", "").partition("#")[2] != ""
+    where = given.get("run_path") or (given.get("path") if same else None)
+    return where and Path(where)
+
+
 def night(job_id: str, given: object, best: list[str] = ()) -> dict:
     """The report of JOB from the fleet's answer, as data: its pair, tools, and every row in the table's order, each held
     against its best in the files BEST, earlier reports."""
-    said = {"job": job_id, "pair": "", "itself": False, "where": "", "tool": "", "lab": "", "labs": "", "planted": "", "crates": "all", "start": "", "release": release(), "first": None, "rows": []}
+    said = {"job": job_id, "pair": "", "itself": False, "where": "", "tool": "", "lab": "", "labs": "", "planted": "", "crates": "all", "without": [], "bound": BOUND, "start": "", "release": release(), "first": None, "rows": []}
     given, rows, tool = given if isinstance(given, dict) else {}, listed(), ""
     said["of"] = len(rows)
     state = (given.get("result") or {}).get("state")
     if state != "done":
         found = report.alike(f"no count: the job is {state or 'not known'}", rows)
+    elif not (out := unpacked(given)):
+        found = report.alike("no count: this run's files aren't unpacked here", rows)
     else:
         try:
-            out = Path(given["run_path"])
             # A refused job was asked nothing, and has no plan and no programs.
             ended = (out / "refused.txt").exists() or (out / "broken.txt").exists()
             plan = {"runs": RUNS, "release": release(), "rows": rows} if ended else json.loads((out / "plan.json").read_text(encoding="utf-8"))
             rows, said["release"], said["crates"] = plan["rows"], plan["release"], plan.get("crates", "all")
-            said["of"], said["start"], said["first"] = plan.get("of", len(rows)), plan.get("start", ""), plan.get("first")
+            said["of"], said["start"], said["first"], said["without"] = plan.get("of", len(rows)), plan.get("start", ""), plan.get("first"), plan.get("without", [])
             (tool, said["lab"]), said["labs"] = ((out / "tool.txt").read_text(encoding="utf-8").split() + [""])[:2], labs(out)
             said["tool"] = tool[:9]
             before, after = (out / "pair.txt").read_text(encoding="utf-8").split()
@@ -525,6 +550,7 @@ def night(job_id: str, given: object, best: list[str] = ()) -> dict:
         row = {"row": name, "case": rows[name].get("case", "landing"), "crates": rows[name]["crates"], "bound": rows[name]["bound"],
                "definition": {x: y for x, y in rows[name].items() if x not in BESIDE} | {"texts": made_of(rows[name], files)}, "time": "no time here", "compared": compared, **row}
         row |= {"first": against_first(row, tag, nights)} if said["first"] else {}
+        row["doubt"] = row.get("doubt", []) + [TIMED] * (row["time"] == TIMED)  # why a level figure may say nothing
         said["rows"].append(row | above_best(row, nights, said["lab"]))
     said["changed"] = not nights and any(why.endswith(OTHERWISE) for why in left) and any("ratio" in row for row in said["rows"])
     said["best"] = "; ".join([f"{sum('best' in row for row in said['rows'])} of {len(rows)} rows have a best to compare with, from {len(nights)} earlier tables",
@@ -539,8 +565,8 @@ def table(said: dict) -> str:
     short, rows = said["release"]["commit"][:9], said["rows"]
     pair = said["pair"].replace(short, f"{said['release']['name']} ({short})")
     more, within, unknown = (sum(row["says"] in says for row in rows) for says in (MORE, ("more, within its bound",), UNKNOWN))
-    astray = sum("took another route" in " ".join(row.get("why", [])) for row in rows)
-    part = "" if said["crates"] == "all" else f"Only {said['crates']}: "
+    astray = sum("took another route" in " ".join(row["doubt"]) for row in rows)
+    part = "" if said["crates"] == "all" else f"Only {said['crates']}{f', no row runs ' * bool(said['without'])}{', '.join(said['without'])}: "
     of = f" of {said['of']}" if part else ""
     held = [row["rose"] for row in rows if "rose" in row]
     best = f"{sum(held)} of the {len(held)} rows with a best rose above it" if held else f"{'the tool has changed since the earlier tables, so ' if said['changed'] else ''}no row has a best to compare with"
@@ -578,6 +604,10 @@ def main(argv: list[str]) -> int:
             print(release()["commit"], release()["tree"])
         case ["named", commit]:
             print(named(commit))
+        case ["released", version]:
+            if not (one := released(version)):
+                return 1
+            print(one["name"], one["commit"], one["tree"])
         case ["check", crates]:
             try:
                 print(" ".join(listed(crates)))

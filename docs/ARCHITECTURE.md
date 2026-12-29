@@ -105,7 +105,7 @@ it from a checkout, and each crate's `lib.rs` opens with what the crate owns.
 | [`nrese-sparql-results`](../crates/rdf/nrese-sparql-results) | `nrese-rdf`, `nrese-json` | Yes |
 | [`nrese-exec`](../crates/nrese-exec) | – | Yes: knows no terms |
 | [`nrese-vector`](../crates/nrese-vector) | `nrese-exec` | Yes |
-| [`nrese-owl`](../crates/nrese-owl) | – | Yes: works over the caller's term ids |
+| [`nrese-owl`](../crates/nrese-owl) | `nrese-exec`, `nrese-xsd` | Yes: works over the caller's term ids |
 | [`nrese-dl`](../crates/nrese-dl) | `nrese-owl`, `nrese-exec`, `nrese-xsd` | Yes, with example command-line tools |
 | [`nrese-engine`](../crates/nrese-engine) | `nrese-rdf`, `nrese-exec`, `nrese-vector` | Yes: a quad store without SPARQL |
 | [`nrese-sparql`](../crates/nrese-sparql) | `nrese-engine`, `nrese-exec`, `nrese-owl`, `nrese-rdf`, `nrese-xsd`, `nrese-sparql-syntax`, `nrese-sparql-results` | With `nrese-engine` |

@@ -46,8 +46,10 @@ come with. What is in is on
   where SPARQL's RDF merge keeps them apart ([why](ops/http-api.md#sparql)). No setting
   gives the standard merge. Where it matters, read with `GRAPH ?g { … }` and keep `?g` in
   the answer.
-- GeoSPARQL measures in metres only in CRS84 and a listed set of projected systems, and reads
-  no GML arcs or 3D solids: such a measure or literal gives no value. Convert coordinates and
+- GeoSPARQL measures in metres only in CRS84, EPSG:4326 and a listed set of projected systems, and reads
+  no GML arcs or 3D solids, and no literal with more than 128 brackets (WKT), 128 elements
+  (GML) or 127 values (GeoJSON) in each other: such a measure or literal gives no value.
+  Convert coordinates and
   approximate arcs before loading ([GeoSPARQL](ops/http-api.md#sparql)).
 - Full-text query strings drop Lucene's `OR`, `+`, field names and boosts
   ([full-text search](ops/http-api.md#sparql)). Words without `AND` match as any of them, as
@@ -104,9 +106,10 @@ come with. What is in is on
 - Notation3 is read in the library only (not over HTTP), and only what RDF can hold. N3
   rules go to the reasoner through `reasoner.rules`
   ([configuration](ops/config-reference.md#reasoner)).
-- Blank nodes are scoped to one write, so every request gets fresh ones
+- Blank nodes are scoped to one write by default, so every request gets fresh ones
   ([storage](spec/02-storage-and-transactions.md#data-model)). Give a node an IRI where a
-  later write must name it.
+  later write must name it, or send RDF4J statement writes with `preserveNodeId=true`, which
+  keeps the labels N-Triples can write ([RDF4J protocol](ops/http-api.md#rdf4j-protocol)).
 - <a id="triple-term-nesting"></a>A triple term nests at most 128 levels deep, and this limit
   has no unlimited value: the server walks a term by recursion, so
   [`rdf.max_triple_term_depth`](ops/config-reference.md#rdf.max_triple_term_depth) can only
@@ -682,8 +685,13 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   their inferences without checking them against the shapes, and
   later commits are checked only for what they introduce. Validate with `GET /dataset/shacl`
   after one.
-- With no shapes stored, `enforce` with the default `gates.undecided = mark` can publish a write
-  unchecked. With `refuse`, the gate refuses a write it cannot check. Imports have no check yet.
+- While the shapes check nothing (no active shape has a target and there is no `sh:entailment`),
+  `enforce` with the default `gates.undecided = mark` can publish a write unchecked. With
+  `refuse`, the gate refuses a data write then, and a shapes change after which the shapes check
+  nothing where before they checked something. A change of shapes that checked nothing before and
+  check nothing after it is admitted, marked,
+  [unless memory is too short to tell](ops/http-api.md#shapes-that-check-nothing). Imports have no
+  check yet.
   To permit an unchecked import, use `gates.undecided = mark` (`NRESE_GATES_UNDECIDED=mark`).
   An upload of shapes that
   fails (one that runs past its timeout, say) stores none. The repository's info says which
@@ -700,11 +708,14 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   update that removes the shapes and adds data is checked against none. It needs the right to
   write the shapes graph.
 - When a target reaches a recursive shape (one that refers to itself through `sh:node` or
-  `sh:property`, inside `sh:or` too), every data commit under the gate validates the whole
-  store, after the commit and, if that finds results, before it too. The cost grows with the
-  store. With LUBM 10's asserted data (1.27 million statements) and one recursive shape, a commit
-  of one new node took 87 ms and peaked at 12 MB on 4 cores. Without the recursive shape, it
-  took 5 ms and 1.7 MB.
+  `sh:property`, inside `sh:or` too), every data commit under the gate validates the whole store,
+  after the commit and, if that finds results or failures at focus nodes, before it too. The cost
+  grows with the store. With LUBM 10's asserted data (1.27 million statements) and one recursive
+  shape, a commit of one new node took 87 ms and peaked at 12 MB on 4 cores. Without the recursive
+  shape, it took 5 ms and 1.7 MB.
+- While a SPARQL constraint fails at a focus node, every data commit under the gate validates the
+  targets that reach a SPARQL constraint whole, after the commit and before it, to tell a new
+  failure from one that was there.
 - With the gate set to `report` or `enforce`, a write that leaves an uncompilable shapes graph
   unchanged is refused (a bulk load can store such shapes; the info's `shacl` then says why
   they aren't counted). Repair or replace the shapes graph to restore writes. A validation

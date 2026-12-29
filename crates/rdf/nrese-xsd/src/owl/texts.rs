@@ -248,9 +248,13 @@ impl<V: Member> Texts<V> {
     /// The count of a cell's texts, without patterns.
     fn plain_count(&self, region: usize, line: &Line<i128>) -> Count {
         match self.family {
-            Family::Strings => count_integers(line, 0, |len| {
-                let (lo, hi) = text::count(region, len as u64);
-                Count { lo, hi }
+            // Past 64 bits, a length has more strings in each region than a count holds.
+            Family::Strings => count_integers(line, 0, |len| match u64::try_from(len) {
+                Ok(len) => {
+                    let (lo, hi) = text::count(region, len);
+                    Count { lo, hi }
+                }
+                Err(_) => Count::MANY,
             }),
             _ => count_integers(line, 0, |len| {
                 if len == 0 {
@@ -383,7 +387,7 @@ fn plain_values(
         let (lo, hi) = integer_range(&s);
         for len in lo.unwrap_or(0).max(0)..=hi? {
             match family {
-                Family::Strings => out.extend(text::strings(region, len as u64)?),
+                Family::Strings => out.extend(text::strings(region, u64::try_from(len).ok()?)?),
                 _ if len == 0 => out.push(String::new()),
                 _ => return None,
             }

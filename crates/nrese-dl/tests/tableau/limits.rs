@@ -148,6 +148,11 @@ const NOT_BUDGETS: &[(&str, &str, &str)] = &[
         "atoms per rule of U1, folded exactly",
     ),
     (
+        "bounds/tables.rs",
+        "ROWS",
+        "pairs of one role worth a table in U1, a route threshold",
+    ),
+    (
         "bounds/upper.rs",
         "MAX_HEAD",
         "atoms per rule head of U1, split exactly",
@@ -171,6 +176,11 @@ const NOT_BUDGETS: &[(&str, &str, &str)] = &[
         "context/program.rs",
         "MAX: usize",
         "variables per clause body, numbered by a u8",
+    ),
+    (
+        "datatypes/json.rs",
+        "FEW",
+        "a JSON object's names compared without a table",
     ),
     (
         "datatypes/theory.rs",
@@ -199,6 +209,17 @@ const NOT_BUDGETS: &[(&str, &str, &str)] = &[
         "dl/bounds_carry.rs",
         "PROBE_UNITS",
         "work one carry-over probe does, past which the commit reads",
+    ),
+    (
+        "dl/bounds_plain.rs",
+        "STANDING",
+        "statements looked at for one that keeps a name's kind, past which a pending read reads \
+         the ontology",
+    ),
+    (
+        "dl/bounds_plain.rs",
+        "HEADERS",
+        "ontology nodes read once for a pending change, past which each subject is looked up",
     ),
     (
         "dl/source.rs",

@@ -126,16 +126,16 @@ which is counted once, at its tag, for all rows (`COUNT_BEFORE=<first> night.sh 
 - **The route:** where a side's plan lacks an operator the row names, the row says so beside its figure, which
   may then show nothing of what the row is there for.
 - **What both sides share:** the perf lab, the runner and `.cargo/config.toml` come from the commit you
-  submit from. So a head without this tool can be counted, if it is in your history.
+  submit from. So a head without this tool can be counted too, also one that isn't in your history.
 - **One commit against itself** (`COUNT_BEFORE=X night.sh X`) checks the tool and shows the spread.
-- **Hosts:** valgrind exactly as `job-parts.sh` pins it has to be in the host's package sources. Shown on Ubuntu
+- **Hosts:** any Linux host on x86-64; the job brings valgrind exactly as `job-parts.sh` pins it. Shown on Ubuntu
   24.04, with 6 and with 16 cores; a job takes an hour to an hour and a half. A table's last line names the host: leave it out
   of a public text.
 - **The perf labs' features:** the lab is an example, so it is built with its side's dev-dependencies. What they
   turn on and a server doesn't have is counted too; the report names where the sides differ.
 - **The size of the store:** how a query is prepared depends on it, and the step for `exists-ql` lies between 75 statements,
-  its own, and some thousands. So it asks beside 200,000 that it doesn't touch, as in a user's store. The other small
-  questions under OWL 2 QL have 5,000 of their own.
+  its own, and some thousands. So it asks beside 200,000 that it doesn't touch, as in a user's store, and so does
+  `exists-tiny`, without reasoning. The other small questions under OWL 2 QL have 5,000 of their own.
 - **The result cache** keeps a part of a query only if it took 20 microseconds or more. Under the counter all
   takes longer, so the cached rows also count keeping what a server would let go. The row with another subject
   at each call holds the lab's own work for each query file too, about two fifths of it, so a change shows

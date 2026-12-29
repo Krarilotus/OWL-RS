@@ -11,6 +11,7 @@ import io
 import itertools
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,10 +21,11 @@ from pathlib import Path
 from unittest import mock
 
 READS = ("benches/count/", "benches/cases/", "benches/fast/queries/", "benches/fast/updates/after-load/", "benches/fast/rules/", "crates/**/Cargo.toml",
-         "benches/suite/tests/test_job_namespace.py", "scripts/lib/fleet-job.sh")
+         "benches/suite/tests/test_job_namespace.py", "benches/suite/suitekit/", "scripts/lib/fleet-job.sh")
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "benches/count"))
+import isolation  # noqa: E402
 import night  # noqa: E402
 import report  # noqa: E402
 from test_job_namespace import BASH  # noqa: E402
@@ -56,6 +58,7 @@ class List(unittest.TestCase):
                 # A path among the args would be sought where the process starts, and its text not be known.
                 self.assertNotIn("--rules", row.get("args", []))
                 if "rules" in row:
+                    self.assertIn("inferred", row, "a head that derives nothing would pass")
                     self.assertTrue((ROOT / f"benches/fast/rules/{row['rules']}.n3").is_file())
                     self.assertIn(f"/src/benches/fast/rules/{row['rules']}.n3", case["args"])
 
@@ -63,10 +66,20 @@ class List(unittest.TestCase):
         rows = night.listed("nrese-dl")
         self.assertEqual({name for name, row in rows.items() if "nrese-dl" not in row["crates"]}, {"star", "planted"})
         self.assertIn("classify-horn", rows)
+        self.assertEqual(night.listed("nrese-dl,nrese-shacl"), rows)
+        self.assertEqual(night.plan("nrese-dl,nrese-shacl")["without"], ["nrese-shacl"], "a crate that no row runs is named")
+        self.assertEqual((night.plan("nrese-dl")["without"], night.plan("all")["without"]), ([], []))
         with self.assertRaisesRegex(ValueError, "nrese-none"):
             night.listed("nrese-dl,nrese-none")
         with self.assertRaisesRegex(ValueError, "the name is nrese-dl"):
             night.listed("dl")
+
+    def test_a_release_is_told_where_the_count_stands_alone(self):
+        # Scripts and small copies of the repository ask it only for a release's name (night.sh, release-diff/run.sh, kept/kept.sh).
+        with tempfile.TemporaryDirectory() as alone:
+            shutil.copytree(ROOT / "benches/count", Path(alone, "benches/count"), ignore=shutil.ignore_patterns("__pycache__"))
+            done = subprocess.run([sys.executable, "-B", "benches/count/night.py", "release"], cwd=alone, capture_output=True, text=True, timeout=60, env=isolation.inherit())
+        self.assertEqual((done.returncode, done.stdout.split()), (0, [night.release()["commit"], night.release()["tree"]]), done.stderr)
 
     def test_the_last_release_is_told_by_its_commit_first(self):
         # night.sh and the comparison of a candidate's answers (release-diff/run.sh) read the first word, night-job.sh both.
@@ -221,6 +234,16 @@ class Report(unittest.TestCase):
         self.said = night.night("j", {"result": result, "run_path": str(self.out)}, best)
         self.assertEqual({row["row"] for row in self.said["rows"]}, set(self.rows) if result == DONE and (self.out / "plan.json").exists() else set(night.listed()))
         return {row["row"]: row for row in self.said["rows"]}
+
+    def test_a_run_whose_own_folder_is_gone_is_read_from_the_job_s_where_that_holds_the_same_run(self):
+        self.write()
+        ended = {"state": "done", "id": "j#one"}
+        for given, says in (({"run_path": str(self.out)}, "no more"), ({"run_path": None, "path": str(self.out), "run": {"incarnation": "one"}}, "no more"),
+                            ({"run_path": None, "path": str(self.out), "run": {"incarnation": "two"}}, "no count"), ({"run_path": None, "path": str(self.out)}, "no count"), ({"run_path": None, "path": None}, "no count")):
+            with self.subTest(given):
+                row = next(row for row in night.night("j", {"result": ended, **given})["rows"] if says == "no count" or row["row"] == "star")
+                self.assertEqual(row["says"], says)
+                self.assertEqual("this run's files aren't unpacked here" in "; ".join(row["why"]), says == "no count", row["why"])
 
     def assert_none(self, why: str, **given):
         for row in self.report(**given).values():
@@ -590,7 +613,7 @@ class Report(unittest.TestCase):
             with self.subTest(why):
                 self.asked["other"]["after"] = {**self.asked["other"]["before"], **change}
                 row = self.report()["other"]
-                self.assertEqual((row["compared"], row["says"]), (False, says))
+                self.assertEqual((row["compared"], row["says"], row.get("failed", [])), (False, says, ["after"] if says == "no count" else []))
                 self.assertIn(why, row["why"][0])
         self.asked["other"]["after"] = {**self.asked["other"]["before"], "digest": "e"}
         self.rows["other"] = {**self.rows["other"], "compare": "rows"}
@@ -598,6 +621,13 @@ class Report(unittest.TestCase):
         for change, why in (({"rows": 8}, "not 8"), ({"cache": "all hits"}, "not all hits, 7")):
             self.rows["other"] = {**self.rows["star"], **change}
             self.assertIn(f"answered rows 7, {why}", self.report()["other"]["why"][0])
+
+    def test_a_counted_run_that_fails_names_the_side_it_failed_on(self):
+        for sides in (("before",), ("after",), night.SIDES):
+            with self.subTest(sides):
+                self.said_by = {(side, "other", 200): "" for side in sides}  # as a run that timed out leaves it
+                row = self.report()["other"]
+                self.assertEqual((row["says"], row["failed"], len(row["why"])), ("no count", list(sides), len(sides)))
 
     def test_an_answer_that_is_kept_no_longer_is_no_gain(self):
         for kept in (3, 0):
@@ -692,8 +722,10 @@ class Report(unittest.TestCase):
         self.asked["after"]["before"]["runs"] = 1
         rows = self.report()
         self.assertTrue(rows["other"]["compared"] and rows["after"]["compared"])
-        self.assertIn("after took another route: no index scan in merge join", rows["other"]["why"])
-        self.assertIn("before merged the commits into the load", rows["after"]["why"])
+        for name, note in (("other", "after took another route: no index scan in merge join"), ("after", "before merged the commits into the load")):
+            self.assertIn(note, rows[name]["why"])
+            self.assertIn(note, rows[name]["doubt"])
+        self.assertEqual(rows["star"]["doubt"], [])
 
     def test_a_read_that_no_longer_fits_its_limit_says_so(self):
         self.assertEqual(self.report()["fits"]["says"], "fits")

@@ -65,7 +65,7 @@ Against the published lists, query by query (prefixes written out, white space a
 | Queries | Beside the published ones |
 |---|---|
 | 01 to 03, 07 to 13, 15 to 29 | the same |
-| 04, 05 (`Buffer`) | 4,000 metres for 0.04 degrees. The runtime's own text says 4 metres, a thousand times less; the radius here follows its query 14 |
+| 04, 05 (`Buffer`) | 4,000 metres for 0.04 degrees. The runtime's own text says 4 metres, a thousand times less; the radius here follows its query 14. A store may give no value and still as many rows (Jena does): captured answers only, as for 06 |
 | 14 (`Point_Buffer`) | 3,000 metres for 0.03 degrees |
 | 06 (`Area_CLC`) | `geof:area` for `ext:area`, with its unit: GeoSPARQL 1.1 asks for one, the runtime's text gives none. A store without that function gives no value but as many rows, so read this query with captured answers only |
 | `macro_computestatistics` 00 to 02 | another rectangle: 77 by 53 km around Chios for 9 by 5 km in Athens |

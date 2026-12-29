@@ -198,13 +198,60 @@ fn maintenance_keeps_the_last_asserted_support() {
         let mut tx = store.engine().transaction();
         assert!(tx.remove(quad.as_ref()));
         let next = assessment
-            .maintain(&tx, tx.asserted_identity_after(), &|| false)
+            .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
             .unwrap()
             .expect("a fixed-schema edit");
         assert_eq!(next.verdict(), expected);
         next.assert_fresh(&decide(&tx.pending_snapshot(), binding(), &|| false).unwrap());
         tx.commit().unwrap();
         assessment = next;
+    }
+}
+
+/// OWL 2 Structural Specification §11.2: unnamed individuals form a forest, and none is equated. The
+/// one write that breaks this is reported as by a read of the whole store: a cycle, which has a model,
+/// so no clash finds it, and an equality. An equality of two named individuals isn't.
+#[test]
+fn a_single_write_outside_the_rule_on_anonymous_individuals_is_reported() {
+    let cases = [
+        ("_:x :r _:y . _:y :r _:z . _:z :r _:x .", true),
+        ("_:x :r :b . _:x owl:sameAs :a .", true),
+        ("_:x :r :b . :a owl:sameAs :b .", false),
+    ];
+    for (facts, reported) in cases {
+        // The last statement is the write; one document, so its labels are the base's.
+        let mut quads = raw_quads(&format!(
+            ":r a owl:ObjectProperty . :a a owl:NamedIndividual . :b a owl:NamedIndividual . {facts}"
+        ));
+        let write = quads.pop().expect("a statement");
+        let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+        let mut tx = store.engine().transaction();
+        for quad in &quads {
+            tx.insert(quad.as_ref());
+        }
+        tx.commit().unwrap();
+        let (budget, unresolved) = (Budget::unlimited(), BTreeSet::new());
+        let binding = || Binding {
+            budget: &budget,
+            unresolved: &unresolved,
+            custom_rules: false,
+        };
+        let outside = |a: &QlAssessment| a.omissions.causes.contains(&Cause::GlobalRestriction);
+        let before = decide(&store.engine().snapshot(), binding(), &|| false).unwrap();
+        assert!(!outside(&before), "premise: {facts}");
+        let mut tx = store.engine().transaction();
+        assert!(tx.insert(write.as_ref()));
+        let fresh = decide(&tx.pending_snapshot(), binding(), &|| false).unwrap();
+        assert_eq!(outside(&fresh), reported, "read whole: {facts}");
+        // As a commit asks: unchanged, maintained, or else the whole read.
+        assert!(!before.unchanged(&tx, &|| false, None).unwrap(), "{facts}");
+        if let Some(after) = before
+            .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
+            .unwrap()
+        {
+            assert_eq!(outside(&after), reported, "after the write: {facts}");
+            after.assert_fresh(&fresh);
+        }
     }
 }
 
@@ -239,7 +286,7 @@ fn maintenance_keeps_the_abstraction_at_the_touched_source() {
         .unwrap();
     tx.insert(quad.as_ref());
     let after = before
-        .maintain(&tx, tx.asserted_identity_after(), &|| false)
+        .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
         .unwrap()
         .expect("a fixed-schema edit");
     assert_eq!(after.verdict(), Verdict::Inconsistent);
@@ -291,7 +338,7 @@ fn maintenance_keeps_the_value_reading_before_helper_axioms() {
         let fresh = decide(&tx.pending_snapshot(), binding(), &|| false).unwrap();
         assert_eq!(fresh.verdict(), expected, "{constraint}");
         let after = before
-            .maintain(&tx, tx.asserted_identity_after(), &|| false)
+            .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
             .unwrap();
         if target == ":a" {
             after
@@ -349,7 +396,7 @@ fn maintenance_keeps_an_annotation_write_local() {
             tx.insert(changes[1].as_ref());
         }
         let next = assessment
-            .maintain(&tx, tx.asserted_identity_after(), &|| false)
+            .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
             .unwrap()
             .expect("an annotation leaves W(S) unchanged");
         assert_eq!(next.verdict(), want);
@@ -395,14 +442,14 @@ fn check_shacl_reading(base: &str, delta: &str, expected: &[bool]) {
             undeclared
         );
         let kept = before
-            .maintain(&tx, tx.asserted_identity_after(), &|| false)
+            .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
             .unwrap();
-        let next = if before.unchanged(&tx, &|| false).unwrap() {
+        let next = if before.unchanged(&tx, &|| false, None).unwrap() {
             &before
         } else if let Some(kept) = &kept {
             kept
         } else {
-            let invalid = before.invalid_after(&tx, &|| false).unwrap().unwrap();
+            let invalid = before.invalid_after(&tx, &|| false, None).unwrap().unwrap();
             let next = decide_from_witness(&snapshot, binding(), &|| false, invalid).unwrap();
             next.assert_fresh(&fresh);
             tx.commit().unwrap();
@@ -469,7 +516,7 @@ fn maintenance_recompiles_the_helper_schema_in_both_directions() {
         }
         assert!(
             assessment
-                .maintain(&tx, tx.asserted_identity_after(), &|| false)
+                .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
                 .unwrap()
                 .is_none()
         );
@@ -707,13 +754,13 @@ fn a_guarded_write_reports_assessment_memory() {
     }
     let identity = tx.asserted_identity_after();
     assert!(matches!(
-        assessment.maintain(&tx, identity, &|| true),
+        assessment.maintain(&tx, identity, &|| true, None),
         Err(StoreError::MaterialisationCancelled)
     ));
     let mut held = Reservation::new(Arc::clone(&kept));
     held.charge(kept.limit() - kept.used()).unwrap();
     let assessment = assessment
-        .maintain(&tx, identity, &|| false)
+        .maintain(&tx, identity, &|| false, None)
         .unwrap()
         .expect("the guarded path decided its resource failure");
     assert_eq!(assessment.verdict(), Verdict::Undecided);
@@ -1682,6 +1729,86 @@ fn a_language_tagged_value_keeps_its_builtin_datatype() {
         result.omissions
     );
     assert!(result.omissions.causes.contains(&Cause::GlobalRestriction));
+}
+
+/// `definitions`, and a property whose range is `range`: a string is one of its values, an
+/// integer isn't.
+fn assert_range_is_string(range: &str, definitions: &str) {
+    for (value, expected) in [
+        ("\"text\"", Verdict::Consistent),
+        ("1", Verdict::Inconsistent),
+    ] {
+        let result = assess(&format!(
+            ":p a owl:DatatypeProperty ; rdfs:range {range} . {definitions}
+             :x a owl:NamedIndividual ; :p {value} ."
+        ));
+        let causes = &result.omissions;
+        assert_eq!(result.verdict(), expected, "{value}: {causes:?}");
+    }
+}
+
+fn defined(name: &str, range: &str) -> String {
+    format!("{name} a rdfs:Datatype ; owl:equivalentClass {range} .\n")
+}
+
+/// Spec (OWL 2 Structural Specification, 9.4): a defined datatype stands for the range of its
+/// definition, however many definitions lie between.
+#[test]
+fn a_datatype_stands_for_its_range_through_a_long_chain_of_definitions() {
+    let mut chain: String = (0..20_000)
+        .map(|i| defined(&format!(":a{i}"), &format!(":a{}", i + 1)))
+        .collect();
+    chain += &defined(":a20000", "xsd:string");
+    assert_range_is_string(":a0", &chain);
+}
+
+/// Spec (as above): and however many definitions share one.
+#[test]
+fn a_datatype_stands_for_its_range_where_definitions_share_others() {
+    let both = |i: usize| format!("[ a rdfs:Datatype ; owl:intersectionOf ( :a{i} :b{i} ) ]");
+    let mut shared: String = (0..60)
+        .flat_map(|i| [("a", i), ("b", i)])
+        .map(|(side, i)| defined(&format!(":{side}{i}"), &both(i + 1)))
+        .collect();
+    shared += &defined(":a60", "xsd:string");
+    shared += &defined(":b60", "xsd:string");
+    assert_range_is_string(&both(0), &shared);
+}
+
+/// Spec (docs/spec/reasoning-semantics.md, `omitted-positive`): an axiom outside OWL 2 QL that
+/// states no negation is omitted as such, and a clash beside it is found, however often its
+/// class shares its parts.
+#[test]
+fn an_omitted_class_that_shares_its_parts_leaves_the_assessment_as_it_is() {
+    use std::fmt::Write as _;
+
+    let mut ontology = ":r a owl:ObjectProperty . :s a owl:ObjectProperty . :C a owl:Class .
+        :A a owl:Class ; rdfs:subClassOf
+            [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom _:e0 ] .\n"
+        .to_owned();
+    for i in 0..60 {
+        let some = |property: &str| {
+            format!(
+                "[ a owl:Restriction ; owl:onProperty :{property} ; owl:someValuesFrom _:e{} ]",
+                i + 1
+            )
+        };
+        writeln!(
+            ontology,
+            "_:e{i} a owl:Class ; owl:intersectionOf ( {} {} ) .",
+            some("r"),
+            some("s")
+        )
+        .unwrap();
+    }
+    ontology += "_:e60 a owl:Class ; owl:unionOf ( :A :C ) .\n";
+    let without = assess(&ontology);
+    assert_ne!(without.verdict(), Verdict::Inconsistent);
+    assert!(!without.omissions.causes.contains(&Cause::OmittedNegative));
+    let clash = assess(&format!(
+        "{ontology} :x a owl:NamedIndividual, owl:Nothing ."
+    ));
+    assert_eq!(clash.verdict(), Verdict::Inconsistent);
 }
 
 /// Spec: a ruleset is OWL 2 QL by its base, all that stands before the first `+custom:`, and has

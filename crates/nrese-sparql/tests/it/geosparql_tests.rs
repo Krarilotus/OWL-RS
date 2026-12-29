@@ -957,6 +957,118 @@ fn filter_functions_use_the_index() {
     assert!(largest < 50, "{:#?}", plan.steps);
 }
 
+/// Spec (docs/limits.md): a WKT literal is read to 128 brackets in each other, a GML one to 128
+/// elements, a GeoJSON one to 127 values; past that it is no geometry, in a function and in the
+/// index alike. Shapes beside each other are no depth.
+#[test]
+fn geometry_literals_are_read_to_a_fixed_depth() {
+    let nested = |[open, inner, close, datatype]: [&str; 4], times: usize| {
+        let (open, close) = (open.repeat(times), close.repeat(times));
+        format!("'{open}{inner}{close}'^^geo:{datatype}")
+    };
+    let wkt_parts = ["GeometryCollection (", "POINT(1 2)", ")", "wktLiteral"];
+    let gml_parts = [
+        "<MultiGeometry><geometryMember>",
+        "<Point><pos>1 2</pos></Point>",
+        "</geometryMember></MultiGeometry>",
+        "gmlLiteral",
+    ];
+    let geojson_parts = [
+        r#"{"type":"GeometryCollection","geometries":["#,
+        r#"{"type":"Point","coordinates":[1,2]}"#,
+        "]}",
+        "geoJSONLiteral",
+    ];
+    let beside = format!(
+        "GEOMETRYCOLLECTION({}POINT(1 2))",
+        "POINT(1 2),".repeat(200)
+    );
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut wrong = Vec::new();
+    for (shape, read) in [
+        (nested(wkt_parts, 127), true),
+        (nested(wkt_parts, 128), false),
+        (nested(gml_parts, 63), true),
+        (nested(gml_parts, 64), false),
+        (nested(geojson_parts, 62), true),
+        (nested(geojson_parts, 63), false),
+        (wkt(&beside), true),
+    ] {
+        let dimension = number(&engine, &format!("geof:dimension({shape})"));
+        if dimension != read.then_some(0.0) {
+            wrong.push(format!("{dimension:?}: {}", &shape[..40]));
+        }
+    }
+    let mut tx = engine.transaction();
+    let as_wkt = NamedNode::new_unchecked("http://www.opengis.net/ont/geosparql#asWKT");
+    for (name, times) in [("plain", 0), ("deep", 127), ("deeper", 128)] {
+        let subject = NamedNode::new_unchecked(format!("http://example.com/{name}"));
+        let [open, inner, close, _] = wkt_parts;
+        let text = format!("{}{inner}{}", open.repeat(times), close.repeat(times));
+        let literal = Literal::new_typed_literal(text, nrese_rdf::vocab::geosparql::WKT_LITERAL);
+        tx.insert(Quad::new(subject, as_wkt.clone(), literal, GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    let rows = select(
+        &engine,
+        "SELECT ?x WHERE { ex:plain geo:sfIntersects ?x } ORDER BY ?x",
+    );
+    let related: Vec<String> = rows
+        .iter()
+        .flatten()
+        .flatten()
+        .map(ToString::to_string)
+        .collect();
+    if related != ["<http://example.com/deep>", "<http://example.com/plain>"] {
+        wrong.push(format!("related: {related:?}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (OGC 22-047r1, 10.8.1.1 and 10.9.39): EPSG:4326 is latitude first under each of its names,
+/// and a shape keeps the name its literal uses.
+#[test]
+fn epsg_4326_is_latitude_first_under_each_of_its_names() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    for name in [
+        "http://www.opengis.net/def/crs/EPSG/0/4326",
+        "http://www.opengis.net/def/crs/EPSG/8.9.2/4326",
+        "urn:ogc:def:crs:EPSG::4326",
+    ] {
+        let there = format!("'<{name}> POINT(52 13)'^^geo:wktLiteral");
+        let rows = select(
+            &engine,
+            &format!(
+                "SELECT (geof:sfEquals({there}, 'POINT(13 52)'^^geo:wktLiteral) AS ?same) \
+                 (STR(geof:getSRID({there})) AS ?system) (STR(geof:asWKT({there})) AS ?text) WHERE {{}}"
+            ),
+        );
+        let found: Vec<_> = rows[0].iter().flatten().map(ToString::to_string).collect();
+        let text = |t: &str| Literal::from(t).to_string();
+        let same = Literal::from(true).to_string();
+        assert_eq!(
+            found,
+            [same, text(name), text(&format!("<{name}> POINT(52 13)"))]
+        );
+    }
+}
+
+/// Spec (OGC 22-047r1, 10.9.25): a length is measured between places. A coordinate that isn't a number
+/// names none, and there is none past a pole: no value, whatever else the shape holds.
+#[test]
+fn a_length_needs_places() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let line = |points: &str| format!("<LineString><posList>{points}</posList></LineString>");
+    let gml = |inside: &str| format!("'<MultiGeometry>{inside}</MultiGeometry>'^^geo:gmlLiteral");
+    let good = format!("<geometryMember>{}</geometryMember>", line("0 0 0 1"));
+    let bad = format!("<geometryMember>{}</geometryMember>", line("0 0 NaN 1"));
+    let length =
+        |shape: String, unit| number(&engine, &format!("geof:length({shape}, uom:{unit})"));
+    assert_eq!(length(gml(&good), "degree"), Some(1.0));
+    assert_eq!(length(gml(&(good + &bad)), "degree"), None);
+    assert_eq!(length(wkt("LINESTRING(0 0, 1 91)"), "metre"), None);
+}
+
 /// GeoJSON and GML literals take part like WKT ones: in relations as triple patterns, in
 /// filters (index-seeded), with GML's EPSG:4326 read latitude first.
 #[test]

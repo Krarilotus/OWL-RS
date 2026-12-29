@@ -21,9 +21,10 @@ pub struct ReadyResponse {
     pub status: &'static str,
     /// `consistent`, `inconsistent`, `undecided` or `unknown` (no current assessment).
     pub consistency: &'static str,
-    /// Violations found by the materialisation rules, when reported.
+    /// Violations found by the materialisation rules, when reported: 0 where only OWL 2 DL finds
+    /// the data inconsistent, `null` there until the rules have checked the version.
     pub violations: Option<usize>,
-    /// When undecided: why, and the ways out.
+    /// When inconsistent: by which reasoning. When undecided: why, and the ways out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consistency_reason: Option<String>,
     /// The causes of an undecided OWL 2 QL assessment.
@@ -84,8 +85,8 @@ pub struct ShaclReady {
     pub revision: u64,
     /// The shapes in the shapes graph, nested ones included; null where they don't compile.
     pub shapes: Option<usize>,
-    /// Whether there is no shape and no `sh:entailment` (an enforcing gate then accepts
-    /// every write); null where they don't compile.
+    /// Whether no active shape has a target and there is no `sh:entailment` (an enforcing
+    /// gate then checks no data write); null where they don't compile.
     pub vacuous: Option<bool>,
     /// Why the shapes weren't counted.
     #[serde(skip_serializing_if = "Option::is_none")]

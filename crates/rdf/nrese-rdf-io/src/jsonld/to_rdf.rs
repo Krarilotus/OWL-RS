@@ -24,7 +24,7 @@ use nrese_rdf::{
 use super::context::{error, has_iri_form};
 use super::items::{Item, ListObject, Node, ValueObject};
 use super::{I18N, JsonLdError, JsonLdErrorCode, RDF_DIRECTION, RDF_LANGUAGE, RdfDirection};
-use crate::blank::BlankNodes;
+use crate::blank::{BlankNodes, NameKey, Unnamed};
 use crate::repair::{LanguageStrings, read_datatype};
 
 /// A piece of the arena's text.
@@ -136,23 +136,24 @@ impl QuadArena {
     }
 }
 
-/// Blank node names for one document, without a table of the labels seen: a label that
-/// is a valid N-Triples label not starting with `j` stays, any other becomes `jx` and its
-/// bytes in hexadecimal, and a node without a label gets `jg` and a counter (three
-/// disjoint sets). Under renaming, each name is then made fresh for the document.
+/// Blank node names for one document, without a table of the labels seen, by [`Unnamed`]. Under
+/// renaming, each name is then made fresh for the document.
 #[derive(Debug)]
 pub(crate) struct BlankNames {
     blank_nodes: BlankNodes,
-    counter: u64,
+    unnamed: Unnamed,
+    /// The next number, with [`crate::RdfParser::with_preload_names`].
+    counted: Option<u64>,
     name: String,
     fresh: String,
 }
 
 impl BlankNames {
-    pub(crate) fn new(blank_nodes: BlankNodes) -> Self {
+    pub(crate) fn new(blank_nodes: BlankNodes, key: NameKey) -> Self {
         Self {
             blank_nodes,
-            counter: 0,
+            unnamed: Unnamed::new('j', key),
+            counted: (key == NameKey::Preload).then_some(0),
             name: String::new(),
             fresh: String::new(),
         }
@@ -160,23 +161,29 @@ impl BlankNames {
 
     /// The name for the document's `_:label` (`label` without `_:`).
     fn labelled(&mut self, label: &str, arena: &mut QuadArena) -> Span {
-        self.name.clear();
-        if !label.starts_with('j') && nrese_rdf::BlankNodeRef::new(label).is_ok() {
-            self.name.push_str(label);
-        } else {
+        let writable = nrese_rdf::BlankNodeRef::new(label).is_ok();
+        if self.counted.is_some() && (!writable || label.starts_with('j')) {
+            self.name.clear();
             self.name.push_str("jx");
             for b in label.bytes() {
                 let _ = write!(self.name, "{b:02x}");
             }
+            return self.finish(arena);
         }
-        self.finish(arena)
+        let labels = &self.blank_nodes;
+        arena.push_str((self.unnamed).label(label, writable, labels, &mut self.fresh))
     }
 
     /// A new blank node.
     fn generated(&mut self, arena: &mut QuadArena) -> Span {
         self.name.clear();
-        let _ = write!(self.name, "jg{}", self.counter);
-        self.counter += 1;
+        match &mut self.counted {
+            Some(next) => {
+                let _ = write!(self.name, "jg{next}");
+                *next += 1;
+            }
+            None => self.unnamed.name(&mut self.name),
+        }
         self.finish(arena)
     }
 

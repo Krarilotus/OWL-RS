@@ -977,8 +977,10 @@ class Suite:
         for path in sorted(out.rglob("results.csv")) if out.exists() else []:
             qualifying = "qualify" in path.relative_to(out).parts
             for row in read(path):
-                if qualifying and (row["task"] == "reason" or row["task"] == "load" and row["status"] == "ok"):
-                    continue
+                if qualifying and row["task"] in ("reason", "load"):
+                    if row["status"] == "ok":
+                        continue
+                    row["ms"] = ""
                 result = Result(**{k: row.get(k, "") for k in FIELDS})
                 if problems(result):
                     self.say(f"    {path}: a row the schema refuses ({'; '.join(problems(result))}): left out")

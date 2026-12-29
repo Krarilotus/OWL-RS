@@ -108,7 +108,7 @@ pub(crate) fn each_graph_quad_once(
     (repairs, file): (&Repairs, &str),
     each: impl FnMut(QuadRef<'_>) -> StoreResult<()>,
 ) -> StoreResult<()> {
-    let parser = parser(format, base_iri, blank_nodes)?;
+    let parser = parser(format, base_iri, blank_nodes)?.with_preload_names();
     let quads = (repairs.of(parser, false, file).without_named_graphs())
         .with_default_graph(graph)
         .for_reader(payload);
