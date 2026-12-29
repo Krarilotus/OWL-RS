@@ -8,6 +8,7 @@ use nrese_shacl::{self, Component, PropertyPath, Selection, Shapes, ValidationRe
 use nrese_sparql::{CancellationToken, QueryEvaluationError, Resources};
 
 mod clean;
+mod cut_short;
 #[path = "../support/validation_fixture.rs"]
 mod fixture;
 use fixture::{

@@ -407,11 +407,13 @@ fn differences_agree(shapes_turtle: &str, seed: u64) {
             Deviation::default(),
             "round {round}: the change's report differs from the full difference"
         );
-        assert_eq!(
-            clean_deviation(&one.before, &one.after, &one.change),
-            None,
-            "round {round}"
-        );
+        for said in [&one, &other] {
+            assert_eq!(
+                clean_deviation(&said.before, &said.after, &said.change, false),
+                None,
+                "round {round}"
+            );
+        }
         for (what, one, other) in [
             ("full before", &one.before, &other.before),
             ("full after", &one.after, &other.after),

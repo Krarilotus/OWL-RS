@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::case::{Case, Evaluation};
-use super::gaps::{Allowances, Gap, Kind, Location};
+use super::gaps::{Allowances, EntryPoint, Gap, Kind, Location};
 use super::observe::{Deviation, clean_deviation, compare, difference};
 use super::stops::Outcome;
 use super::{draw, matrix, shrink, witnesses};
@@ -73,7 +73,9 @@ fn against_full(evaluations: &[Evaluation], location: &str, gaps: &[Gap]) -> Res
         let Outcome::Report(actual) = &evaluation.actual else {
             return Err(format!("{at}: unexpected stop {:?}", evaluation.actual));
         };
-        if let Some(wrong) = clean_deviation(&evaluation.before, &evaluation.after, actual) {
+        let whole = evaluation.entry == EntryPoint::Shapes;
+        let said = clean_deviation(&evaluation.before, &evaluation.after, actual, whole);
+        if let Some(wrong) = said {
             return Err(format!("{at}: {wrong}"));
         }
         let deviation = compare(&evaluation.before, &evaluation.after, actual);

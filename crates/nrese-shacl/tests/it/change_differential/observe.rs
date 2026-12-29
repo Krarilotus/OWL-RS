@@ -229,25 +229,30 @@ pub(crate) fn compare(
 }
 
 /// Where a check of a change says other of the state after than the full validations `before` and
-/// `after` do. From a state that conforms, it finds the state after clean exactly where that one
-/// conforms. From another it may not have looked at every finding, but where it found one, the
-/// state after doesn't conform. A full validation is clean exactly where the state conforms.
+/// `after` do. One that looks at all of the state after (`whole`: a change of the shapes), and any
+/// from a state that conforms, finds it clean exactly where it conforms. Another may not have
+/// looked at every finding, but where it found one, the state after doesn't conform; and a report
+/// that names a finding never says clean. A full validation is clean exactly where the state
+/// conforms.
 pub(crate) fn clean_deviation(
     before: &Observation,
     after: &Observation,
     actual: &Observation,
+    whole: bool,
 ) -> Option<String> {
     for full in [before, after] {
         assert_eq!(full.clean, full.conforms(), "a full validation: {full:?}");
     }
-    let wrong = match before.conforms() {
+    let wrong = match whole || before.conforms() {
         true => actual.clean != after.conforms(),
         false => !actual.clean && after.conforms(),
-    };
+    } || (actual.clean && !actual.conforms());
     wrong.then(|| {
         format!(
-            "the change's check says clean: {}, the state before conforms: {}, after: {}",
+            "the change's check says clean: {}, names a finding: {}, the state before conforms: {}, \
+             after: {}",
             actual.clean,
+            !actual.conforms(),
             before.conforms(),
             after.conforms()
         )

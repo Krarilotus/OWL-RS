@@ -120,6 +120,25 @@ fn a_full_validation_is_clean_where_the_data_conforms() {
     assert!(!ValidationReport::default().clean);
 }
 
+/// Two reports that list nothing differ where one found the state clean and the other didn't.
+#[test]
+fn reports_that_say_otherwise_of_the_state_differ() {
+    let engine = engine("ex:a ex:p 1 .", CORE);
+    let shapes = compiled(&engine.snapshot());
+    let old = changed(&engine, &shapes, "", "ex:a ex:p 2 .");
+    let repaired = changed(&engine, &shapes, "ex:a ex:p 1 .", "");
+    assert!(old.conforms() && repaired.conforms());
+    assert_ne!(old, repaired);
+    assert_eq!(old, old.clone());
+}
+
+/// Shapes without a query can be repeated: none at all, whether compiled or not.
+#[test]
+fn no_shapes_can_be_repeated() {
+    assert!(Shapes::default().repeatable());
+    assert!(repeatable("ex:note ex:q 1 ."));
+}
+
 /// The calls that can give another value when a query is evaluated again.
 const VARYING: [&str; 5] = ["NOW()", "RAND()", "UUID()", "STRUUID()", "BNODE()"];
 
@@ -172,8 +191,8 @@ fn a_query_that_asks_the_time_or_draws_a_value_can_not_be_repeated() {
 }
 
 /// Shapes can be repeated where no query that runs makes such a call: one of a deactivated
-/// shape or of one no target reaches doesn't run, a name in a text is no call, and a query
-/// with several right answers makes none.
+/// shape or of one no target reaches doesn't run, and a name in a text is no call. `LIMIT`,
+/// `SAMPLE` and `GROUP_CONCAT` alone don't count, though they allow several right answers.
 #[test]
 fn shapes_without_such_a_call_can_be_repeated() {
     let now = "SELECT $this { FILTER(NOW() != ?x) }";
