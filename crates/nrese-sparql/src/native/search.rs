@@ -333,40 +333,43 @@ pub(super) fn split_each(patterns: &[&[TriplePattern]]) -> Parts {
     all
 }
 
-/// The node `triple` is about: its subject, or the first item of the list there.
+/// The node `triple` is about: its subject, or the first item of the list there, which a `luc:` call finds.
 fn node(triple: &TriplePattern, triples: &[TriplePattern]) -> TermPattern {
     let items = list(&triple.subject, triples).map_or(Vec::new(), |(items, _)| items);
     let node = items.first().unwrap_or(&triple.subject);
     subject_variable(node).map_or(node.clone(), Into::into)
 }
 
-/// Which call each option among `triples` belongs to, by their places: the one written last before it on its node.
-/// Where several stand in a row, the options of one kind that follow together are the last ones', in the same
-/// order; more than there are searches go to the last. One before every search is the first's, one on a list no one's.
-fn owned(triples: &[TriplePattern]) -> HashMap<usize, usize> {
+fn calls(triple: &TriplePattern) -> bool {
+    is_jena(triple) || bds_search(triple).is_some()
+}
+
+/// Which `call` each option among `triples` belongs to, by their places: its vocabulary's last one before it on its
+/// node. Where several stand in a row, the options of one kind that follow together are the last ones', in the same
+/// order; more than there are searches go to the last. One before every search counts as right behind the first.
+fn owned(triples: &[TriplePattern], call: fn(&TriplePattern) -> bool) -> HashMap<usize, usize> {
     let (mut places, mut owned) = (HashMap::<_, Vec<usize>>::new(), HashMap::new());
     for (at, triple) in triples.iter().enumerate() {
-        let kind = match (bds(triple), luc(triple)) {
-            _ if bds_search(triple).is_some() => "",
-            (_, Some(_)) if is_jena(triple) => "",
-            (Some(name), _) => name,
-            (_, Some("score")) if output(&triple.object).is_some() => "score",
+        let (lucene, kind) = match (bds(triple), luc(triple)) {
+            (Some(name), _) => (false, (!call(triple)).then_some(name)),
+            (_, Some(_)) if call(triple) => (true, None),
+            (_, Some("score")) if output(&triple.object).is_some() => (true, Some("score")),
             _ => continue,
         };
-        let node = node(triple, if kind.is_empty() { triples } else { &[] });
-        places.entry((node, kind)).or_default().push(at);
+        let lists = [&[][..], triples][usize::from(lucene && kind.is_none())];
+        let key = (node(triple, lists), lucene, kind);
+        places.entry(key).or_default().push(at);
     }
-    for ((node, _), options) in places.iter().filter(|((_, kind), _)| !kind.is_empty()) {
-        let Some(calls) = places.get(&(node.clone(), "")) else {
-            continue;
-        };
-        let before = |at: &usize| calls.partition_point(|call| call < at);
+    for ((node, lucene, _), options) in places.iter().filter(|((.., kind), _)| kind.is_some()) {
+        let calls = places.get(&(node.clone(), *lucene, None));
+        let Some(calls) = calls else { continue };
+        let before = |at: &usize| calls.partition_point(|call| call < at).max(1);
         let mut start = 0;
         for together in options.chunk_by(|a, b| before(a) == before(b)) {
             let end = before(&together[0]);
             let first = end.saturating_sub(together.len()).max(start);
             for (n, option) in (first..).zip(together) {
-                owned.insert(*option, calls[n.min(end.saturating_sub(1))]);
+                owned.insert(*option, calls[n.min(end - 1)]);
             }
             start = end;
         }
@@ -374,59 +377,52 @@ fn owned(triples: &[TriplePattern]) -> HashMap<usize, usize> {
     owned
 }
 
-/// `pattern` with all triples of a searched node behind its first search, if it is evaluated as `written`: a value
-/// put in may give two nodes one name, and then the order alone says which option is whose ([`owned`]).
-pub(super) fn in_place(mut pattern: Cow<'_, GraphPattern>, written: bool) -> Cow<'_, GraphPattern> {
-    // A search's call, or a triple that a value put in may make one.
-    fn call(triple: &TriplePattern) -> bool {
-        !matches!(&triple.predicate, NamedNodePattern::NamedNode(n) if !names_call(n.as_str()))
+/// Puts each option right behind its search: a value put in may give two nodes one name, and then only the order says
+/// which is whose ([`owned`]). Not beside a statement that a value may make an option, nor in a `SERVICE`.
+pub(super) fn in_place(pattern: &mut Cow<'_, GraphPattern>, ctx: &Context<'_>) {
+    fn named(triple: &TriplePattern) -> bool {
+        matches!(&triple.predicate, NamedNodePattern::NamedNode(n) if names_call(n.as_str()))
     }
-    fn place(part: NodeMut<'_>) {
+    fn place(part: NodeMut<'_>, ctx: &Context<'_>) {
         let children = match part {
+            NodeMut::Pattern(GraphPattern::Service { .. }) => return,
             NodeMut::Pattern(GraphPattern::Bgp { patterns }) => {
-                let calls = (patterns.iter().enumerate().rev()).filter(|(_, t)| call(t));
-                let first: HashMap<_, _> = calls.map(|(at, t)| (node(t, patterns), at)).collect();
-                let key = |(at, t): (usize, &TriplePattern)| {
-                    let call = *first.get(&node(t, patterns)).unwrap_or(&at);
-                    ((call, at != call), t.clone())
-                };
-                let mut keyed: Vec<_> = patterns.iter().enumerate().map(key).collect();
-                keyed.sort_by_key(|(key, _)| *key);
-                *patterns = keyed.into_iter().map(|(_, triple)| triple).collect();
+                let owned = owned(patterns, named);
+                let open = |t: &TriplePattern| matches!(t.predicate, NamedNodePattern::Variable(_));
+                let may = |t: &&TriplePattern| open(t) || !named(t) && bds(t).or(luc(t)).is_some();
+                if patterns.iter().filter(may).count() == owned.len() {
+                    let mut all: Vec<_> = (0..).zip(std::mem::take(patterns)).collect();
+                    all.sort_by_key(|(at, _)| owned.get(at).map_or((*at, false), |n| (*n, true)));
+                    patterns.extend(all.into_iter().map(|(_, triple)| triple));
+                }
                 return;
             }
             NodeMut::Pattern(pattern) => pattern.children_mut(),
             NodeMut::Expression(expression) => expression.children_mut(),
         };
-        children.into_iter().for_each(place);
+        let going = children.into_iter().take_while(|_| ctx.go_on().is_ok());
+        going.for_each(|child| place(child, ctx));
     }
-    let several = |patterns: &[TriplePattern]| patterns.iter().filter(|t| call(t)).count() > 1;
-    if written
-        && pattern.find(&mut |node| {
-            matches!(node, Node::Pattern(GraphPattern::Bgp { patterns }) if several(patterns))
-        })
-    {
-        place(NodeMut::Pattern(pattern.to_mut()));
+    let calls = |all: &[TriplePattern]| all.iter().filter(|t| named(t)).count();
+    let mut several = |node: Node<'_>| matches!(node, Node::Pattern(GraphPattern::Bgp { patterns }) if calls(patterns) > 1);
+    if ctx.as_written && pattern.find(&mut several) {
+        place(NodeMut::Pattern(pattern.to_mut()), ctx);
     }
-    pattern
 }
 
 /// [`split`] after `before` other searches, whose made variables these don't share.
 fn split_from(triples: &[TriplePattern], before: usize) -> Option<Parts> {
-    if !triples
-        .iter()
-        .any(|t| is_jena(t) || bds_search(t).is_some())
-    {
+    if !triples.iter().any(calls) {
         return None;
     }
     let (mut searches, triples, private) = match jena(triples, before) {
         Some((searches, rest, private)) => (searches, Cow::Owned(rest), private),
         None => (Vec::new(), Cow::Borrowed(triples), Vec::new()),
     };
-    let mut called = HashMap::new();
+    let (mut called, base) = (Vec::new(), searches.len());
     for (at, triple) in triples.iter().enumerate() {
         if let Some((matched, text)) = bds_search(triple) {
-            called.insert(at, searches.len());
+            called.push(at);
             let matched = TermPattern::Variable(matched);
             searches.push(Search::new(matched, text.value().to_owned()));
         }
@@ -434,24 +430,24 @@ fn split_from(triples: &[TriplePattern], before: usize) -> Option<Parts> {
     if searches.is_empty() {
         return None;
     }
-    let owned = std::cell::LazyCell::new(|| owned(&triples));
+    let owned = std::cell::LazyCell::new(|| owned(&triples, calls));
     let mut rest = Vec::new();
     for (at, triple) in triples.iter().enumerate() {
-        if called.contains_key(&at) {
+        if called.binary_search(&at).is_ok() {
             continue;
         }
         let node = bds(triple).map(|_| node(triple, &[]));
-        let on_node = |s: &&usize| Some(&searches[**s].matched) == node.as_ref();
-        let mut calls = called.values().filter(on_node);
-        let search = match (calls.next(), calls.next()) {
-            (_, Some(_)) => owned.get(&at).and_then(|call| called.get(call)),
+        let on_node = |n: &usize| Some(&searches[base + n].matched) == node.as_ref();
+        let mut own = (0..called.len()).filter(on_node);
+        let search = match (own.next(), own.next()) {
+            (_, Some(_)) => called.iter().position(|call| owned.get(&at) == Some(call)),
             (call, None) => call,
         };
-        let (Some(name), Some(&search)) = (bds(triple), search) else {
+        let (Some(name), Some(search)) = (bds(triple), search) else {
             rest.push(triple.clone());
             continue;
         };
-        let search = &mut searches[search];
+        let search = &mut searches[base + search];
         let literal = match &triple.object {
             TermPattern::Literal(l) => Some(l.value()),
             _ => None,
@@ -502,6 +498,8 @@ fn list(head: &TermPattern, triples: &[TriplePattern]) -> Option<(Vec<TermPatter
             TermPattern::BlankNode(_) => {}
             _ => return None,
         }
+        #[cfg(test)]
+        tests::STEPS.set(tests::STEPS.get() + 1);
         let link = |property: &str| {
             triples.iter().position(|t| {
                 t.subject == node
@@ -567,7 +565,7 @@ fn lucene(text: &str) -> (String, bool) {
 fn jena(triples: &[TriplePattern], before: usize) -> Option<Parts> {
     let (mut searches, mut consumed) = (Vec::new(), Vec::new());
     let mut private = Vec::new();
-    let owned = std::cell::LazyCell::new(|| owned(triples));
+    let owned = std::cell::LazyCell::new(|| owned(triples, calls));
     for (index, triple) in triples.iter().enumerate().filter(|(_, t)| is_jena(t)) {
         let n = before + searches.len();
         let mut fresh = |what: &str| {
@@ -603,14 +601,13 @@ fn jena(triples: &[TriplePattern], before: usize) -> Option<Parts> {
         search.property = property.clone();
         // GraphDB: the score is a statement on the subject; [`owned`] if others may search that node.
         let list = |t: &TriplePattern| matches!(t.subject, TermPattern::BlankNode(_));
-        let near = |t: &&TriplePattern| {
-            is_jena(t) && (list(t) || list(triple) || t.subject == triple.subject)
-        };
-        let alone = || triples.iter().filter(near).count() == 1;
+        let near = |t: &TriplePattern| list(t) || list(triple) || t.subject == triple.subject;
+        let mut calls = triples.iter().filter(|t| is_jena(t) && near(t));
+        let alone = std::cell::LazyCell::new(|| calls.nth(1).is_none());
         if luc(triple).is_some()
             && let Some(score) = triples.iter().enumerate().position(|(at, t)| {
                 let score = luc(t) == Some("score") && output(&t.object).is_some();
-                score && t.subject == subject && (alone() || owned.get(&at) == Some(&index))
+                score && t.subject == subject && (*alone || owned.get(&at) == Some(&index))
             })
         {
             search.relevance = output(&triples[score].object);

@@ -16,6 +16,7 @@ const PREFIXES: &str = "PREFIX bds: <http://www.bigdata.com/rdf/search#> \
                         PREFIX text: <http://jena.apache.org/text#> \
                         PREFIX luc: <http://www.ontotext.com/owlim/lucene#> \
                         PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> \
+                        PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> \
                         PREFIX ex: <http://example.com/> ";
 
 fn ex(local: &str) -> NamedNode {
@@ -2054,8 +2055,9 @@ fn a_search_takes_its_score_from_the_next_statement_before_a_path_in_brackets() 
 
 /// Spec: several searches of one node each have their own options. An option belongs to the search written last
 /// before it; where several stand in a row and their options follow together, these are given out in the same
-/// order, the last searches first of all. One before every search is the first's. Two searches whose nodes have a
-/// name each keep their options where a value makes the nodes one.
+/// order, the last searches first of all. One before every search counts as written right behind the first. Two
+/// searches whose nodes have a name each keep their options where a value makes the nodes one. `luc:` and `bds:`
+/// searches don't share their options.
 #[test]
 fn each_of_two_searches_of_one_node_has_its_own_options() {
     let engine = engine_of(
@@ -2120,10 +2122,22 @@ fn each_of_two_searches_of_one_node_has_its_own_options() {
                 &[&both],
             ),
             (
-                "luc, the same, the searches' predicate from outside",
-                "SELECT ?r ?t { VALUES (?x ?y ?op) { (ex:a ex:a luc:idx) } LATERAL {
-                 ?x ?op \"alpha\" . ?y ?op \"beta\" . ?y luc:score ?t . ?x luc:score ?r } }",
+                "luc, three searches, the scores of two behind the third",
+                "SELECT ?r ?t { VALUES (?x ?y) { (ex:a ex:a) } LATERAL { ?x luc:idx \"alpha\" .
+                 ?y luc:idx \"one\" . ?x luc:idx \"beta\" ; luc:score ?r, ?t } }",
                 &[&both],
+            ),
+            (
+                "luc, only the score's node from outside, between two searches",
+                "SELECT ?r { VALUES ?x { ex:a } LATERAL {
+                 ex:a luc:idx \"alpha\" . ?x luc:score ?r . ex:a luc:idx \"beta\" } }",
+                &[&[both[0]]],
+            ),
+            (
+                "luc, a search of a list's first item that is a bds search's node too",
+                "SELECT ?s ?r { _:h rdf:first ?s ; rdf:rest rdf:nil ; luc:idx \"alpha\" ; bds:search \"alpha\" .
+                 ?s luc:score ?r . ex:a luc:idx \"alpha\" }",
+                &[&["a", "1"], &["b", "1"]],
             ),
             (
                 "luc, the same, only the first's score, in an EXISTS of a subquery's",
@@ -2182,6 +2196,16 @@ fn each_of_two_searches_of_one_node_has_its_own_options() {
                 "bds, one option before both searches",
                 "SELECT ?r { ?l bds:relevance ?r ; bds:search \"one\", \"two\" }",
                 &[&[literal[0]]],
+            ),
+            (
+                "bds, one option before both searches and two behind them",
+                "SELECT ?r ?s ?t { ?l bds:relevance ?r ; bds:search \"one\", \"two\" ; bds:relevance ?s, ?t }",
+                &[&[literal[0], "-", literal[1]]],
+            ),
+            (
+                "bds, one search, the last of two ranks by a predicate from outside",
+                "SELECT ?r ?t { VALUES ?op { bds:rank } LATERAL { ?l bds:rank ?r ; ?op ?t ; bds:search \"alpha\" } }",
+                &[&["-", "1"]],
             ),
         ],
     );

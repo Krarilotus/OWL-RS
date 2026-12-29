@@ -677,10 +677,11 @@ pub(crate) fn delete_insert<'w>(
     let as_written = search::as_written(&pattern, options);
     let found = sideways::calls(&pattern);
     let ctx = Context::in_mode(snapshot, options, using, base, as_written, found);
-    let pattern = match as_written {
-        true => search::in_place(pattern, true),
+    let mut pattern = match as_written {
+        true => pattern,
         false => optimised(pattern, &mut Vec::new(), &ctx)?,
     };
+    search::in_place(&mut pattern, &ctx);
     ctx.check_scoped_operators(&pattern)?;
     let solutions = ctx.eval(&pattern)?;
     let mut changes = QuadChanges::new(&Arc::new(writes.part()), writable);
@@ -871,7 +872,7 @@ fn native_pattern<'q>(
 ) -> Result<NativePattern<'q>, QueryEvaluationError> {
     let (_, form) = pattern_and_form(query);
     let mut rewrites = Vec::new();
-    let (pattern, ql_report) = semantic_pattern(&ctx.snapshot, query, options, &mut rewrites)?;
+    let (mut pattern, ql_report) = semantic_pattern(&ctx.snapshot, query, options, &mut rewrites)?;
     let template_supported = match &form {
         Form::Construct(template) => template.iter().all(supported_template_triple),
         _ => true,
@@ -881,7 +882,7 @@ fn native_pattern<'q>(
             unsupported_part(&pattern).unwrap_or_else(|| "a construct of the query".to_owned()),
         ));
     }
-    let pattern = search::in_place(pattern, ctx.as_written);
+    search::in_place(&mut pattern, ctx);
     // The query's own pattern is copied only where a step below changes it: a copy and its
     // drop were about 0.8k of a one-row lookup's instructions (11 November 2026). Canonical
     // answers rewrite every constant, or refuse ([`Context::canonical_query`]).
