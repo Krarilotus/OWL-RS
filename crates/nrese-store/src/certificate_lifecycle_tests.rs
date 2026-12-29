@@ -2676,3 +2676,32 @@ fn a_rebuild_tells_the_quarantine_it_published_whatever_follows_it() {
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains("the data is inconsistent"), "{told:?}");
 }
+
+/// Spec (`StoreService::classify_until`: "one it runs itself stops at `stop` and answers
+/// incomplete"): a report whose request ends once the ontology is read isn't told `complete`,
+/// neither the first of a revision nor one that finds the lists kept.
+#[test]
+fn a_report_stopped_after_the_ontology_is_read_is_not_told_complete() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    for (case, kept) in [("the first", false), ("with the lists kept", true)] {
+        let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+        let data = ":o a owl:Ontology . :A rdfs:subClassOf :B . :o :note \"abc\"^^<http://www.w3.org/2001/XMLSchema#integer> .";
+        commit(&pipeline(&store, ReasoningMode::Owl2Rl), data);
+        let ended = Arc::new(AtomicBool::new(false));
+        if kept {
+            let report = store.classify(&crate::ReadScope::All).expect("the classes");
+            assert!(report.complete(), "{case}: {:?}", report.incomplete);
+            // A version of its own beside the kept lists, as a new registration leaves.
+            store.use_dl(false, false);
+        }
+        let end = Arc::clone(&ended);
+        hooks::AFTER_ONTOLOGY.set(Some(Box::new(move || end.store(true, Relaxed))));
+        let report = store.classify_until(&crate::ReadScope::All, &|| ended.load(Relaxed));
+        drop(hooks::AFTER_ONTOLOGY.take());
+        let complete = report.is_ok_and(|report| report.complete());
+        assert!(
+            !(ended.load(Relaxed) && complete),
+            "{case}: complete after its end"
+        );
+    }
+}

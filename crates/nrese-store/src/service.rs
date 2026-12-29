@@ -5172,6 +5172,8 @@ pub(crate) mod hooks {
         /// A pipeline write has passed its preflight certificate check and is about to take
         /// its transaction.
         pub(crate) static AFTER_PREFLIGHT: Hook = const { RefCell::new(None) };
+        /// A version's whole ontology has been read, and nothing has been done with it.
+        pub(crate) static AFTER_ONTOLOGY: Hook = const { RefCell::new(None) };
         /// A DL commit gate has proved consistency and is about to search for an ill-typed
         /// literal witness.
         pub(crate) static BEFORE_ILL_TYPED_SEARCH: Hook = const { RefCell::new(None) };

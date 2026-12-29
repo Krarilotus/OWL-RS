@@ -439,10 +439,13 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   while the store holds one, with no other clash, the store's consistency is `unknown` and no
   DL read is `complete`, the reason naming the literal once the store has found it. Under a
   range the rules check (a datatype of OWL 2's map, such as `xsd:integer`; not `xsd:date`) its
-  commit is refused. Where the literal is only an annotation's value (such as an
-  `rdfs:label`), an entailment check, classification and realisation read the ontology
-  without it, as the OWL 2 Direct Semantics does, where annotations carry no meaning; they
-  may then answer consistent and complete. A literal of
+  commit is refused. In every other mode, and without reasoning, an entailment check,
+  classification, realisation and the draft check say the same beside such a literal. Where it
+  is only an annotation's value (such as an `rdfs:label`), they read the ontology without it, as
+  the OWL 2 Direct Semantics does, where annotations carry no meaning, and may answer consistent
+  and complete; under `owl2-dl` they don't. The value of a property nothing declares counts as a
+  data property's, but for an ontology's header. Under `owl2-rl` the store's own `consistent`
+  goes on saying that its rules found no contradiction. A literal of
   a datatype the ontology names itself (`"x"^^:T`) is kept as written and never compared
   by value. A literal typed `rdfs:Literal` is ill-typed: under any range, `rdfs:Literal`
   included, its commit is refused.

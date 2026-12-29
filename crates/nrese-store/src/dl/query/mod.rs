@@ -294,12 +294,12 @@ fn consistency_at(
         return stopped;
     }
     if checked.verdict == Verdict::Consistent {
-        checked.verdict = match super::bounds::holds_ill_typed(store, snapshot, &stop) {
-            Some(false) => Verdict::Consistent,
-            Some(true) => Verdict::Unknown(gate::ILL_TYPED.to_owned()),
+        let found = super::bounds::ill_typed(store, snapshot, &stop);
+        checked.verdict = gate::consistent_beside(found);
+        if found.is_none() {
             // Never recorded: the request's own stop says why, else the search's.
-            None => return stopped().unwrap_or_else(|| Verdict::Unknown(UNCHECKED.to_owned())),
-        };
+            return stopped().unwrap_or(checked.verdict);
+        }
     }
     if memory.refused() {
         return checked.verdict;
@@ -331,13 +331,11 @@ fn consistency_known(
         _ if !(view.proves_consistency || view.rules && super::bounds::rules_prove(snapshot)) => {
             None
         }
-        _ => Some(
-            match super::bounds::holds_ill_typed(store, snapshot, &|| cancellation.is_cancelled()) {
-                Some(false) => Verdict::Consistent,
-                Some(true) => Verdict::Unknown(gate::ILL_TYPED.to_owned()),
-                None => Verdict::Unknown(UNCHECKED.to_owned()),
-            },
-        ),
+        _ => Some(gate::consistent_beside(super::bounds::ill_typed(
+            store,
+            snapshot,
+            &|| cancellation.is_cancelled(),
+        ))),
     }
 }
 
@@ -2020,6 +2018,26 @@ pub(crate) fn ill_typed(
     match poll.ask() || stop() {
         true => Err(Stop::Cancelled),
         false => Ok(found),
+    }
+}
+
+/// Whether an axiom of `ontology`, read from `snapshot`, holds an ill-typed literal, which the
+/// engines notice only where a value is compared with it. An annotation's value is in no axiom:
+/// OWL 2 DL gives it no meaning. Unknown where `stop`, asked to the end, or `room` ended the search.
+pub(crate) fn axiom_holds_ill_typed(
+    ontology: &Ontology,
+    snapshot: &Snapshot,
+    stop: &dyn Fn() -> bool,
+    room: Option<&MemoryWatch>,
+) -> Result<bool, Stop> {
+    let poll = polled(stop).within(room);
+    let literals = ontology.data.literals.keys();
+    let literals = literals.map(|&literal| TermId::from_raw(literal));
+    let found = first_ill_typed(literals, &|id| snapshot.decode(id), &poll)?;
+    // As [`ill_typed`]'s end: a stop the poll heard is no answer, whatever the stop says next.
+    match poll.ask() || stop() {
+        true => Err(Stop::Cancelled),
+        false => Ok(found.is_some()),
     }
 }
 
