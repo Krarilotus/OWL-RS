@@ -109,6 +109,32 @@ pub(super) fn probing(
     Ok(first.then_some(search))
 }
 
+/// Whether `service`, if it is a search, finds each of its nodes that `rows` hold, whichever of them
+/// are left out: there are no more than it gives, and it tells no rank among them.
+pub(super) fn finds_each(service: &GraphPattern, rows: &Solutions) -> bool {
+    let search = match service {
+        GraphPattern::Service { name, inner, .. } if is_search(name) => parse(inner),
+        _ => return true,
+    };
+    let Ok(search) = search else { return false };
+    let near = match &search.near {
+        Near::Vector(_) => true,
+        Near::Variable(near) => rows.column(near).is_some(),
+    };
+    let Some(at) = rows
+        .column(&search.matched)
+        .filter(|_| near && search.rank.is_none())
+    else {
+        return false;
+    };
+    let (column, mut nodes) = (rows.table.column(at), HashSet::new());
+    let mut few = |&id: &u64| {
+        nodes.insert(id);
+        nodes.len() <= search.k
+    };
+    !column.contains(&UNDEF) && (column.len() <= search.k || column.iter().all(&mut few))
+}
+
 /// The search `inner` (the block of `SERVICE nrv:search`) states.
 pub(super) fn parse(inner: &GraphPattern) -> Result<Search, QueryEvaluationError> {
     let GraphPattern::Bgp { patterns } = inner else {

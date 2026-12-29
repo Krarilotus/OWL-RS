@@ -17,7 +17,7 @@ use nrese_rdf::{BlankNode, NamedOrBlankNode, Term, Triple, Variable};
 
 use crate::results::{CancellationToken, QueryEvaluationError};
 
-use super::passing::calls_endpoint;
+use super::passing::{Handed, calls_endpoint, decided, holds_service};
 use super::{Context, NativeError, NativeResult, Solutions, bound_variables};
 use crate::service::{BIND_CHUNK, BIND_LIMIT, ServiceCall};
 
@@ -34,6 +34,9 @@ struct Uncalled {
     column: usize,
     values: HashSet<u64>,
 }
+
+/// Rows estimated beside a search that are read whole rather than asked about first.
+const FEW: f64 = 10.0;
 
 impl Context<'_> {
     /// The join of `inputs`, some of them SERVICE clauses, in one pass however many there
@@ -52,6 +55,7 @@ impl Context<'_> {
     /// Where no row of the other inputs passes the `filter` around the group, the group is empty
     /// ([`Self::emptied`]). Their rows tell ([`Self::some_pass`]); where a call is made or a search
     /// goes first before those are there, or to save time, a reading ahead ([`Self::none_passes`]).
+    /// Rows that don't pass go before the first call where no search ranks fewer without them.
     ///
     /// The rest beside the last SERVICE is a group of its own: unless the groups stay as
     /// written, its nested joins are flattened (`join_all`), and a SERVICE in one of them is
@@ -59,7 +63,7 @@ impl Context<'_> {
     pub(super) fn service_join(
         &self,
         inputs: &[GraphPattern],
-        filter: Option<&Expression>,
+        filter: Option<Handed<'_>>,
     ) -> NativeResult<Solutions> {
         if self.as_written
             || !inputs
@@ -90,7 +94,7 @@ impl Context<'_> {
     fn service_pass(
         &self,
         inputs: &[GraphPattern],
-        filter: Option<&Expression>,
+        filter: Option<Handed<'_>>,
     ) -> NativeResult<Solutions> {
         fn service(pattern: &GraphPattern) -> (&NamedNodePattern, &GraphPattern, bool) {
             match pattern {
@@ -172,7 +176,10 @@ impl Context<'_> {
         // Unless a search goes first, the rest is evaluated whole, before any call but one inside.
         let filter = filter.filter(|_| !self.as_written);
         let in_hand = start.is_none() && !others.iter().any(|p| calls_endpoint(p));
-        if let Some(filter) = filter
+        // Reading a few rows costs no more than asking for one.
+        let few = filter.is_some() && in_hand && others_estimate <= FEW;
+        if let Some((filter, _)) = filter
+            && !few
             && self.none_passes(inputs, filter, in_hand)?
         {
             return self.emptied(inputs, false);
@@ -181,20 +188,57 @@ impl Context<'_> {
             Some((s, search, estimate)) => (self.vector_probe(&rest(s), &search, estimate)?, s + 1),
             None if alone => (self.eval(&inputs[services[0]])?, 1),
             None => {
-                let rows = self.eval(&first_rest)?;
-                if let Some(filter) = filter
-                    && !self.some_pass(&rows, &first_rest, filter)?
-                {
+                let each = |rows: &Solutions| {
+                    let mut own = services.iter().map(|&at| &inputs[at]);
+                    filter.is_some_and(|(_, above)| above(rows))
+                        && own.all(|s| super::vectors::finds_each(s, rows))
+                };
+                // A small part that decides some of the filter goes first, else the smallest, and the others
+                // follow from what is left.
+                let parts = match &first_rest {
+                    GraphPattern::Join { inputs } if few && !inputs.iter().any(holds_service) => {
+                        &inputs[..]
+                    }
+                    rest => std::slice::from_ref(rest),
+                };
+                let size = |&at: &usize| {
+                    let (rows, part) = (self.estimate(&parts[at]), &parts[at..=at]);
+                    let decides = filter.is_some_and(|(f, _)| decided(f, part).is_some());
+                    (rows > FEW || !decides, rows)
+                };
+                let least = (0..parts.len()).min_by(|a, b| {
+                    let (a, b) = (size(a), size(b));
+                    a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
+                });
+                let least = least.expect("a join has inputs");
+                let mut rows = self.eval(&parts[least])?;
+                let pass = |rows: &mut Solutions, of| match filter {
+                    Some((filter, _)) => self.some_pass(rows, of, (filter, &each)),
+                    None => Ok(true),
+                };
+                let mut some = pass(&mut rows, &parts[least])?;
+                if some && parts.len() > 1 {
+                    let waiting = (0..parts.len()).filter(|&at| at != least).collect();
+                    let step = |rows, part: &GraphPattern| self.eval_from(rows, part);
+                    let fixed = self.fixed(parts);
+                    rows = self.fold_inputs(rows, parts, waiting, fixed, step, |p| self.eval(p))?;
+                    some = pass(&mut rows, &first_rest)?;
+                }
+                if !some {
                     self.consumed(rows);
                     return self.emptied(inputs, true);
                 }
                 (rows, 0)
             }
         };
-        for &at in &services[next..] {
+        for (done, &at) in services[next..].iter().enumerate() {
             self.check()?;
             let (name, inner, silent) = service(&inputs[at]);
             bound = if super::vectors::is_search(name) {
+                // A call may have left no row that passes: then there is nothing to rank.
+                if let Some((filter, _)) = filter.filter(|_| done > 0) {
+                    self.some_pass(&mut bound, &first_rest, (filter, &|_| false))?;
+                }
                 self.vector_given(bound, inner)?
             } else {
                 self.service_attached(name, inner, silent, bound, Attach::Join)?

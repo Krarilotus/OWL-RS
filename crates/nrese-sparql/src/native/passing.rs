@@ -28,7 +28,7 @@ pub(super) fn calls_endpoint(pattern: &GraphPattern) -> bool {
 }
 
 /// Whether `pattern` holds a SERVICE, a call or a vector search.
-fn holds_service(pattern: &GraphPattern) -> bool {
+pub(super) fn holds_service(pattern: &GraphPattern) -> bool {
     pattern.find(&mut |node| matches!(node, Node::Pattern(GraphPattern::Service { .. })))
 }
 
@@ -89,7 +89,7 @@ fn tied<'p>(inputs: impl Iterator<Item = &'p GraphPattern>) -> Vec<GraphPattern>
 
 /// What of `filter` the solutions of `patterns` decide: its parts that are the same wherever they
 /// are evaluated and read only what those surely bind.
-fn decided(filter: &Expression, patterns: &[GraphPattern]) -> Option<Expression> {
+pub(super) fn decided(filter: &Expression, patterns: &[GraphPattern]) -> Option<Expression> {
     let bound: HashSet<Variable> = patterns.iter().flat_map(pushdown::certain).collect();
     let mut parts = Vec::new();
     pushdown::conjuncts_of(filter, &mut parts);
@@ -99,6 +99,10 @@ fn decided(filter: &Expression, patterns: &[GraphPattern]) -> Option<Expression>
     });
     pushdown::conjunction(parts.into_iter().cloned().collect())
 }
+
+/// A FILTER handed to a group, and whether the searches above the group find each node of its rows,
+/// however many of the rows are left out ([`super::vectors::finds_each`]).
+pub(super) type Handed<'f> = (&'f Expression, &'f dyn Fn(&Solutions) -> bool);
 
 impl Context<'_> {
     /// Whether it is known ahead that no row of the group of `inputs` passes `filter`
@@ -121,17 +125,23 @@ impl Context<'_> {
         }
     }
 
-    /// Whether one of `rows`, the solutions of `pattern`, passes what of `filter` they decide.
+    /// Whether one of `rows`, the solutions of `pattern`, passes what of the filter they decide. The
+    /// others are left out where every search finds the same without them, or none passes.
     pub(super) fn some_pass(
         &self,
-        rows: &Solutions,
+        rows: &mut Solutions,
         pattern: &GraphPattern,
-        filter: &Expression,
+        (filter, each): Handed<'_>,
     ) -> NativeResult<bool> {
-        match decided(filter, std::slice::from_ref(pattern)) {
-            Some(expr) => Ok(self.filter_mask(rows, &expr)?.contains(&true)),
-            None => Ok(true),
+        let Some(expr) = decided(filter, std::slice::from_ref(pattern)) else {
+            return Ok(true);
+        };
+        let mask = self.filter_mask(rows, &expr)?;
+        let some = mask.contains(&true);
+        if !some || each(rows) {
+            rows.table.retain_mask(&mask);
         }
+        Ok(some)
     }
 
     /// The group of `inputs` of which no row passes the filter around it: its columns and no rows,
@@ -179,7 +189,7 @@ impl Context<'_> {
 
     /// [`Self::none_passes`]: `inputs`, without their SERVICE clauses, are read under what they
     /// decide of `filter`, triple patterns until a row passes. Of a group whose call doesn't `need`
-    /// it, its triple patterns are read, and only where `filter` is estimated to pick few.
+    /// it, its triple patterns and VALUES are read, and only where `filter` is estimated to pick few.
     fn read_under(
         &self,
         inputs: &[GraphPattern],
@@ -193,7 +203,9 @@ impl Context<'_> {
         charge(copied.sum::<usize>() + Node::Expression(filter).held_bytes())
             .map_err(QueryEvaluationError::MemoryLimit)?;
         let need = need && inputs.iter().any(calls_endpoint);
-        let asked = |p: &&GraphPattern| need || matches!(p, GraphPattern::Bgp { .. });
+        let small =
+            |p: &GraphPattern| matches!(p, GraphPattern::Bgp { .. } | GraphPattern::Values { .. });
+        let asked = |p: &&GraphPattern| need || small(p);
         let read = tied(inputs.iter().filter(asked));
         let Some(expr) = decided(filter, &read)
             .filter(|expr| need || self.picks_few(expr, &read))

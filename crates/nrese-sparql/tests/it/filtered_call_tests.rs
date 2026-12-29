@@ -836,6 +836,86 @@ fn an_update_writes_for_the_rows_that_pass_a_filter_around_the_group() {
     }
 }
 
+/// Spec: docs/ops/http-api.md, vector search: the `k` nearest of the vectors joined to it are found, so in a group with no
+/// more than `k` different vectors each is found, and a FILTER around the group leaves the same rows if it is asked before the search. Then only
+/// the rows that pass are sent to an endpoint, and one that is down for another row fails nothing. A rank is among all the
+/// group's rows, so there it isn't asked before; nor in a larger group, or where a call brings what the search looks for.
+#[test]
+fn an_endpoint_is_sent_the_rows_that_pass_where_a_search_finds_all_of_its_group() {
+    let search = |k: usize, more: &str| {
+        format!("SERVICE nrv:search {{ ?v nrv:near \"[1.0, 0.0]\"^^nrv:vector ; nrv:k {k}{more} }}")
+    };
+    let (rows, call) = ("?a :emb ?v ; :ep ?ep .", "SERVICE ?ep { ?a :q ?c }");
+    let asked = |more, group: String, filter: &str| {
+        let query = format!("SELECT ?a ?c {{ {{ SELECT * {{ {group} }} }} FILTER({filter}) }}");
+        World::new(UP, Some(DOWN), more).answer(&query, None)
+    };
+    let found = |rows: &str, requests: usize| (Ok(rows.to_owned()), requests);
+    // Three rows, but `:n` and `:m` have one vector: two nodes.
+    let (all, one) = (search(2, ""), search(1, ""));
+    for group in [
+        format!("{rows} {call} {all}"),
+        format!("{rows} {call} {}", search(100, "")),
+        format!("{rows} {call} {all} {}", search(5, "")),
+        format!("{rows} {call} OPTIONAL {{ {all} }}"),
+        format!(
+            "{rows} {call} OPTIONAL {{ {all} }} OPTIONAL {{ {} }}",
+            search(5, " ; nrv:score ?s")
+        ),
+        format!("{rows} OPTIONAL {{ {all} }} {call}"),
+    ] {
+        assert_eq!(
+            asked(0, group.clone(), "?a = :n"),
+            found("n on", 1),
+            "{group}"
+        );
+        assert_eq!(
+            asked(0, group.clone(), "?a != :m"),
+            found("f of, n on", 1),
+            "{group}"
+        );
+    }
+    let twice = format!("{rows} {{ ?a :is ?i }} UNION {{ ?a :is ?i }} {call} {all}");
+    assert_eq!(
+        asked(0, twice, "?a = :n"),
+        found("n on, n on", 1),
+        "two rows a node"
+    );
+    // Each of these asks for `:m` as well, whose endpoint is down.
+    for (more, group) in [
+        (0, format!("{rows} {call} {one}")),
+        (1, format!("{rows} {call} {all}")),
+        (0, format!("{rows} {call} {all} {one}")),
+        (0, format!("{rows} {call} OPTIONAL {{ {one} }}")),
+        (
+            0,
+            format!("{rows} {call} OPTIONAL {{ {all} }} OPTIONAL {{ {one} }}"),
+        ),
+        (0, format!("{rows} {call} {}", search(3, " ; nrv:rank ?r"))),
+        (
+            0,
+            format!(
+                "{rows} {call} OPTIONAL {{ {} }}",
+                search(3, " ; nrv:rank ?r")
+            ),
+        ),
+        (
+            0,
+            format!("{rows} {call} SERVICE nrv:search {{ ?v nrv:near ?c ; nrv:k 3 }}"),
+        ),
+    ] {
+        let (answer, _) = asked(more, group.clone(), "?a = :n");
+        assert!(answer.is_err(), "{group}: {answer:?}");
+    }
+    let ranked = format!("{rows} {} BIND(?r AS ?c)", search(3, " ; nrv:rank ?r"));
+    let first = "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    let second = first.replace("\"1", "\"2");
+    assert_eq!(
+        asked(0, ranked, "?a = :f"),
+        found(&format!("f {second}"), 0)
+    );
+}
+
 /// Spec: SPARQL 1.1 §18.5: as for the places above, where another part stands between the call and an
 /// OPTIONAL that is a search.
 #[test]
