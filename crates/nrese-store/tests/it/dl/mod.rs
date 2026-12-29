@@ -32,6 +32,7 @@ mod mode;
 mod model_labels;
 mod named_rows;
 mod outside;
+mod outside_the_map;
 mod plans;
 mod premise;
 mod queries;

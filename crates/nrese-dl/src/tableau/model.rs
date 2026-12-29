@@ -3,7 +3,8 @@
 //! indirectly blocked nodes are left out (JAIR 2009, Lemma 9's construction).
 //!
 //! For clauses without number restrictions this is a model of the clauses (the tests
-//! check it against the ontology); with number restrictions under pairwise blocking the
+//! check it against the ontology), but for the edges to data values it has no value of the
+//! datatype map for, which it leaves out; with number restrictions under pairwise blocking the
 //! calculus's model is the unravelling, which may be infinite, so the folded one is only
 //! a candidate there.
 //!

@@ -67,6 +67,23 @@ fn ill_formed_shapes_are_errors_that_name_the_shape() {
             "sh:nodeKind",
         ),
         ("ex:S sh:targetNode ex:a ; sh:pattern \"(\" .", "sh:pattern"),
+        // SHACL 1.0 §4.4.3: both are literals with datatype xsd:string.
+        (
+            "ex:S sh:targetNode ex:a ; sh:pattern \"a\"@en .",
+            "sh:pattern isn't an xsd:string literal",
+        ),
+        (
+            "ex:S sh:targetNode ex:a ; sh:pattern 1 .",
+            "sh:pattern isn't an xsd:string literal",
+        ),
+        (
+            "ex:S sh:targetNode ex:a ; sh:pattern \"a\" ; sh:flags ex:i .",
+            "sh:flags isn't an xsd:string literal",
+        ),
+        (
+            "ex:S sh:targetNode ex:a ; sh:pattern \"a\" ; sh:flags \"i\"@en .",
+            "sh:flags isn't an xsd:string literal",
+        ),
         ("ex:S sh:targetNode ex:a ; sh:class \"C\" .", "sh:class"),
         (
             "ex:S sh:targetNode ex:a ; sh:path ex:p, ex:q .",
@@ -86,6 +103,31 @@ fn ill_formed_shapes_are_errors_that_name_the_shape() {
             "{shape}: {errors:?}"
         );
         assert!(!errors[0].shape.is_empty());
+    }
+}
+
+/// SHACL 1.0 §4.4.3: `sh:flags` says how `sh:pattern` is read. Where the flags are no string, that is
+/// the one problem: "(" is a valid pattern under the flag `q`. What isn't a string is told of each.
+#[test]
+fn a_pattern_is_not_judged_without_its_flags() {
+    let tagged = "sh:flags isn't an xsd:string literal";
+    for (pattern, flags, expected) in [
+        ("\"(\"", "\"q\"", vec![]),
+        ("\"(\"", "\"q\"@en", vec![tagged]),
+        (
+            "\"(\"@en",
+            "\"q\"@en",
+            vec![tagged, "sh:pattern isn't an xsd:string literal"],
+        ),
+    ] {
+        let shape = format!("ex:S sh:targetNode ex:a ; sh:pattern {pattern} ; sh:flags {flags} .");
+        let engine = engine("ex:a ex:p ex:b .", &shape);
+        let snapshot = engine.snapshot();
+        let errors = compile(&snapshot, shapes_selection(&snapshot))
+            .err()
+            .unwrap_or_default();
+        let told = Vec::from_iter(errors.iter().map(|error| error.message.as_str()));
+        assert_eq!(told, expected, "{shape}");
     }
 }
 
@@ -170,6 +212,11 @@ fn a_problem_in_a_shape_without_an_iri_says_where_it_stands() {
 fn sh_pattern_matches_under_its_flags() {
     for (value, flags, conforms) in [
         ("ABCXYZ", "; sh:flags \"i\"", true),
+        (
+            "ABCXYZ",
+            "; sh:flags \"i\"^^<http://www.w3.org/2001/XMLSchema#string>",
+            true,
+        ),
         ("ABCXY", "; sh:flags \"i\"", false),
         ("ABCXYZ", "", false),
         ("ABCxyz", "", true),
@@ -589,6 +636,248 @@ fn path_is_substituted_only_as_a_predicate() {
     }
 }
 
+/// What makes the shapes graph of `shapes` ill-formed; nothing if it compiles.
+fn problems(shapes: &str) -> Vec<String> {
+    let engine = engine("ex:a ex:p ex:b .", shapes);
+    let snapshot = engine.snapshot();
+    let errors = compile(&snapshot, shapes_selection(&snapshot)).err();
+    let errors = errors.into_iter().flatten();
+    errors.map(|error| error.message).collect()
+}
+
+/// `MINUS`, `VALUES`, `SERVICE` and `AS` of a pre-bound variable make a query ill-formed
+/// wherever they stand (SHACL Appendix A): here in an `EXISTS`, in each place that takes an
+/// expression and under the patterns that hold others. So does a subquery of a subquery there
+/// that leaves out `$this`. The same places take an `EXISTS` without them, whose outermost
+/// subqueries project `$this` or, unlike SHACL 1.0, not.
+#[test]
+fn forbidden_forms_are_ill_formed_in_every_place_of_a_query() {
+    let places = [
+        "SELECT $this { $this ex:p ?o FILTER(EXPR) }",
+        "SELECT $this { $this ex:p ?o BIND(EXPR AS ?b) }",
+        "SELECT $this { $this ex:p ?o OPTIONAL { ?o ex:p ?z FILTER(EXPR) } }",
+        "SELECT $this (EXPR AS ?b) { $this ex:p ?o }",
+        "SELECT $this { $this ex:p ?o } GROUP BY $this (EXPR AS ?b)",
+        "SELECT $this { $this ex:p ?o } GROUP BY $this HAVING(EXPR)",
+        "SELECT $this { $this ex:p ?o } GROUP BY $this HAVING(MAX(EXPR))",
+        "SELECT $this (MAX(EXPR) AS ?b) { $this ex:p ?o } GROUP BY $this",
+        "SELECT $this { $this ex:p ?o } ORDER BY (EXPR)",
+        "SELECT $this { $this ex:p ?o } ORDER BY ?o DESC(EXPR)",
+        "SELECT $this { { SELECT $this { $this ex:p ?o } ORDER BY (EXPR) } }",
+        "SELECT $this { $this ex:p ?o FILTER((EXPR) IN (true)) }",
+        "SELECT $this { $this ex:p ?o FILTER(true IN (false, EXPR)) }",
+        "SELECT $this { $this ex:p ?o FILTER(STR(EXPR) = \"true\") }",
+        "SELECT $this { $this ex:p ?o FILTER(IF(true, EXPR, false)) }",
+        "SELECT $this { $this ex:p ?o FILTER(COALESCE(?z, EXPR)) }",
+        "SELECT $this { $this ex:p ?o FILTER(false || !(EXPR)) }",
+        "SELECT $this { $this ex:p ?o FILTER NOT EXISTS { $this ex:p ?z FILTER(EXPR) } }",
+        "SELECT $this { { $this ex:p ?o } UNION { $this ex:p ?o FILTER(EXPR) } }",
+        "SELECT $this { GRAPH ?g { $this ex:p ?o FILTER(EXPR) } }",
+        "SELECT $this { $this ex:p ?o LATERAL { ?o ex:p ?z FILTER(EXPR) } }",
+    ];
+    let forms = [
+        ("$this ex:p ?x MINUS { ?x ex:p ?y }", Some("uses MINUS")),
+        ("VALUES ?x { 1 }", Some("uses VALUES")),
+        ("SERVICE ex:s { ?x ex:p ?y }", Some("uses SERVICE")),
+        (
+            "BIND(1 AS $this)",
+            Some("binds the pre-bound variable ?this"),
+        ),
+        ("$this ex:p ?x", None),
+        ("{ SELECT $this { $this ex:p ?y } }", None),
+        ("{ SELECT ?x { $this ex:p ?x } }", None),
+        (
+            "{ SELECT ?x { { SELECT ?x { $this ex:p ?x } } } }",
+            Some("project ?this "),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for place in places {
+        for (form, problem) in forms {
+            let query = place.replace("EXPR", &format!("EXISTS {{ {form} }}"));
+            let found = problems(&format!(
+                "ex:S sh:targetNode ex:a ; sh:sparql [ sh:select
+                   '''PREFIX ex: <http://example.com/> {query}''' ] ."
+            ));
+            let right = match problem {
+                Some(problem) => found.iter().any(|message| message.contains(problem)),
+                None => found.is_empty(),
+            };
+            if !right {
+                wrong.push(format!("{query}\n  expected {problem:?}, found {found:?}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// Every subquery of an `ASK` validator projects `$this`, `$value` and the component's
+/// parameters (SHACL Appendix A), its first and one that is all of its pattern included, but
+/// for the outermost in an `EXISTS`; the `ASK` itself projects nothing and needn't name them.
+#[test]
+fn an_ask_validators_subqueries_project_what_is_pre_bound() {
+    for (query, problem) in [
+        ("ASK { $this ex:p $value }", None),
+        ("ASK { FILTER($value = $p1) }", None),
+        (
+            "ASK { { SELECT $this $p1 $value { $this ex:p $value } } }",
+            None,
+        ),
+        ("ASK { { SELECT ?x { ?x ex:p ?y } } }", Some("?this")),
+        ("ASK { SELECT ?x { ?x ex:p ?y } }", Some("?this")),
+        (
+            "ASK { { SELECT $this $value { $this ex:p $value } } }",
+            Some("?p1"),
+        ),
+        (
+            "ASK { { SELECT $this $p1 { $this ex:p ?y } } }",
+            Some("?value"),
+        ),
+        (
+            "ASK { $this ex:p ?o LATERAL { SELECT ?x { ?o ex:p ?x } } }",
+            Some("?this"),
+        ),
+        (
+            "ASK { FILTER EXISTS { SELECT ?y { $this ex:p ?y } } }",
+            None,
+        ),
+        (
+            "ASK { FILTER EXISTS { SELECT ?y { { SELECT ?y { $this ex:p ?y } } } } }",
+            Some("?this"),
+        ),
+    ] {
+        let found = problems(&format!(
+            "ex:C a sh:ConstraintComponent ; sh:parameter [ sh:path ex:p1 ] ;
+               sh:validator [ a sh:SPARQLAskValidator ; sh:ask
+                 '''PREFIX ex: <http://example.com/> {query}''' ] .
+             ex:S a sh:NodeShape ; sh:targetNode ex:a ; ex:p1 1 ."
+        ));
+        let right = match problem {
+            Some(missing) => {
+                matches!(&found[..], [one] if one.contains(&format!("project {missing} ")))
+            }
+            None => found.is_empty(),
+        };
+        assert!(right, "{query}: {found:?}");
+    }
+}
+
+/// A subquery of a `SELECT` constraint's own pattern projects `$this` (SHACL Appendix A),
+/// under whatever pattern it stands.
+#[test]
+fn a_subquery_of_the_querys_own_pattern_projects_this() {
+    for place in [
+        "{ SUBQUERY }",
+        "$this ex:p ?o OPTIONAL { SUBQUERY }",
+        "{ $this ex:p ?o } UNION { SUBQUERY }",
+        "GRAPH ?g { SUBQUERY }",
+        "$this ex:p ?o LATERAL { SUBQUERY }",
+        "$this ex:p ?o LATERAL { OPTIONAL { SUBQUERY } }",
+        "{ SELECT $this { { SUBQUERY } } }",
+    ] {
+        for (subquery, problem) in [
+            ("SELECT $this ?x { $this ex:p ?x }", None),
+            ("SELECT ?x { $this ex:p ?x }", Some("?this")),
+        ] {
+            let query = place.replace("SUBQUERY", subquery);
+            let found = problems(&format!(
+                "ex:S sh:targetNode ex:a ; sh:sparql [ sh:select
+                   '''PREFIX ex: <http://example.com/> SELECT $this {{ {query} }}''' ] ."
+            ));
+            let right = match problem {
+                Some(missing) => {
+                    matches!(&found[..], [one] if one.contains(&format!("project {missing} ")))
+                }
+                None => found.is_empty(),
+            };
+            assert!(right, "{query}: {found:?}");
+        }
+    }
+}
+
+/// In an `EXISTS`, a subquery below another projects `$this`, whether that one does or not;
+/// the outermost ones needn't, side by side, nor those of an `EXISTS` inside, which starts anew.
+#[test]
+fn a_subquery_below_another_in_an_exists_projects_this() {
+    for (exists, problem) in [
+        ("SELECT ?x { $this ex:p ?x }", None),
+        ("{ SELECT ?x { $this ex:p ?x } } { SELECT ?y { $this ex:p ?y } }", None),
+        ("{ SELECT ?x { $this ex:p ?x } } UNION { SELECT ?y { $this ex:p ?y } }", None),
+        ("SELECT ?x { { SELECT $this ?x { $this ex:p ?x } } }", None),
+        ("SELECT ?x { $this ex:p ?x FILTER EXISTS { SELECT ?y { $this ex:p ?y } } }", None),
+        ("SELECT ?x { { SELECT ?x { $this ex:p ?x } } }", Some("?this")),
+        ("SELECT $this ?x { { SELECT ?x { $this ex:p ?x } } }", Some("?this")),
+        ("SELECT ?x { { SELECT ?x { ?s ex:p ?x FILTER(?s = $this) } } }", Some("?this")),
+        ("SELECT ?x { ?x ex:p ?z LATERAL { SELECT ?y { $this ex:p ?y } } }", Some("?this")),
+        ("SELECT ?x { ?x ex:p ?z FILTER EXISTS { SELECT ?y { { SELECT ?y { $this ex:p ?y } } } } }", Some("?this")),
+        ("SELECT ?value { { SELECT DISTINCT ?value ?score { $this ex:item ?value . ?value ex:score ?score }
+            ORDER BY DESC(?score) LIMIT 2 } } GROUP BY ?value HAVING(COUNT(?score) = 2 && MIN(?score) >= 5)", Some("?this")),
+    ] {
+        let found = problems(&format!(
+            "ex:S sh:targetNode ex:a ; sh:sparql [ sh:select '''PREFIX ex: <http://example.com/>
+               SELECT $this ?value {{ $this ex:item ?value FILTER NOT EXISTS {{ {exists} }} }}''' ] ."
+        ));
+        let right = match problem {
+            Some(missing) => matches!(&found[..], [one] if one.contains(&format!("project {missing} "))),
+            None => found.is_empty(),
+        };
+        assert!(right, "{exists}: {found:?}");
+    }
+}
+
+/// A refused query's message says where the standard restricts it.
+#[test]
+fn a_refused_query_cites_the_restrictions() {
+    let shapes =
+        "ex:S sh:targetNode ex:a ; sh:sparql [ sh:select 'SELECT $this { VALUES ?x { 1 } }' ] .";
+    let expected = "a SPARQL query uses VALUES (SHACL Appendix A)";
+    assert_eq!(problems(shapes), [expected]);
+}
+
+/// The value of `$this` is put into a subquery of an `EXISTS` that doesn't project it too: of
+/// ex:a, which has an ex:p, and ex:c, which has none, exactly ex:c is reported. Were `$this` a
+/// variable of the subquery's own, ex:a's ex:p would answer for ex:c too.
+#[test]
+fn this_is_put_into_a_subquery_of_an_exists_that_does_not_project_it() {
+    for pattern in [
+        "FILTER NOT EXISTS { SELECT ?x { $this ex:p ?x } }",
+        "FILTER NOT EXISTS { { SELECT ?x { $this ex:p ?x } LIMIT 1 } }",
+        "FILTER NOT EXISTS { SELECT ?x { ?s ex:p ?x FILTER(?s = $this) } }",
+        "FILTER NOT EXISTS { { SELECT ?x { $this ex:p ?x } } { SELECT ?y { $this ex:p ?y } } }",
+        "FILTER NOT EXISTS { SELECT ?x { { SELECT $this ?x { $this ex:p ?x } } } }",
+        "FILTER NOT EXISTS { SELECT ?x { ?s ex:p ?x FILTER EXISTS { SELECT ?y { $this ex:p ?y } } } }",
+        "FILTER NOT EXISTS { { SELECT (COUNT(?x) AS ?n) { $this ex:p ?x } HAVING(COUNT(?x) > 0) } }",
+        "FILTER NOT EXISTS { ?s ex:p ?o FILTER EXISTS { SELECT ?x { $this ex:p ?x } } }",
+        "$this ex:q ?value FILTER NOT EXISTS { SELECT ?x { $this ex:p ?x } }",
+    ] {
+        let engine = engine(
+            "ex:a ex:p ex:b ; ex:q 1 . ex:c ex:q 1 .",
+            &format!(
+                "ex:S sh:targetNode ex:a , ex:c ; sh:sparql [ sh:select
+                   '''PREFIX ex: <http://example.com/> SELECT $this {{ {pattern} }}''' ] ."
+            ),
+        );
+        let snapshot = engine.snapshot();
+        let report = validate(&snapshot, &compiled(&snapshot), DEFAULT);
+        assert!(
+            report.failures.is_empty(),
+            "{pattern}: {:?}",
+            report.failures
+        );
+        let nodes: Vec<String> = report
+            .results
+            .iter()
+            .map(|result| result.focus_node.to_string())
+            .collect();
+        assert_eq!(nodes, [ex("c")], "{pattern}");
+    }
+}
+
 /// SHACL-SPARQL reads the statements Core reads: a shapes graph left out of the data is
 /// left out of the queries' default graph too, so the two agree on a data-like statement in
 /// it, and `GRAPH $shapesGraph` still reads the shapes (RSH-06).
@@ -659,7 +948,7 @@ fn a_constraints_dataset_is_the_selection_whatever_its_form() {
 
 /// Pre-binding puts `$currentShape` and `$shapesGraph` in throughout the query (SHACL
 /// Appendix A: every basic graph pattern is joined with the pre-bound values), subqueries
-/// included, though a subquery needn't project them (§5.6.2): unprojected, they are still
+/// included, though a subquery needn't project them: unprojected, they are still
 /// bound inside it (research round 12).
 #[test]
 fn current_shape_and_shapes_graph_are_bound_in_subqueries() {
@@ -1622,7 +1911,7 @@ fn a_stored_triple_term_is_the_same_value_bound_or_not() {
     );
 }
 
-/// Spec: SHACL §5.6.2 pre-binds a targetObjectsOf triple focus as $this; an inner
+/// Spec: SHACL Appendix A pre-binds a targetObjectsOf triple focus as $this; an inner
 /// BIND copies it, preserving the blank subject's stored identity (D16-067).
 #[test]
 fn triple_focus_is_copied_by_inner_bind() {
