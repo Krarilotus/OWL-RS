@@ -106,6 +106,31 @@ fn ill_formed_shapes_are_errors_that_name_the_shape() {
     }
 }
 
+/// SHACL 1.0 §4.4.3: `sh:flags` says how `sh:pattern` is read. Where the flags are no string, that is
+/// the one problem: "(" is a valid pattern under the flag `q`. What isn't a string is told of each.
+#[test]
+fn a_pattern_is_not_judged_without_its_flags() {
+    let tagged = "sh:flags isn't an xsd:string literal";
+    for (pattern, flags, expected) in [
+        ("\"(\"", "\"q\"", vec![]),
+        ("\"(\"", "\"q\"@en", vec![tagged]),
+        (
+            "\"(\"@en",
+            "\"q\"@en",
+            vec![tagged, "sh:pattern isn't an xsd:string literal"],
+        ),
+    ] {
+        let shape = format!("ex:S sh:targetNode ex:a ; sh:pattern {pattern} ; sh:flags {flags} .");
+        let engine = engine("ex:a ex:p ex:b .", &shape);
+        let snapshot = engine.snapshot();
+        let errors = compile(&snapshot, shapes_selection(&snapshot))
+            .err()
+            .unwrap_or_default();
+        let told = Vec::from_iter(errors.iter().map(|error| error.message.as_str()));
+        assert_eq!(told, expected, "{shape}");
+    }
+}
+
 /// Spec ([`nrese_shacl::ShapeError`]): a problem in a shape without an IRI says where the shape stands: its
 /// path, if that is a property, and the nearest shape above it that has an IRI, whatever stands between.
 #[test]
