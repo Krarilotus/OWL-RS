@@ -79,6 +79,7 @@ struct Asked<'a> {
     /// The declarations, in every part: they carry no logical content.
     declared: Vec<Triple>,
     others: BTreeSet<Triple>,
+    /// The judge's own individuals: none after a load, which interns none.
     fresh: Vec<u64>,
     /// The parts asked of.
     tests: usize,
@@ -90,10 +91,11 @@ const PARTS_AT_MOST: usize = 4_000;
 impl<'a> Asked<'a> {
     fn of(store: &'a StoreService, s: &str, c: &str) -> Self {
         let snapshot = store.engine().snapshot();
-        let id = |iri: &str| {
+        let held = |iri: &str| {
             let term = snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
-            term.unwrap_or_else(|| panic!("{iri} is held")).raw()
+            term.map(TermId::raw)
         };
+        let id = |iri: &str| held(iri).unwrap_or_else(|| panic!("{iri} is held"));
         let own = |name: &str| id(&name.replacen(':', EX, 1));
         let rdf_type = id(RDF_TYPE);
         let kinds = ["Class", "ObjectProperty", "DatatypeProperty", "Restriction"];
@@ -110,7 +112,7 @@ impl<'a> Asked<'a> {
             membership: [own(s), rdf_type, own(c)],
             declared,
             others: others.into_iter().collect(),
-            fresh: (0..FRESH).map(|i| id(&fresh_iri(i))).collect(),
+            fresh: (0..FRESH).filter_map(|i| held(&fresh_iri(i))).collect(),
             tests: 0,
             snapshot,
         }
