@@ -305,15 +305,13 @@ mod tests {
         for (noted, state, revision) in rows {
             let dir = tempfile::tempdir().unwrap();
             let store = crate::StoreService::new(crate::StoreConfig::on_disk(dir.path())).unwrap();
-            let ticket = MutationTicket::new();
+            let (ticket, receipt) = (&MutationTicket::new(), store.published_receipt());
             assert!(ticket.begin_commit());
             let mut tx = store.engine().transaction();
             tx.insert(statement().as_ref());
             tx.note_commit(Box::new(move |_| noted()));
             let report = super::MutationCommitReport::Applied { revision: 0 };
-            let done = super::publishing(&ticket, report, tx, store.published_receipt(), |tx| {
-                tx.commit()
-            });
+            let done = super::publishing(ticket, report, tx, receipt, |tx| tx.commit());
             assert_eq!(done.is_ok(), revision.is_some());
             assert_eq!(ticket.end_pending(), state);
             assert_eq!(ticket.write_effect().revision(), revision);
