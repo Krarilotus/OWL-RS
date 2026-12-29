@@ -5,10 +5,11 @@ use std::sync::{Arc, OnceLock};
 
 use memchr::memmem::Finder;
 use nrese_exec::{Budget, Reservation};
+use nrese_xsd::owl::xpath::Flags;
 use regex_automata::{Anchored, Input, meta};
 use regex_syntax::hir::{Class, ClassUnicode, Hir, HirKind, Literal, Look, Repetition};
 
-use super::build;
+use super::{build, read};
 
 /// About as many searches as save the time that building a pattern without its run takes.
 pub(super) const WORTH_IT: u32 = 1 << 12;
@@ -127,8 +128,9 @@ impl Start {
 /// charged as long as that lives. Until then, and where there is no room, the whole pattern tells.
 #[derive(Debug)]
 pub(super) struct Shortened {
-    /// The whole pattern as it was built, its flags written in it, and what it holds.
+    /// The whole pattern as it was written, and what it holds.
     written: String,
+    flags: Flags,
     program: usize,
     /// For what a search can do without: a refusal isn't the request's.
     beside: Arc<Budget>,
@@ -140,9 +142,10 @@ impl Shortened {
     /// The longest pattern, in bytes, that is worth it.
     pub(super) const MOST: usize = 1 << 8;
 
-    pub(super) fn new(written: String, program: usize, beside: Arc<Budget>) -> Self {
+    pub(super) fn new(written: &str, flags: Flags, program: usize, beside: Arc<Budget>) -> Self {
         Self {
-            written,
+            written: written.to_owned(),
+            flags,
             program,
             beside,
             asked: AtomicU32::new(0),
@@ -197,7 +200,9 @@ impl Shortened {
 
     /// All of the pattern but its first part; it takes no more than the whole.
     fn without_run(&self) -> Option<meta::Regex> {
-        let hir = regex_syntax::parse(&self.written).ok()?;
+        // What it takes was looked at for the whole.
+        let read = read::read(&self.written, self.flags, 0, &mut |_| Ok(()), &|| false);
+        let hir = read.ok()?.hir;
         let mut parts = Vec::new();
         parts_of(&hir, &mut parts);
         let rest = Hir::concat(parts.into_iter().skip(1).cloned().collect());

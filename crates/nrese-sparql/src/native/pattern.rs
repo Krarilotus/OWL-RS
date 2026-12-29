@@ -8,6 +8,9 @@
 mod build;
 mod fixed;
 #[cfg(test)]
+mod language_tests;
+mod read;
+#[cfg(test)]
 mod tests;
 
 use std::hash::{Hash, RandomState};
@@ -18,6 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use hashbrown::{Equivalent, HashMap};
 use memchr::memmem::Finder;
 use nrese_exec::{Budget, BudgetExceeded, Reservation};
+use nrese_xsd::owl::xpath::Flags;
 use regex_automata::util::{iter::Searcher, pool::Pool};
 use regex_automata::{Input, meta};
 use regex_syntax::hir::HirKind;
@@ -30,8 +34,8 @@ use crate::{CancellationToken, Resources};
 pub struct PatternLimits {
     /// The bytes of its text.
     pub text: usize,
-    /// The steps that expanding and joining its character classes and alternatives takes, by an estimate
-    /// that is rather too high (`budgets.pattern_work` in the configuration reference).
+    /// The steps that working out its character classes and alternatives takes
+    /// (`budgets.pattern_work` in the configuration reference).
     pub work: usize,
 }
 
@@ -74,6 +78,8 @@ pub enum PatternLimit {
 pub enum PatternError {
     #[error("isn't a valid regular expression")]
     Invalid,
+    #[error("is a regular expression with {0}, which this engine doesn't support")]
+    Construct(&'static str),
     #[error(transparent)]
     Limit(PatternLimit),
     #[error(transparent)]
@@ -211,8 +217,8 @@ impl Pattern {
 
 /// A pattern as a request writes it: its text, its flags, and whether its groups are asked for.
 type Written = (String, String, bool);
-/// What a request has of it: the pattern, or that it is invalid, charged for its text.
-type Known = Result<Arc<Pattern>, Reservation>;
+/// What a request has of it: the pattern, or what is wrong with it, charged for its text.
+type Known = Result<Arc<Pattern>, (PatternError, Reservation)>;
 
 /// [`Written`], borrowed: a row looks its pattern up without a copy of it.
 #[derive(Hash)]
@@ -303,9 +309,10 @@ impl Patterns {
                     .get_or_init(|| self.budget.unrecorded_beside().map(Arc::new))
             })
             .and_then(Option::as_ref)
-            .map(|beside| {
+            .zip(read::flags(flags))
+            .map(|(beside, flags)| {
                 let program = pattern.regex.memory_usage().min(build::PROGRAM);
-                fixed::Shortened::new(written(text, flags), program, Arc::clone(beside))
+                fixed::Shortened::new(text, flags, program, Arc::clone(beside))
             });
         Ok(Matcher {
             regex: pattern.regex.clone(),
@@ -342,19 +349,13 @@ impl Patterns {
         }
         let asked = Asked(text, flags, capture);
         if let Some(known) = known.get(&asked) {
-            let pattern = known.as_ref().map_err(|_| PatternError::Invalid)?;
+            let pattern = known.as_ref().map_err(|(error, _)| error.clone())?;
             self.keep_tables(pattern, sharing);
             return Ok(Arc::clone(pattern));
         }
-        if flags.contains(|flag: char| !"ismxq".contains(flag)) {
-            return Err(PatternError::Invalid);
-        }
-        // As it is built: each flag that applies as `(?i)` in front, and escaped under q.
-        let literal = flags.contains('q');
-        let escaped = |&c: &char| literal && regex_syntax::is_meta_character(c);
-        let built = text.len() + 4 * applied(flags).count() + text.chars().filter(escaped).count();
+        let read_with = read::flags(flags).ok_or(PatternError::Invalid)?;
         let most = self.limits.text;
-        if most > 0 && built.max(flags.len()) > most {
+        if most > 0 && text.len().max(flags.len()) > most {
             return Err(PatternError::Limit(PatternLimit::Text(most)));
         }
         // Those nobody uses leave half of the memory to a sort that comes after them, if they are of like
@@ -365,12 +366,12 @@ impl Patterns {
         }
         // Its key, its fixed text and its place in the map, which grows to twice its size.
         let kept = 2 * (text.len() + flags.len()) + 4 * size_of::<(Written, Known)>();
-        let ceiling = |program| build::ceiling(built, program) + 2 * built + kept;
+        let ceiling = |program| build::ceiling(text.len(), program) + kept;
         // A short text is built small first, so that others find room beside it, unless there is plenty:
         // few need more, and one that does is then built twice.
         let mut reserved = Reservation::new(Arc::clone(&self.budget));
         let most = ceiling(build::PROGRAM);
-        let large = built > build::SHORT
+        let large = text.len() > build::SHORT
             || self.budget.remaining() / 16 >= most && reserved.charge(most).is_ok();
         let mut program = if large { build::PROGRAM } else { build::SMALL };
         let mut forget = || forget_unused(&mut known);
@@ -387,7 +388,7 @@ impl Patterns {
                 held.resize(bytes).map_err(PatternError::Memory)
             };
             room(&mut held, ceiling(program))?;
-            match self.compile(&asked, program, held, kept, &mut room) {
+            match self.compile(&asked, read_with, program, held, kept, &mut room) {
                 Err((PatternError::Limit(PatternLimit::Program), _))
                     if program < build::PROGRAM =>
                 {
@@ -404,10 +405,10 @@ impl Patterns {
                 known.insert(written(), Ok(Arc::clone(&pattern)));
                 Ok(pattern)
             }
-            Err((PatternError::Invalid, mut held)) => {
+            Err((error @ (PatternError::Invalid | PatternError::Construct(_)), mut held)) => {
                 held.resize(kept).map_err(PatternError::Memory)?;
-                known.insert(written(), Err(held));
-                Err(PatternError::Invalid)
+                known.insert(written(), Err((error.clone(), held)));
+                Err(error)
             }
             Err((error, _)) => Err(error),
         }
@@ -427,22 +428,21 @@ impl Patterns {
     /// then holds what it takes and `beside`.
     fn compile(
         &self,
-        &Asked(text, flags, capture): &Asked<'_>,
+        &Asked(text, _, capture): &Asked<'_>,
+        flags: Flags,
         program: usize,
         mut held: Reservation,
         beside: usize,
         room: &mut dyn FnMut(&mut Reservation, usize) -> Result<(), PatternError>,
     ) -> Result<Pattern, (PatternError, Reservation)> {
-        let written = written(text, flags);
         let mut more = |bytes| {
             let bytes = held.bytes() + bytes;
             room(&mut held, bytes)
         };
         let work = self.limits.work;
-        let built = build::build(&written, capture, program, work, &mut more, &|| {
-            self.stopped()
-        });
-        let build::Built { regex, hir } = match built {
+        let stopped = || self.stopped();
+        let built = build::build(text, flags, capture, program, work, &mut more, &stopped);
+        let build::Built { regex, hir, groups } = match built {
             Ok(built) => built,
             Err(error) => return Err((error, held)),
         };
@@ -454,8 +454,6 @@ impl Patterns {
             Some(Literal::Fixed(fixed)) => fixed.bytes(),
             _ => 0,
         };
-        let groups = hir.properties().explicit_captures_len();
-        drop(written);
         // The slowest search has a row for each state with a place for each group's two ends, twice.
         // They are counted where they may be many: a state takes 24 bytes of the program at least.
         let program = regex.memory_usage();
@@ -482,25 +480,6 @@ impl Patterns {
             _held: held,
         })
     }
-}
-
-/// The pattern as it is built: each flag that applies as `(?i)` in front, and escaped under q.
-fn written(text: &str, flags: &str) -> String {
-    let mut written = String::new();
-    for flag in applied(flags) {
-        written.extend(["(?", flag.encode_utf8(&mut [0; 4]), ")"]);
-    }
-    match flags.contains('q') {
-        true => regex_syntax::escape_into(text, &mut written),
-        false => written.push_str(text),
-    }
-    written
-}
-
-/// The flags of `flags` that a pattern is built with, each once: under q only i applies.
-fn applied(flags: &str) -> impl Iterator<Item = char> {
-    let known = if flags.contains('q') { "i" } else { "ismx" };
-    known.chars().filter(move |&flag| flags.contains(flag))
 }
 
 /// What a pattern holds beside what the library reports: its settings, and the heads of its pool.

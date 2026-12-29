@@ -2,7 +2,7 @@
 //! regular expressions, on the text of strings and IRIs) and `rdf:langRange` (RFC 4647
 //! extended filtering, on language tags).
 //!
-//! - [`syntax`]: the expressions, parsed.
+//! - [`syntax`]: the expressions, parsed; [`tree`]: what is kept of them here.
 //! - [`chars`]: sets of characters, with XML's and Unicode's classes.
 //! - [`dfa`]: minimal automata, combined, counted and enumerated.
 //!
@@ -14,6 +14,7 @@ mod blocks;
 mod chars;
 mod dfa;
 mod syntax;
+mod tree;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -21,8 +22,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub use chars::CharSet;
 pub(crate) use chars::{NAME_MORE, NAME_START, in_table};
 pub(crate) use dfa::Dfa;
-use syntax::Ast;
 pub use syntax::{Build, Flags, Look, PatternError, Refused, read};
+use tree::Ast;
 
 use super::text::REGIONS;
 

@@ -522,7 +522,6 @@ fn scattered(characters: usize, item: &str, times: usize) -> String {
 fn each_limit_refuses_by_its_name() {
     let (_, patterns) = patterns(1 << 30);
     let refused = |text: &str, flags: &str| patterns.get(text, flags, false).unwrap_err();
-    let nested = |inner: &str| format!("{}{inner}{}", "(?:".repeat(60), "|c)".repeat(60));
     for (text, flags, limit) in [
         (
             "a".repeat(PatternLimits::DEFAULT.text + 1),
@@ -535,41 +534,6 @@ fn each_limit_refuses_by_its_name() {
             PatternLimit::Nesting,
         ),
         (r"\W".repeat(2000), "", PatternLimit::Work),
-        (r"\p{Any}".repeat(200), "i", PatternLimit::Work),
-        ("[[:^digit:]0&&0]".repeat(256), "i", PatternLimit::Work),
-        (scattered(16_000, r"\s", 4_500), "", PatternLimit::Work),
-        (scattered(16_000, "[a]", 4_500), "", PatternLimit::Work),
-        (
-            scattered(16_000, r"\p{age=16.0}", 300),
-            "",
-            PatternLimit::Work,
-        ),
-        (
-            scattered(16_000, "", 0) + &r"|\s".repeat(4_500),
-            "",
-            PatternLimit::Work,
-        ),
-        (
-            scattered(16_000, "", 0) + &"|(?:b|a)".repeat(4_500),
-            "",
-            PatternLimit::Work,
-        ),
-        (
-            scattered(16_000, "", 0) + &"|a".repeat(4_500),
-            "i",
-            PatternLimit::Work,
-        ),
-        // What all begin with is taken off, and inner alternatives are joined again in each around them.
-        (
-            format!("a{}{}", scattered(16_000, "", 0), r"|a\s".repeat(4_500)),
-            "",
-            PatternLimit::Work,
-        ),
-        (
-            nested(&(scattered(16_000, "", 0) + &r"|\s".repeat(100) + "|ab")),
-            "",
-            PatternLimit::Work,
-        ),
         (r"\w{1,30}".to_owned(), "", PatternLimit::Program),
     ] {
         let error = refused(&text, flags);
@@ -589,7 +553,6 @@ fn each_limit_has_its_setting_and_zero_is_none() {
     // The library joins alternatives that are all classes to one.
     let classes = r"\W|".repeat(1_600) + "[ab]";
     let PatternLimits { text, work } = PatternLimits::DEFAULT;
-    // As it is built, `(?x)` is in front.
     let long = "-".to_owned() + &" ".repeat(text);
     // Little work, but more than a lower limit.
     let small = "-".to_owned() + &"[ab]?".repeat(40);
@@ -621,24 +584,9 @@ fn each_limit_has_its_setting_and_zero_is_none() {
     }
 }
 
-/// Spec (`docs/limits.md`): classes are estimated, rather too high: one ASCII digit, written as
-/// 6,000 classes in 180 brackets, is refused under the flag `i`, as a limit of the engine and no
-/// error in the expression.
-#[test]
-fn one_class_repeated_in_many_brackets_is_refused_as_a_limit() {
-    let (_, patterns) = patterns(1 << 30);
-    let (open, close) = ("[".repeat(180), "]".repeat(180));
-    let text = format!("(?-u){open}{}{close}", r"\d".repeat(6000));
-    let plain = patterns.get(&text, "", false);
-    assert!(plain.is_ok_and(|p| p.is_match("7") && !p.is_match("a")));
-    let refused = patterns.get(&text, "i", false).unwrap_err();
-    assert!(matches!(refused, PatternError::Limit(PatternLimit::Work)));
-    assert!(refused.to_string().contains("(budgets.pattern_work, "));
-}
-
 /// Spec: a list of dates or fields is no list of large classes under the flag `i` either: a digit,
 /// a space or a word character has no other case to look up. A flag counts where it holds: not
-/// after its group, nor once it is switched off, and without `u` a class is of ASCII.
+/// after its group, nor once it is switched off.
 #[test]
 fn a_long_list_of_dates_is_accepted_whatever_the_case() {
     let (_, patterns) = patterns(1 << 30);
@@ -647,8 +595,6 @@ fn a_long_list_of_dates_is_accepted_whatever_the_case() {
     let dates = Vec::from_iter(dates).join("|");
     let fields = r"\S\s".repeat(80);
     let bracketed = r"[\d.][\s,]".repeat(80);
-    let ascii = format!(r"(?-u){}(?u)\w", r"\w".repeat(165));
-    let ascii_bracketed = format!("(?-u){}", r"[\w]".repeat(35));
     let grouped = format!("(?i:a){}", r"[\S]".repeat(44));
     let switched_off = format!("(?i)a(?-i){}", r"[\S]".repeat(44));
     let after = format!("A{}", "x".repeat(44));
@@ -656,8 +602,6 @@ fn a_long_list_of_dates_is_accepted_whatever_the_case() {
         (&dates, "i", "D7 2026-12-23".to_owned()),
         (&fields, "i", "é ".repeat(80)),
         (&bracketed, "i", "1,".repeat(80)),
-        (&ascii, "", format!("{}é", "a".repeat(165))),
-        (&ascii_bracketed, "i", "a".repeat(35)),
         (&grouped, "", after.clone()),
         (&switched_off, "", after),
     ] {
@@ -672,15 +616,11 @@ fn a_long_list_of_dates_is_accepted_whatever_the_case() {
 #[test]
 fn many_small_classes_are_no_large_ones() {
     let (_, patterns) = patterns(1 << 30);
-    let fields =
-        |value: &str| Vec::from_iter((1..=48).map(|i| format!("f{i:02}={value}"))).join(",");
     for (text, yes) in [
-        (format!("(?-u)^{}$", fields(r"[\w-]+")), fields("a")),
         (vec!["[0-9]"; 4097].join("|"), "7".to_owned()),
         (vec!["[a-z]"; 4097].join("|"), "K".to_owned()),
         (vec!["[!-~]"; 1000].join("|"), "7".to_owned()),
         (vec!["[a-cx-z0-9_-]"; 3200].join("|"), "7".to_owned()),
-        ("[0&&0]".repeat(61), "0".repeat(61)),
     ] {
         let mut library = regex::RegexBuilder::new(&text);
         library.case_insensitive(true).size_limit(build::PROGRAM);
@@ -791,7 +731,7 @@ fn seeded_a_matcher_answers_as_the_library() {
         r"(?:\s+?)??",
         "(?:b{2})?",
         "(?:(?:ab)+)*?",
-        r"(?-u:\w)+",
+        "[a-z]+",
     ];
     let letters = ["a", "b", "c", "ab", "ca", "bc", "é", " ", "x", "abc"];
     let (mut with, mut missing, mut matched) = (0, 0, 0);
@@ -866,14 +806,10 @@ fn a_shortened_pattern_answers_as_the_whole_one() {
         (r"\w+ing\s[a-z]+", "", "xing 7 ing a xing b", true),
         (r"\w+ing\s[a-z]+", "", "xing 7 ing a xing 7", false),
         (r"\w*ing\s[a-z]+", "", "ing 7 ing a", true),
-        (r"\w+ing(?R:$)\s", "m", "xing\r\n", true),
-        (r"\w+ing[a&&b]", "", "xinga", false),
         (r"\w+ing(?:\s+?)??x", "", "singx", true),
         (r"\w+ing(?:\d{2})??x", "", "singx", true),
         (r"\w+ing(?:\s+?){0,1}?x", "", "singx", true),
-        (r"(?-U)\w+ing(?:\s+)?x", "", "singx", true),
-        (r"(?U)\w+ing\s+x", "", "sing  x", true),
-        (r"(?-u:\w)+ing\s", "", "éing ", false),
+        (r"[a-z]+ing\s", "", "éing ", false),
     ] {
         let library = library(pattern, flags);
         assert_eq!(library.is_match(text), expected, "{pattern} on {text:?}");
@@ -901,13 +837,13 @@ fn a_pattern_is_shortened_once_it_is_worth_it() {
     assert_eq!(tells("a painting 7"), Some(false));
     assert_eq!(tells("a painting 7, ing a"), None);
     assert!(!ours.is_match("a painting 7, ing a"));
-    // A flag given many times is written once, and what is kept stays short.
+    // However often a flag is given, what is kept stays short.
     let flagged = patterns
         .matcher(r"\w+ing\s[a-z]+", &"sm".repeat(30_000))
         .unwrap();
     assert_eq!(
         flagged.shortened.as_ref().unwrap().written(),
-        r"(?s)(?m)\w+ing\s[a-z]+"
+        r"\w+ing\s[a-z]+"
     );
     assert!(flagged.is_match("a painting of"));
     let flags = patterns.matcher("a", &"i".repeat(PatternLimits::DEFAULT.text + 1));

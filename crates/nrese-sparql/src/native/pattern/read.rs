@@ -1,0 +1,271 @@
+//! A pattern read into the library's form of it. The standard's language, which `nrese-xsd` reads, isn't the
+//! library's: `[a-z-[aeiou]]`, `[a&&b]` and `\p{IsGreek}` mean something else there.
+//!
+//! The classes are worked out here, and each step is counted as it is made. The library would join
+//! alternatives that are classes one by one, sorting all before it each time; it is given none to join.
+use nrese_xsd::owl::xpath::{self, Build, CharSet, Flags, Look, Refused};
+use regex_syntax::hir::{
+    self, Capture, Class, ClassUnicode, ClassUnicodeRange, Hir, HirKind, Repetition,
+};
+
+use super::{PatternError, PatternLimit};
+
+/// How deep the parts of a pattern may nest: the library's recursions follow it.
+const DEEPEST: usize = 250;
+/// The steps that a range costs in a pattern, and each time it is put in order or gone through.
+const KEPT: usize = 1 << 7;
+const SORTED: usize = 1 << 4;
+/// The ranges of all classes whose place a build has reserved, 32 bytes for each, and for each byte of
+/// the text [`SPARE`] more. What is past them is reserved as they come.
+const COVERED: usize = 1 << 17;
+const SPARE: usize = 16;
+
+/// The flags of XPath's functions, each any number of times; none for another letter.
+pub(super) fn flags(letters: &str) -> Option<Flags> {
+    let mut flags = Flags::default();
+    for letter in letters.chars() {
+        match letter {
+            'i' => flags.cases = true,
+            'm' => flags.lines = true,
+            's' => flags.all = true,
+            'x' => flags.spaced = true,
+            'q' => flags.literal = true,
+            _ => return None,
+        }
+    }
+    Some(flags)
+}
+
+pub(super) struct Read {
+    pub hir: Hir,
+    /// The groups of the pattern as it is written: in `(a){0}` too, which the library leaves out.
+    pub groups: usize,
+}
+
+/// Reads `text` within `work` steps, 0 for any number, and what it asks of `room`.
+pub(super) fn read(
+    text: &str,
+    flags: Flags,
+    work: usize,
+    room: &mut dyn FnMut(usize) -> Result<(), PatternError>,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Read, PatternError> {
+    let spare = SPARE * text.len();
+    let mut reader = Reader {
+        left: match work {
+            0 => usize::MAX,
+            work => work,
+        },
+        covered: COVERED + spare,
+        ranges: 0,
+        groups: 0,
+        room,
+        stopped,
+    };
+    let Node { hir, .. } = xpath::read(text, flags, DEEPEST, &mut reader)?;
+    let groups = reader.groups;
+    Ok(Read { hir, groups })
+}
+
+struct Reader<'a> {
+    /// The steps left.
+    left: usize,
+    /// The ranges there is room for, and those of all classes so far.
+    covered: usize,
+    ranges: usize,
+    groups: usize,
+    room: &'a mut dyn FnMut(usize) -> Result<(), PatternError>,
+    stopped: &'a dyn Fn() -> bool,
+}
+
+/// A part of a pattern, and how deep its own parts nest.
+struct Node {
+    hir: Hir,
+    depth: usize,
+}
+
+impl Node {
+    /// One that holds others, of which the deepest is `inner` deep.
+    fn around(inner: usize, hir: Hir) -> Result<Self, PatternError> {
+        match inner < DEEPEST {
+            true => Ok(Self {
+                hir,
+                depth: inner + 1,
+            }),
+            false => Err(PatternError::Limit(PatternLimit::Nesting)),
+        }
+    }
+}
+
+/// The depth of the deepest, and all of them.
+fn apart(nodes: Vec<Node>) -> (usize, Vec<Hir>) {
+    let depth = nodes.iter().map(|node| node.depth).max().unwrap_or(0);
+    (depth, nodes.into_iter().map(|node| node.hir).collect())
+}
+
+impl Reader<'_> {
+    fn step(&mut self, steps: usize) -> Result<(), PatternError> {
+        if (self.stopped)() {
+            return Err(PatternError::Stopped);
+        }
+        let left = self.left.checked_sub(steps);
+        self.left = left.ok_or(PatternError::Limit(PatternLimit::Work))?;
+        Ok(())
+    }
+
+    /// Any one of `branches`: neighbours that are classes become one, since each takes one character and
+    /// the same follows; and what all begin with is taken off them.
+    fn alternatives(&mut self, branches: Vec<Hir>) -> Result<Hir, PatternError> {
+        let mut all: Vec<Hir> = Vec::with_capacity(branches.len());
+        let mut run: Vec<ClassUnicodeRange> = Vec::new();
+        for hir in branches {
+            if let HirKind::Class(Class::Unicode(class)) = hir.kind() {
+                run.extend_from_slice(class.ranges());
+                continue;
+            }
+            all.extend(self.joined(&mut run)?);
+            all.push(hir);
+        }
+        all.extend(self.joined(&mut run)?);
+        let shared = shared(&all);
+        if shared == 0 {
+            return Ok(Hir::alternation(all));
+        }
+        let (mut front, mut rest) = (Vec::new(), Vec::with_capacity(all.len()));
+        for hir in all {
+            let HirKind::Concat(mut parts) = hir.into_kind() else {
+                unreachable!("each has parts, or none are shared")
+            };
+            rest.push(Hir::concat(parts.split_off(shared)));
+            if front.is_empty() {
+                front = parts;
+            }
+        }
+        front.push(self.alternatives(rest)?);
+        Ok(Hir::concat(front))
+    }
+
+    /// The class of all ranges in `run`, if there are any.
+    fn joined(&mut self, run: &mut Vec<ClassUnicodeRange>) -> Result<Option<Hir>, PatternError> {
+        if run.is_empty() {
+            return Ok(None);
+        }
+        self.step(SORTED * run.len())?;
+        let class = ClassUnicode::new(std::mem::take(run));
+        Ok(Some(Hir::class(Class::Unicode(class))))
+    }
+}
+
+/// How many parts all of `branches` begin with.
+fn shared(branches: &[Hir]) -> usize {
+    let parts = |hir: &Hir| match hir.kind() {
+        HirKind::Concat(parts) => parts.len(),
+        _ => 0,
+    };
+    let [first, others @ ..] = branches else {
+        return 0;
+    };
+    if others.is_empty() {
+        return 0;
+    }
+    others.iter().fold(parts(first), |shared, other| {
+        let (HirKind::Concat(a), HirKind::Concat(b)) = (first.kind(), other.kind()) else {
+            return 0;
+        };
+        let alike = a.iter().zip(b).take(shared);
+        alike.take_while(|(a, b)| a == b).count()
+    })
+}
+
+impl From<xpath::PatternError> for PatternError {
+    fn from(_: xpath::PatternError) -> Self {
+        Self::Invalid
+    }
+}
+
+impl Build for Reader<'_> {
+    type Node = Node;
+    type Error = PatternError;
+
+    fn refused(&mut self, refused: Refused) -> PatternError {
+        match refused {
+            Refused::Open(_) => PatternError::Limit(PatternLimit::Nesting),
+            Refused::Construct(name) => PatternError::Construct(name),
+        }
+    }
+
+    fn work(&mut self, ranges: usize) -> Result<(), PatternError> {
+        self.step(SORTED * ranges)
+    }
+
+    fn class(&mut self, set: CharSet) -> Result<Node, PatternError> {
+        let ranges = Vec::from_iter(set.chars().map(|(a, b)| ClassUnicodeRange::new(a, b)));
+        // A character is no class.
+        if !matches!(ranges[..], [one] if one.start() == one.end()) {
+            self.step(KEPT * ranges.len())?;
+        }
+        self.ranges += ranges.len();
+        if self.ranges > self.covered {
+            // By an eighth more, so that few are asked for.
+            let more = self.ranges + self.ranges / 8 - self.covered;
+            self.covered += more;
+            (self.room)(more << 5)?;
+        }
+        let hir = Hir::class(Class::Unicode(ClassUnicode::new(ranges)));
+        Ok(Node { hir, depth: 0 })
+    }
+
+    fn concat(&mut self, parts: Vec<Node>) -> Result<Node, PatternError> {
+        let (depth, parts) = apart(parts);
+        Node::around(depth, Hir::concat(parts))
+    }
+
+    fn alternation(&mut self, branches: Vec<Node>) -> Result<Node, PatternError> {
+        let (depth, branches) = apart(branches);
+        Node::around(depth, self.alternatives(branches)?)
+    }
+
+    fn repeat(
+        &mut self,
+        node: Node,
+        min: u32,
+        max: Option<u32>,
+        greedy: bool,
+    ) -> Result<Node, PatternError> {
+        let sub = Box::new(node.hir);
+        let hir = Hir::repetition(Repetition {
+            min,
+            max,
+            greedy,
+            sub,
+        });
+        Node::around(node.depth, hir)
+    }
+
+    fn group(
+        &mut self,
+        node: Node,
+        number: u32,
+        name: Option<String>,
+    ) -> Result<Node, PatternError> {
+        self.groups = self.groups.max(number as usize);
+        let hir = Hir::capture(Capture {
+            index: number,
+            name: name.map(String::into_boxed_str),
+            sub: Box::new(node.hir),
+        });
+        Node::around(node.depth, hir)
+    }
+
+    fn look(&mut self, look: Look) -> Result<Node, PatternError> {
+        let hir = Hir::look(match look {
+            Look::Start => hir::Look::Start,
+            Look::End => hir::Look::End,
+            Look::LineStart => hir::Look::StartLF,
+            Look::LineEnd => hir::Look::EndLF,
+            Look::Word => hir::Look::WordUnicode,
+            Look::NotWord => hir::Look::WordUnicodeNegate,
+        });
+        Ok(Node { hir, depth: 0 })
+    }
+}

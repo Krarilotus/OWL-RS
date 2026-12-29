@@ -340,7 +340,7 @@ impl Evaluator {
             Err(PatternError::Limit(limit)) => self.refuse(Refused::Pattern(limit)),
             Err(PatternError::Memory(refused)) => self.refuse(Refused::Memory(refused)),
             Err(PatternError::Stopped) => self.refuse(Refused::Stopped),
-            Err(PatternError::Invalid) => {}
+            Err(PatternError::Invalid | PatternError::Construct(_)) => {}
         }
         None
     }
