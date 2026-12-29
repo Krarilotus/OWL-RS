@@ -474,6 +474,7 @@ fn a_clash_beside_a_misplaced_top_data_property_entails_everything() {
            owl:someValuesFrom xsd:integer ] .";
     let premise = format!("{INCONSISTENT} {misplaced}");
     let model = format!("{CASES} {misplaced}");
+    let declared = format!("{CASES} owl:topDataProperty a owl:DatatypeProperty .");
     answers(&[
         (&premise, ":y a :Q .", "entailed", "inconsistent"),
         // As a superproperty it is where it may be, in the conclusion too.
@@ -484,9 +485,13 @@ fn a_clash_beside_a_misplaced_top_data_property_entails_everything() {
             "inconsistent",
         ),
         (&premise, misplaced, "unknown", "inconsistent"),
-        // Without a clash the axiom left out may be the one that makes it, or that decides.
+        // Without a clash the axiom left out may be the one that makes it, or that decides. The
+        // premise's own check says so, whatever its admission does: these two hold the boundary.
         (&model, ":x a :D .", "unknown", "unknown"),
         (&model, ":x a :F .", "unknown", "unknown"),
+        // Declared alone it leaves no axiom out: what the rest proves follows, and no more is told.
+        (&declared, ":x a :D .", "entailed", "unknown"),
+        (&declared, ":x a :F .", "unknown", "unknown"),
     ]);
 }
 
