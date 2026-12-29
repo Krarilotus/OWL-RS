@@ -367,17 +367,24 @@ impl StoreService {
                 beyond,
                 open,
             } => {
+                use crate::dl::explain::{limit_claim, others_missing, unknown_consistency};
                 let mut status = Completeness::under(regime);
+                let of_all = mode != crate::reasoning::JustificationMode::One;
+                // Under OWL 2 DL first: of data nobody knows to be consistent anything may follow.
+                if of_all
+                    && beyond.is_some()
+                    && let Some(why) = unknown_consistency(snapshot)
+                {
+                    others_missing(&mut status, mode, "dl", why);
+                }
                 for why in open {
                     status.incomplete("dl", why);
                 }
                 status.state(Rows::Finished);
-                crate::dl::explain::limit_claim(&mut status, mode, cut, beyond);
+                limit_claim(&mut status, mode, cut, beyond);
                 // The one asked for was found; what is said of every one may lack the import's.
-                if mode != crate::reasoning::JustificationMode::One
-                    && let Some((source, why)) = import(status.regime)
-                {
-                    crate::dl::explain::others_missing(&mut status, mode, source, why);
+                if of_all && let Some((source, why)) = import(status.regime) {
+                    others_missing(&mut status, mode, source, why);
                 }
                 (Some(status), ConsistencyStatus::Unknown, None)
             }

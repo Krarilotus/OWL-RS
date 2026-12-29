@@ -264,21 +264,25 @@ pub(crate) fn why_not_every_reason(
         .map(|upper| upper.on_the_route());
     let certificate = Certificate::of(snapshot);
     let ill_typed = certificate.and_then(Certificate::known_ill_typed);
-    let checked = PublicationBasis::dl_status(snapshot);
-    let unknown = checked.and_then(|s| super::query::consistency_reason(&s.consistency.verdict));
     let possible = membership
         && !user_rules
         && certificate.is_some_and(|version| !version.user_rules)
         && on_the_route != Some(false)
         && !matches!(ill_typed, Some(Some(_)))
         && super::bounds::rules_prove(snapshot)
-        && super::query::unread_import(snapshot, None).is_none();
+        && super::query::unread_import(snapshot, None).is_none()
+        && unknown_consistency(snapshot).is_none();
     match (on_the_route, ill_typed) {
-        _ if unknown.is_some() => unknown,
         _ if !possible => Some(BEYOND.to_owned()),
         (Some(true), Some(None)) => None,
         _ => Some(NOT_YET.to_owned()),
     }
+}
+
+/// Why the data's consistency isn't known, where `snapshot`'s version records that.
+pub(crate) fn unknown_consistency(snapshot: &Snapshot) -> Option<String> {
+    let checked = crate::service::PublicationBasis::dl_status(snapshot)?;
+    super::query::consistency_reason(&checked.consistency.verdict)
 }
 
 /// Whether `set` says by itself, beside the declarations of its terms, what the rules take it

@@ -15,6 +15,7 @@ use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, RuleProgram
 
 use super::cancellation_tests::{Draw, MARK_PREFIXES, nightly};
 use crate::dl::entailment::{Entailed, entails};
+use crate::dl::explain::HeldBecause;
 use crate::dl::source::{ANY, FRESH, StoreTerms, fresh_iri};
 use crate::dl::{bounds, consistency, gate};
 use crate::reasoning::JustificationMode;
@@ -853,7 +854,8 @@ fn a_program_of_before_the_user_rules_gets_no_word() {
 }
 
 /// `dl.consistency = off` (docs/ops/config-reference.md): every answer says that the consistency
-/// is unknown.
+/// is unknown, and says it first: beside a search that was cut, and where the engines alone find
+/// the justification.
 #[test]
 fn with_the_consistency_unchecked_the_answer_says_so() {
     let store = Arc::new(
@@ -869,15 +871,41 @@ fn with_the_consistency_unchecked_the_answer_says_so() {
     assert!(commit(&store, owl2_dl(), DECLARED));
     // Off the route too, where the word stays away for that as well.
     let off = ":U rdfs:subClassOf [ a owl:Class ; owl:unionOf ( :B :C ) ] .";
-    for data in [":s a :A . :A rdfs:subClassOf :D .", off] {
+    // More derivations than one fact's are collected.
+    let many: String = (0..300)
+        .map(|i| format!(":s a :W{i} . :W{i} rdfs:subClassOf :D . "))
+        .collect();
+    let by_engines = ":t a [ a owl:Class ; owl:unionOf ( :B :C ) ] . :B rdfs:subClassOf :D . \
+         :C rdfs:subClassOf :D .";
+    let program = owl2_dl().materialised_program().expect("a program");
+    let steps = [
+        (":s a :A . :A rdfs:subClassOf :D .", ":s", false),
+        (off, ":s", false),
+        (by_engines, ":t", false),
+        (many.as_str(), ":s", true),
+    ];
+    for (data, subject, cut) in steps {
         assert!(commit(&store, owl2_dl(), data));
         ask_a_query(&store);
-        let asked = Asked::of(&store, ":s", ":D");
+        let asked = Asked::of(&store, subject, ":D");
+        let term = |t: u64| asked.snapshot.decode(TermId::from_raw(t)).expect("held");
+        let [s, p, o] = asked.membership.map(term);
+        let statement = [s.as_ref(), p.as_ref(), o.as_ref()];
         for mode in OF_ALL {
-            let answer = asked.by_the_rules(mode).expect("held").1;
-            let said = says(&answer, "consistency under OWL 2 DL isn't known");
-            let complete = answer.claim.complete;
-            assert!(!complete && said, "{mode:?}: {:?}", answer.claim);
+            let (scope, mode) = (&ReadScope::All, Some(mode));
+            let held = store.explain_held(program.clone(), scope, statement, mode);
+            let claim = match held.expect("an answer").expect("held") {
+                HeldBecause::Justified(answer) => answer.claim,
+                HeldBecause::Dl(answer) => answer.claim,
+                HeldBecause::Rules(_) => unreachable!("justifications were asked for"),
+            };
+            let told: Vec<&str> = claim.reasons.iter().map(|r| r.text.as_str()).collect();
+            let first = told[0].contains("consistency under OWL 2 DL isn't known");
+            let says_cut = told.iter().any(|why| why.contains("could not finish"));
+            assert!(
+                !claim.complete && first && says_cut == cut,
+                "{subject}, {mode:?}: {claim:?}"
+            );
         }
     }
 }
