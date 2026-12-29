@@ -13,6 +13,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Instant;
 
+use crate::BudgetExceeded;
+use crate::stop::ROOM_GRAIN;
+
 /// Whether this target has the readers ([`process_bytes`], [`available_bytes`] and the
 /// others): Linux and Windows. Elsewhere every reading is [`Unread::Unsupported`], and a
 /// memory limit can't be enforced, so its configuration refuses one.
@@ -468,6 +471,29 @@ impl MemoryWatch {
     /// after. A failed reading leaves no room to admit by ([`Unread`]).
     pub fn room(&self) -> Reading {
         (self.read)().map(|held| self.limit.saturating_sub(held))
+    }
+
+    /// Admits `bytes` about to be allocated: from [`ROOM_GRAIN`] up against the room read now
+    /// ([`Self::room`]), which counts what is already live. A smaller allocation goes on the
+    /// latest memory sample. A refusal is the caller's to pass on: the watch goes on.
+    pub fn admit(&self, bytes: usize) -> Result<(), BudgetExceeded> {
+        if bytes < ROOM_GRAIN {
+            return Ok(());
+        }
+        let reading = self.room().ok();
+        if reading.is_some_and(|room| u64::try_from(bytes).is_ok_and(|bytes| bytes <= room)) {
+            return Ok(());
+        }
+        let narrow = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
+        Err(BudgetExceeded {
+            limit: narrow(self.limit),
+            requested: bytes,
+            used: narrow(self.limit.saturating_sub(reading.unwrap_or(0))),
+            shared: true,
+            unread: reading.is_none(),
+            rows: None,
+            for_held: false,
+        })
     }
 
     /// Why it stopped, once [`Self::exceeded`] said so; `None` before.
