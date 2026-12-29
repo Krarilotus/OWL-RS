@@ -145,6 +145,14 @@ class Job(unittest.TestCase):
         self.assertGreater(len(files), 10)
         self.assertEqual((len({file.stem for file in files.values()}), len({len(file.stem) for file in files.values()})), (len(files), 1))
 
+    def test_a_load_says_how_many_statements_of_its_file_can_t_be_read(self):
+        """night.toml: `quarantined` has at least so many in `data`, and twice as many in `twice`; without it any ends the run."""
+        row, files = {"load": True, "data": "d", "twice": "t", "sizes": [1, 2]}, {"d": Path("d.nt"), "t": Path("t.nt")}
+        for calls, bad in ((1, "500"), (2, "1000")):
+            args = night.command("row", {**row, "quarantined": 500}, "after", calls, files, Path("work"))
+            self.assertEqual(args[args.index("--quarantined") + 1], bad)
+        self.assertNotIn("--quarantined", night.command("row", row, "after", 1, files, Path("work")))
+
     def test_a_counted_process_sees_nothing_of_where_its_job_stands(self):
         with tempfile.TemporaryDirectory() as scratch:
             work, out, started = Path(scratch) / "work", Path(scratch) / "out", []
