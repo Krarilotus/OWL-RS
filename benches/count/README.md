@@ -11,7 +11,7 @@ size that the machine sets, some 2 to 32 KiB, with an instruction that callgrind
 
 ## The runner's cases
 
-Seven rows run a program of their own (`src/`), not the perf lab:
+Eight rows run a program of their own (`src/`), not the perf lab:
 
 | case | one call | what it answers |
 |---|---|---|
