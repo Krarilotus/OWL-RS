@@ -307,13 +307,19 @@ public final class Runner {
         return new String[] {"error", name + ": " + e.getMessage()};
     }
 
-    static OWLReasonerFactory factory(String name) {
-        return switch (name) {
+    /**
+     * A reasoner on the ontology, held to no limit by itself: Openllet would keep one by the wall clock,
+     * which a host may set, and give up early. It is told so, since without a configuration HermiT
+     * passes over the datatypes it doesn't support, and answers.
+     */
+    static OWLReasoner reasoner(String name, OWLOntology o) {
+        OWLReasonerFactory factory = switch (name) {
             case "hermit" -> new org.semanticweb.HermiT.ReasonerFactory();
             case "elk" -> new org.semanticweb.elk.owlapi.ElkReasonerFactory();
             case "openllet" -> openllet.owlapi.OpenlletReasonerFactory.getInstance();
             default -> throw new IllegalArgumentException("unknown reasoner " + name);
         };
+        return factory.createReasoner(o, new SimpleConfiguration(0));
     }
 
     private static OWLOntology load(String path) throws Exception {
@@ -354,8 +360,7 @@ public final class Runner {
         if (process != null) {
             return process.run(id, task, o, dir, clock);
         }
-        // It isn't told the limit: Openllet would keep it by the wall clock, which a host may set, and give up early.
-        OWLReasoner r = factory(name).createReasoner(o, new SimpleConfiguration(0));  // without one HermiT ignores unsupported datatypes
+        OWLReasoner r = reasoner(name, o);
         running.set(r);
         try {
             switch (task) {

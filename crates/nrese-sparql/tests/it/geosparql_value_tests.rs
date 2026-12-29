@@ -1,7 +1,7 @@
 //! What GeoSPARQL's functions answer, against a table worked out from the standard
 //! (`geosparql_values.tsv`, whose head says how a line is read).
 
-use geo::{CoordsIter, Geometry};
+use geo::{CoordsIter, Geometry, Validation};
 use nrese_engine::{Engine, EngineConfig};
 use nrese_rdf::Term;
 use wkt::TryFromWkt;
@@ -91,9 +91,9 @@ fn written_out(text: &str, quote: &str, end: &str) -> String {
     out + rest
 }
 
-/// The reference system and the shape of a WKT literal; nothing where it isn't WKT of two dimensions
-/// from end to end. The `wkt` crate reads on past a third number, an open ring and text after the
-/// shape: these are refused here.
+/// The reference system and the shape of a WKT literal; nothing where it isn't a valid shape of two
+/// dimensions from end to end. The `wkt` crate takes the numbers of a Z or M, an open ring and text
+/// after the shape: these are refused here.
 fn read(literal: &str) -> Option<(&str, Geometry<f64>)> {
     let (system, text) = match literal.strip_prefix('<') {
         Some(rest) => rest.split_once('>')?,
@@ -115,7 +115,8 @@ fn read(literal: &str) -> Option<(&str, Geometry<f64>)> {
         .collect();
     let flat = points.iter().all(|p| p.split_whitespace().count() == 2);
     // An open ring has one point more once it is read: it is closed then.
-    (whole && flat && points.len() == geometry.coords_count()).then_some((system, geometry))
+    let read = whole && flat && points.len() == geometry.coords_count();
+    (read && geometry.is_valid()).then_some((system, geometry))
 }
 
 /// The functions and units that an expression names.
@@ -239,7 +240,11 @@ fn geosparql_values_compares_shapes_by_their_points() {
     let ring = "POLYGON((0 0, 4 0, 4 4, 0 4, 0 0))";
     for (a, b, same) in [
         (line, "MULTILINESTRING((4 1, 2 1), (0 1, 2 1))", true),
-        (line, "MULTILINESTRING((0 1, 4 1), (7 7, 7 7))", false),
+        (
+            line,
+            "GEOMETRYCOLLECTION(LINESTRING(0 1, 4 1), POINT(7 7))",
+            false,
+        ),
         (line, "MULTILINESTRING((0 1, 1 1), (2 1, 4 1))", false),
         (ring, "POLYGON((4 4, 4 0, 4 0, 2 0, 0 0, 0 4, 4 4))", true),
         (ring, "LINESTRING(0 0, 4 0, 4 4, 0 4, 0 0)", false),
@@ -265,6 +270,10 @@ fn geosparql_values_compares_shapes_by_their_points() {
         "POINT Z (1 2 3)",
         "POINT Z EMPTY",
         "POLYGON((0 0, 4 0, 4 4, 0 4))",
+        // Not valid: a line without length, polygons of one shape that share a side.
+        "LINESTRING(1 1, 1 1)",
+        "MULTILINESTRING((0 1, 4 1), (7 7, 7 7))",
+        "MULTIPOLYGON(((0 0, 2 0, 2 2, 0 2, 0 0)), ((2 0, 4 0, 4 2, 2 2, 2 0)))",
     ] {
         assert!(read(text).is_none(), "{text}");
     }
@@ -286,14 +295,7 @@ macro_rules! open_faults {
 }
 
 open_faults! {
-    /// Spec (OGC 22-047r1, 10.9.15): the shortest distance between any two points of the shapes.
-    a_distance_in_metres_is_the_shortest_between_any_two_points: "distance";
-    /// Spec (OGC 22-047r1, 10.9.24 and 10.9.25): an area's length is its boundary's, all rings.
-    the_length_of_an_area_is_that_of_all_its_rings: "length";
     /// Spec (OGC 22-047r1, 10.9.19, 10.9.38, Annex B): the points of both, or of either, whatever
     /// the shapes' kinds.
     set_operations_take_and_give_points_and_lines: "set operations";
-    /// Spec (OGC 22-047r1, 10.8.1.3, 10.9.1, 10.9.39): a shape keeps the reference system its
-    /// literal names.
-    a_shape_keeps_the_reference_system_it_names: "reference system";
 }

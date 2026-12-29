@@ -158,7 +158,7 @@ impl GraphPattern {
 
     /// Whether `f` holds for this pattern or any node in it (depth first, `EXISTS`
     /// patterns included).
-    pub fn find(&self, f: &mut impl FnMut(Node<'_>) -> bool) -> bool {
+    pub fn find<'a>(&'a self, f: &mut impl FnMut(Node<'a>) -> bool) -> bool {
         find(Node::Pattern(self), |node| f(node).then_some(()), true).is_some()
     }
 
@@ -251,7 +251,7 @@ impl Expression {
 
     /// Whether `f` holds for this expression or any node in it (depth first, the patterns
     /// of `EXISTS` included).
-    pub fn find(&self, f: &mut impl FnMut(Node<'_>) -> bool) -> bool {
+    pub fn find<'a>(&'a self, f: &mut impl FnMut(Node<'a>) -> bool) -> bool {
         find(Node::Expression(self), |node| f(node).then_some(()), true).is_some()
     }
 }
