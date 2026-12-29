@@ -22,6 +22,10 @@ pub struct GraphPatterns {
     pub excluded_prefixes: Vec<String>,
 }
 
+fn matches(iri: &str, graphs: &[String], prefixes: &[String]) -> bool {
+    graphs.iter().any(|g| g == iri) || prefixes.iter().any(|p| iri.starts_with(p))
+}
+
 impl GraphPatterns {
     /// Checks a graph entry: an IRI, or an IRI prefix ending in `*`. The error says what is
     /// wrong with it.
@@ -58,10 +62,12 @@ impl GraphPatterns {
 
     /// Whether the named graph `iri` is in the set.
     pub fn allows(&self, iri: &str) -> bool {
-        let matches = |graphs: &[String], prefixes: &[String]| {
-            graphs.iter().any(|g| g == iri) || prefixes.iter().any(|p| iri.starts_with(p))
-        };
-        matches(&self.graphs, &self.prefixes) && !matches(&self.excluded, &self.excluded_prefixes)
+        matches(iri, &self.graphs, &self.prefixes) && !self.excludes(iri)
+    }
+
+    /// Whether the named graph `iri` is excluded, whatever else grants it.
+    pub(crate) fn excludes(&self, iri: &str) -> bool {
+        matches(iri, &self.excluded, &self.excluded_prefixes)
     }
 
     /// Whether `graph` is in the set: the default graph, or a named graph by IRI (graphs

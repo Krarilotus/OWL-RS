@@ -179,6 +179,9 @@ pub enum LoadPanic {
 /// The file recording what the inferred stack is exact for ([`crate::reasoning_state`]).
 pub(crate) const REASONING_MARKER: &str = "reasoning.state";
 
+/// The most of a contradiction's text the quarantine's line holds: a literal can be megabytes.
+const LOGGED_CONTRADICTION_BYTES: usize = 2000;
+
 /// What the store knows about a version's reasoning, published with it in the engine's slot
 /// ([`nrese_engine::Certificate`]). Readers access it through [`Certificate::record`].
 pub(crate) struct Certificate {
@@ -246,6 +249,10 @@ pub(crate) struct PublicationBasis {
     pub(crate) key_without_property: Kept<Option<String>>,
     /// And under which predicates it holds a literal that may have a second spelling, as reads ask.
     pub(crate) spelled: Kept<std::sync::Arc<crate::dl::query::Spelled>>,
+    /// The properties of the statements about ontologies' nodes, in every graph
+    /// ([`crate::dl::query`]'s), each once, with the asserted statements they were read from.
+    pub(crate) headers:
+        Kept<std::sync::Arc<[nrese_engine::TermId]>, nrese_engine::AssertedIdentity>,
     shacl_receipt: receipt::PublicationReceipt,
 }
 
@@ -326,6 +333,13 @@ impl PublicationBasis {
             let _ = slot.set((identity, decided.clone()));
         }
         decided
+    }
+
+    /// Whether [`Self::kept`] keeps what it decides of `snapshot`.
+    pub(crate) fn keeps(snapshot: &Snapshot) -> bool {
+        Self::of(snapshot).is_some()
+            && snapshot.shared_state().is_some()
+            && !snapshot.has_read_budget()
     }
 
     /// The ontology's actual diagnostic, which can be known before the consistency verdict.
@@ -1426,6 +1440,7 @@ impl StoreService {
             triple_terms: Default::default(),
             key_without_property: Default::default(),
             spelled: Default::default(),
+            headers: Default::default(),
             shacl_receipt: receipt::PublicationReceipt::new(receipt),
         })
     }
@@ -1823,16 +1838,20 @@ impl StoreService {
     pub(crate) fn log_quarantine(&self, repository: &str) {
         let snapshot = self.engine.snapshot();
         if self.last_materialisation().is_none() && self.is_quarantined_in(&snapshot) {
-            self.tell_quarantine(&snapshot, Some(repository), None);
+            self.tell_quarantine(&snapshot, Some(repository), None, None);
         }
     }
 
-    /// The one line that tells the quarantine of `snapshot`'s version, and why.
+    /// The one line that tells the quarantine of `snapshot`'s version, and why: with the
+    /// `first` contradiction, where the rebuild that found it has one (an undecided OWL 2 QL
+    /// verdict has none): the rule, or the OWL 2 QL clash, and the statements or terms it is
+    /// about. Only in the log: they may be in graphs a reader can't read.
     fn tell_quarantine(
         &self,
         snapshot: &Snapshot,
         repository: Option<&str>,
         at_least: Option<bool>,
+        first: Option<&str>,
     ) {
         let Some(state) = Self::reasoning_state_at(snapshot) else {
             return;
@@ -1850,6 +1869,7 @@ impl StoreService {
             violations,
             violations_at_least = at_least,
             ?causes,
+            first_contradiction = first,
             "{text}; the store is in quarantine until it is repaired"
         );
     }
@@ -2944,6 +2964,7 @@ impl StoreService {
             crate::dl::query::mark(self, prepared, at, &mut status);
         }
         let (reads, decided) = (prepared.reads(), matches!(at, Revision::Decided(_)));
+        let own = self.readable_graphs(prepared, snapshot);
         if matches!(at, Revision::Pending { .. }) {
             crate::dl::query::negation_rule(&mut status, reads, source);
         } else if certificate.dl {
@@ -2954,13 +2975,32 @@ impl StoreService {
                 decided,
                 Some(at.snapshot()),
                 self.canonical_spelling_read(prepared, snapshot),
+                own.as_ref(),
             );
         }
         if !reported {
             let rules = if certificate.dl { "dl" } else { "rules" };
-            crate::dl::query::withhold(&mut status, reads, rules, (snapshot, certificate), self);
+            let read = (snapshot, certificate);
+            crate::dl::query::withhold(&mut status, reads, rules, read, self, own.as_ref());
         }
         Some(status)
+    }
+
+    /// The graphs of `snapshot` that `prepared`'s reader may read, where it may not read every
+    /// one, for its status: their list is held in an envelope of its own, under the query's limit.
+    fn readable_graphs<'a>(
+        &self,
+        prepared: &'a PreparedQuery,
+        snapshot: &'a Snapshot,
+    ) -> Option<nrese_sparql::dataset::ReadableGraphs<'a>> {
+        prepared.access().map(|access| {
+            let memory = self.settings.envelope(prepared.memory_limit());
+            let resources = nrese_sparql::Resources {
+                memory,
+                ..Default::default()
+            };
+            nrese_sparql::dataset::ReadableGraphs::new(snapshot, access, resources)
+        })
     }
 
     /// The status of answers that don't go through the DL bounds, of the committed closure before
@@ -3025,6 +3065,7 @@ impl StoreService {
                 "dl",
                 Some(at.snapshot()),
                 self.canonical_spelling_read(prepared, at.snapshot()),
+                self.readable_graphs(prepared, at.snapshot()).as_ref(),
             );
             return Some(status);
         }
@@ -3040,9 +3081,9 @@ impl StoreService {
             ),
         };
         status.incomplete("rules", reason);
-        let access = prepared.access().map(|a| &**a);
+        let own = self.readable_graphs(prepared, at.snapshot());
         if status.regime == Some(nrese_sparql::Regime::Owl2Rl)
-            && let Some(key) = crate::dl::query::key_without_property(at.snapshot(), access)
+            && let Some(key) = crate::dl::query::key_without_property(at.snapshot(), own.as_ref())
         {
             status.incomplete("rules", key);
         }
@@ -3052,6 +3093,7 @@ impl StoreService {
             "rules",
             Some(at.snapshot()),
             self.canonical_spelling_read(prepared, at.snapshot()),
+            own.as_ref(),
         );
         Some(status)
     }
@@ -4332,6 +4374,7 @@ impl StoreService {
             Some(snapshot),
             self.canonical_spelling_read(prepared, snapshot),
             self,
+            self.readable_graphs(prepared, snapshot).as_ref(),
         );
     }
 
@@ -4465,6 +4508,22 @@ impl StoreService {
             _ if self.config.replica => SettledInferences::Replica,
             Some(_) if fits => SettledInferences::Current,
             Some(program) => {
+                // Why, as far as the record tells: none, or one that doesn't fit, whatever
+                // part of the rules or their settings it is.
+                let recorded = self.reasoning_state().map(|state| state.ruleset);
+                let reason = match recorded {
+                    None => "there is no usable record of the inferences",
+                    Some(_) => "the recorded inferences don't fit these rules or their settings",
+                };
+                let on_disk = self.config.mode == StoreMode::OnDisk;
+                let data_dir = on_disk.then(|| self.config.data_dir.display());
+                tracing::info!(
+                    data_dir = data_dir.map(tracing::field::display),
+                    stated = self.engine.snapshot().len_in(nrese_engine::ReadModel::Asserted),
+                    ruleset = %program.name(),
+                    recorded = recorded.as_deref(),
+                    "deriving the inferences, as {reason}; the store serves nothing until this is done"
+                );
                 self.rematerialise(program)?;
                 SettledInferences::Rebuilt
             }
@@ -4708,7 +4767,30 @@ impl StoreService {
         let by_ql = PublicationBasis::ql_at(&published).map(|ql| self.ql_quarantines(ql.status()));
         let by_rules = violations > 0 && (by_ql.is_none() || rules.user().is_some());
         if self.role == crate::StoreRole::Repository && (by_rules || by_ql == Some(true)) {
-            self.tell_quarantine(&published, None, Some(violations_at_least));
+            // The first contradiction of what decided the quarantine: the rules' where they
+            // do, else the OWL 2 QL assessment's denial and individuals, as it holds them. The
+            // rules' explanation gets a stop that has fired, so that it never derives a list
+            // premise, a search over the whole store; the clash and its premises remain.
+            let rules_clash = by_rules.then(|| closure.violations.first()).flatten();
+            let first = rules_clash.map(|violation| {
+                let fired = &|| true;
+                nrese_reasoner::engine::explain_violation_until(
+                    &program, &violation, &published, None, None, fired,
+                )
+                .summary
+            });
+            let first = first.or_else(|| {
+                let ql = PublicationBasis::ql_at(&published).filter(|_| by_ql == Some(true));
+                ql?.clash_line()
+            });
+            let first =
+                first.map(|clash| crate::error::on_a_log_line(&clash, LOGGED_CONTRADICTION_BYTES));
+            self.tell_quarantine(
+                &published,
+                None,
+                Some(violations_at_least),
+                first.as_deref(),
+            );
         }
         drop(published);
         tracing::info!(

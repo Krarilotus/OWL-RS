@@ -1,6 +1,7 @@
 //! The server's log at `ERROR` over its whole router: a 500 under the id its answer carries,
 //! and nothing for the answers a server in quarantine gives. The quarantine itself is told
-//! once, by the rebuild that finds it or at the start of a repository that is in it.
+//! once, by the rebuild that finds it or at the start of a repository that is in it; the
+//! rebuild names its first contradiction. A start that derives says so first, at `INFO`.
 
 use std::sync::{Arc, Mutex};
 
@@ -51,9 +52,13 @@ impl std::io::Write for Log {
 impl Log {
     /// What writes the threads' lines to this log whose default it is.
     pub(crate) fn dispatch(&self) -> tracing::Dispatch {
+        self.dispatch_at(tracing::Level::ERROR)
+    }
+
+    fn dispatch_at(&self, level: tracing::Level) -> tracing::Dispatch {
         let writer = self.clone();
         let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::ERROR)
+            .with_max_level(level)
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
@@ -61,8 +66,12 @@ impl Log {
     }
 
     fn start() -> (Self, tracing::dispatcher::DefaultGuard) {
+        Self::start_at(tracing::Level::ERROR)
+    }
+
+    fn start_at(level: tracing::Level) -> (Self, tracing::dispatcher::DefaultGuard) {
         let log = Self::default();
-        let guard = tracing::dispatcher::set_default(&log.dispatch());
+        let guard = tracing::dispatcher::set_default(&log.dispatch_at(level));
         (log, guard)
     }
 
@@ -343,6 +352,309 @@ async fn a_quarantine_is_told_once_by_the_rebuild_and_once_by_a_later_start() ->
             if !told {
                 wrong.push(format!("{what}, {when}: {lines:?}"));
             }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// One stated statement.
+const STATED: &str = "INSERT DATA {
+    <http://example.org/a> <http://example.org/p> <http://example.org/b> }";
+
+/// Spec (docs/ops/server-setup.md, the start): a start that has to derive a repository's
+/// inferences (no usable record of them, or one that doesn't fit its rules) says so first,
+/// once, at `INFO`, with the data directory, the number of stated statements, the rules and
+/// the reason; one whose inferences are current neither says it nor derives.
+#[test]
+fn a_start_says_that_it_derives_before_it_derives() -> TestResult {
+    use ReasoningMode::{Owl2Rl, Rdfs};
+    let dir = tempfile::tempdir()?;
+    let start = |mode| {
+        let config = StoreConfig::on_disk(dir.path());
+        let reasoner = ReasonerConfig::for_mode(mode);
+        test_state_with_store_config(config, PolicyConfig::default(), reasoner)
+    };
+    unreasoned(start(Owl2Rl)?.store(), STATED);
+    let directory = dir.path().display().to_string();
+    let no_record = &["there is no usable record of the inferences"][..];
+    let mut wrong = Vec::new();
+    for (when, mode, damaged, told) in [
+        ("after a write without reasoning", Owl2Rl, false, no_record),
+        ("with current inferences", Owl2Rl, false, &[][..]),
+        ("with a damaged record", Owl2Rl, true, no_record),
+        (
+            "under other rules",
+            Rdfs,
+            false,
+            &["don't fit these rules", "recorded=", "owl2-rl"][..],
+        ),
+    ] {
+        if damaged {
+            std::fs::write(dir.path().join("reasoning.state"), "x")?;
+        }
+        let (log, guard) = Log::start_at(tracing::Level::INFO);
+        drop(start(mode)?);
+        drop(guard);
+        let lines = log.lines();
+        let at = |text: &str| lines.iter().position(|line| line.contains(text));
+        let says = (lines.iter()).filter(|line| line.contains("deriving the inferences"));
+        let right = match (says.count(), at("deriving the inferences")) {
+            (0, _) => told.is_empty() && at("inferred stack rematerialised").is_none(),
+            (1, Some(said)) => {
+                let line = &lines[said];
+                let common = [&*directory, "stated=1", "serves nothing until this is done"];
+                !told.is_empty()
+                    && at("inferred stack rematerialised").is_some_and(|derived| said < derived)
+                    && common.iter().chain(told).all(|text| line.contains(text))
+            }
+            _ => false,
+        };
+        if !right {
+            wrong.push(format!("{when}: {lines:#?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// A member of two disjoint classes in the graph `g2`, and a statement in `g1`.
+const CLASH_IN_G2: &str = "PREFIX ex: <http://example.org/>
+    PREFIX owl: <http://www.w3.org/2002/07/owl#>
+    INSERT DATA {
+        GRAPH ex:g2 { ex:A owl:disjointWith ex:B . ex:x a ex:A , ex:B }
+        GRAPH ex:g1 { ex:c ex:p ex:d } }";
+
+/// A clash of the rules through an annotation property's domain, which OWL 2 DL gives no
+/// meaning, in `g2`: its member's class `ex:C` is inferred.
+const UNDECIDED_IN_G2: &str = "PREFIX ex: <http://example.org/>
+    PREFIX owl: <http://www.w3.org/2002/07/owl#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    INSERT DATA {
+        GRAPH ex:g2 { ex:note a owl:AnnotationProperty ; rdfs:domain ex:C .
+            ex:C owl:disjointWith ex:D . ex:y a ex:D ; ex:note 1 }
+        GRAPH ex:g1 { ex:c ex:p ex:d } }";
+
+/// A reader of `g1` alone.
+const ONE_GRAPH: &str = r#"
+default = "deny"
+inferred = "supported"
+
+[[role]]
+name = "one"
+read = ["http://example.org/g1"]
+default_graph = "read"
+"#;
+
+/// Members of three classes of an `owl:AllDisjointClasses` axiom in `g2`: a list rule's clash.
+const LIST_CLASH_IN_G2: &str = "PREFIX ex: <http://example.org/>
+    PREFIX owl: <http://www.w3.org/2002/07/owl#>
+    INSERT DATA {
+        GRAPH ex:g2 { [] a owl:AllDisjointClasses ; owl:members ( ex:E ex:F ex:G ) .
+            ex:z a ex:E , ex:F }
+        GRAPH ex:g1 { ex:c ex:p ex:d } }";
+
+/// A clash of the schema alone, at no individual: nothing can exist.
+const THING_EMPTY_IN_G2: &str = "PREFIX ex: <http://example.org/>
+    PREFIX owl: <http://www.w3.org/2002/07/owl#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    INSERT DATA { GRAPH ex:g2 { owl:Thing rdfs:subClassOf owl:Nothing } }";
+
+/// [`CLASH_IN_G2`]'s clash beside a schema of thirty axioms, and thirty more facts of its
+/// individual.
+fn clash_in_a_schema() -> String {
+    let schema: String = (1..=30)
+        .map(|i| format!("ex:S{i} rdfs:subClassOf ex:T{i} . "))
+        .collect();
+    let facts: String = (1..=30)
+        .map(|i| format!("ex:x ex:r{i} ex:o{i} . "))
+        .collect();
+    format!(
+        "PREFIX ex: <http://example.org/>
+        PREFIX owl: <http://www.w3.org/2002/07/owl#>
+        PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+        INSERT DATA {{
+            GRAPH ex:g2 {{ ex:A owl:disjointWith ex:B . ex:x a ex:A , ex:B . {schema}{facts} }}
+            GRAPH ex:g1 {{ ex:c ex:p ex:d }} }}"
+    )
+}
+
+/// Spec (docs/ops/server-setup.md, the start): where a start's derivation ends in quarantine,
+/// the one line that says so names the first contradiction: the rule's where the rules
+/// decide, else the OWL 2 QL clash, and the statements or terms it is about, where the rule
+/// keeps them. A rule's are its premises, a list rule's its terms; the OWL 2 QL clash's its
+/// denial and individuals (none for a clash of the schema alone), and none of the schema or
+/// the individual's other facts.
+///
+/// The answers to a reader of `g1` alone are a guard, not a test that the old code fails: no
+/// answer named a contradiction before, and none may now.
+#[tokio::test]
+async fn a_start_that_ends_in_quarantine_names_its_first_contradiction() -> TestResult {
+    use ReasoningMode::{Owl2Dl, Owl2Ql, Owl2Rl};
+    let no_ql = &["OWL 2 QL clash"][..];
+    let mut wrong = Vec::new();
+    for (what, mode, data, named, unnamed) in [
+        (
+            "a clash of the rules",
+            Owl2Rl,
+            CLASH_IN_G2.to_owned(),
+            &["cax-dw", "http://example.org/x", "http://example.org/B"][..],
+            no_ql,
+        ),
+        (
+            "a list rule's clash",
+            Owl2Rl,
+            LIST_CLASH_IN_G2.to_owned(),
+            &["cax-adc", "http://example.org/z"][..],
+            no_ql,
+        ),
+        (
+            "a clash OWL 2 DL doesn't decide",
+            Owl2Dl,
+            UNDECIDED_IN_G2.to_owned(),
+            &[
+                "cax-dw",
+                "http://example.org/y",
+                "http://example.org/C",
+                "(inferred)",
+            ][..],
+            no_ql,
+        ),
+        (
+            "an OWL 2 QL clash in a schema",
+            Owl2Ql,
+            clash_in_a_schema(),
+            &[
+                "OWL 2 QL clash: disjoint classes <http://example.org/",
+                "http://example.org/A",
+                "http://example.org/B",
+                ", at {<http://example.org/x>}",
+            ][..],
+            &[
+                "cax-dw",
+                "example.org/S",
+                "example.org/T",
+                "example.org/r",
+                "example.org/o",
+            ][..],
+        ),
+        (
+            "an OWL 2 QL clash of the schema alone",
+            Owl2Ql,
+            THING_EMPTY_IN_G2.to_owned(),
+            &["OWL 2 QL clash: "][..],
+            &["cax-", ", at"][..],
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let config = StoreConfig {
+            gates_undecided: UndecidedPolicy::Refuse,
+            ..StoreConfig::on_disk(dir.path())
+        };
+        let config = config.with_ql_consistency(QlConsistency::On);
+        let start = |policy| {
+            let reasoner = ReasonerConfig::for_mode(mode);
+            test_state_with_store_config(config.clone(), policy, reasoner)
+        };
+        unreasoned(start(PolicyConfig::default())?.store(), &data);
+        let (log, guard) = Log::start();
+        let state = start(crate::access_control_tests::policy_of(ONE_GRAPH)?)?;
+        drop(guard);
+        assert!(state.store().is_quarantined(), "setup: {what}");
+        let lines = log.lines();
+        let told = lines.len() == 1
+            && lines[0].contains("in quarantine")
+            && lines[0].contains("first_contradiction=")
+            && named.iter().all(|text| lines[0].contains(text))
+            && !unnamed.iter().any(|text| lines[0].contains(text));
+        if !told {
+            wrong.push(format!("{what}: {lines:#?}"));
+        }
+        let app = crate::support::build_app(state.clone());
+        let reader = format!(
+            "Bearer {}",
+            crate::access_control_tests::token(&["nrese.read", "one"])
+        );
+        let asked = [
+            (Method::GET, "/readyz", None),
+            (Method::GET, "/api/v1/health", None),
+            (Method::GET, "/dataset/info", None),
+            (
+                Method::POST,
+                "/dataset/query",
+                Some("SELECT * WHERE { ?s ?p ?o }"),
+            ),
+        ];
+        for (method, path, query) in asked {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", &reader)
+                .header("content-type", "application/sparql-query")
+                .body(query.map_or_else(Body::empty, Body::from))?;
+            let answer = body_text(app.clone().oneshot(request).await?).await?;
+            let hidden = [
+                "cax-dw",
+                "cax-adc",
+                "OWL 2 QL clash",
+                "example.org/x",
+                "example.org/y",
+                "example.org/z",
+            ];
+            if let Some(shown) = hidden.iter().find(|text| answer.contains(*text)) {
+                wrong.push(format!("{what}: {path} shows {shown}: {answer}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// Spec (docs/ops/server-setup.md, the start): the contradiction a quarantine's line names
+/// (here a datatype check's, which names its terms) is at most 2,000 bytes of it, cut at a
+/// character's end and marked, and a line break in one of its literals starts no line of the
+/// log.
+#[test]
+fn a_named_contradiction_is_bounded_and_on_one_line() -> TestResult {
+    let long = "ä".repeat(500_000);
+    let mut wrong = Vec::new();
+    for (what, literal, named) in [
+        ("a literal of a megabyte", long.as_str(), "ää…"),
+        (
+            "a literal with a line break",
+            r"one\nERROR two",
+            "ERROR two",
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let start = || {
+            let config = StoreConfig::on_disk(dir.path());
+            let reasoner = ReasonerConfig::for_mode(ReasoningMode::Owl2Rl);
+            test_state_with_store_config(config, PolicyConfig::default(), reasoner)
+        };
+        // A string where the property's range is the integers: `dt-not-type`.
+        let data = format!(
+            "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+            INSERT DATA {{
+                <http://example.org/d> <http://www.w3.org/2000/01/rdf-schema#range> xsd:integer .
+                <http://example.org/x> <http://example.org/d> \"{literal}\" }}"
+        );
+        unreasoned(start()?.store(), &data);
+        let (log, guard) = Log::start();
+        let state = start()?;
+        drop(guard);
+        assert!(state.store().is_quarantined(), "setup: {what}");
+        let lines = log.lines();
+        let told = lines.len() == 1
+            && lines[0].contains("dt-not-type")
+            && lines[0].contains(named)
+            && lines[0].len() < 3_000;
+        if !told {
+            let shown: Vec<&str> = lines
+                .iter()
+                .map(|line| &line[..line.floor_char_boundary(3_000)])
+                .collect();
+            wrong.push(format!("{what}: {} line(s): {shown:#?}", lines.len()));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

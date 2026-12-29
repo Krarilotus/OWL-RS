@@ -532,12 +532,27 @@ impl QlAssessment {
         let proof = self.clash()?;
         let key = proof.keys.first().expect("a clash certificate");
         Some(nrese_reasoner::RejectExplanation {
-            summary: format!("OWL 2 QL clash: {}", key.denial),
+            summary: clash_summary(key),
             violated_constraint: key.denial.clone(),
             focus_resource: key.individuals.join(", "),
             evidence: explain_statements(&proof.statements(), decode),
         })
     }
+
+    /// The first clash in one line, for the log: its denial and the individuals it is at, as
+    /// the assessment holds them (a clash of the schema alone is at none). No statement is read.
+    pub(crate) fn clash_line(&self) -> Option<String> {
+        let key = self.clash()?.keys.first().expect("a clash certificate");
+        Some(match key.individuals.as_slice() {
+            [] => clash_summary(key),
+            at => format!("{}, at {}", clash_summary(key), at.join(", ")),
+        })
+    }
+}
+
+/// What a clash's explanation and its log line say first.
+fn clash_summary(key: &kernel::ClashKey) -> String {
+    format!("OWL 2 QL clash: {}", key.denial)
 }
 
 /// Lets integration tests demand that an entry point skip assessment work, including
