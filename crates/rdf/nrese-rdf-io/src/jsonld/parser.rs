@@ -19,7 +19,7 @@ use super::expand::Expander;
 use super::items::Item;
 use super::to_rdf::{BlankNames, Emitter, QuadArena};
 use super::{JsonLdError, JsonLdErrorCode, JsonLdOptions};
-use crate::blank::BlankNodes;
+use crate::blank::{BlankNodes, NameKey};
 use crate::error::{RdfParseError, RdfSyntaxError, SkippedStatement, TextPosition};
 use crate::repair::LanguageStrings;
 
@@ -27,6 +27,7 @@ use crate::repair::LanguageStrings;
 pub(crate) struct JsonLdSettings {
     pub(crate) base: Option<Iri<String>>,
     pub(crate) blank_nodes: BlankNodes,
+    pub(crate) unnamed_key: NameKey,
     pub(crate) unchecked: bool,
     pub(crate) language_strings: LanguageStrings,
     pub(crate) max_depth: usize,
@@ -123,7 +124,7 @@ impl<'a> JsonLdParser<'a> {
                 state: State::Start,
                 context: 0..0,
                 processor: Processor::new(settings.options),
-                names: BlankNames::new(settings.blank_nodes),
+                names: BlankNames::new(settings.blank_nodes, settings.unnamed_key),
                 base: settings.base.map(Arc::new),
                 unchecked: settings.unchecked,
                 language_strings: settings.language_strings,
@@ -234,6 +235,7 @@ impl Core {
                                 span: at(start)..at(after),
                                 context: text[self.context.clone()].to_owned(),
                                 graph: None,
+                                lost: (1, true),
                             })
                         });
                         // The element was read whole: a recovering parser skips it and

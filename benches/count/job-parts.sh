@@ -2,9 +2,14 @@
 # the tools in $work, and `build SIDE COMMIT`, which takes the runner from `after`. The job itself defines
 # `overlay`: what it lays over a side's source once that is checked against its tree.
 
+# shellcheck source=../../scripts/lib/source-at.sh
+. scripts/lib/source-at.sh
+# shellcheck source=../../scripts/lib/valgrind.sh
+. scripts/lib/valgrind.sh
+
 work=$(mktemp -d "$here/../count.XXXXXX")
 work=$(cd "$work" && pwd)
-mkdir -p "$out/logs" "$work/bin" "$work/deb" "$work/valgrind"
+mkdir -p "$out/logs" "$work/bin"
 export PATH=$HOME/.cargo/bin:$PATH TMPDIR=$work CARGO_TARGET_DIR=$work/target CARGO_INCREMENTAL=0
 # The shipped recipe and nothing of the host's or the job's: no CPU flags, no compiler wrapper.
 unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
@@ -12,11 +17,7 @@ unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS RUSTC_WRAPPER RUST
 finish() { touch "$out/complete"; exit 0; }
 refuse() { echo "$*" >> "$out/refused.txt"; }
 
-# One exact package, unpacked here; no other version stands in for it.
-VALGRIND=1:3.22.0-0ubuntu3 VALGRIND_SHA256=744e081e5cf3d5c598b499dbb7d2250ea3f2869dde4a4d7b231fe6114f347d7d
-(cd "$work/deb" && timeout -k 10 120 apt-get download "valgrind=$VALGRIND") > "$out/logs/valgrind.log" 2>&1
-echo "$VALGRIND_SHA256  $(echo "$work"/deb/*.deb)" | sha256sum -c - >> "$out/logs/valgrind.log"
-dpkg -x "$work"/deb/*.deb "$work/valgrind"
+valgrind_at "$work/valgrind" > "$out/logs/valgrind.log" 2>&1
 { echo "host ${FLEET_HOST:-$(hostname)}"
   echo "cpu $(sed -n 's/^model name[^:]*: //p' /proc/cpuinfo | head -1)"
   echo "libc $(ldd --version | head -1)"
@@ -41,14 +42,11 @@ others() { awk -v RS= -v ORS='\n\n' '!/name = "nrese-count"/' "$1"; }
 # build SIDE COMMIT: SIDE's source from its own commit, checked against its tree, with AFTER's runner
 # as one more member; both sides at one path, each from nothing.
 build() {
-  local side=$1 commit=$2 src=$work/src git
-  git=$(git rev-parse --absolute-git-dir)
-  rm -rf -- "${src:?}" "${CARGO_TARGET_DIR:?}" "$work/index"
+  local side=$1 commit=$2 src=$work/src
+  rm -rf -- "${src:?}" "${CARGO_TARGET_DIR:?}"
   mkdir "$src"
-  git archive "$commit" | tar -x -C "$src"
+  source_at "$commit" "$src"
   cd "$src"
-  GIT_DIR=$git GIT_WORK_TREE=$src GIT_INDEX_FILE=$work/index git add -A -f .
-  [ "$(GIT_DIR=$git GIT_INDEX_FILE=$work/index git write-tree)" = "$(git -C "$here" rev-parse "$commit^{tree}")" ]
   overlay
   cp Cargo.lock "$work/lock"
   rm -rf -- benches/count

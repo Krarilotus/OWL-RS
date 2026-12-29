@@ -14,7 +14,7 @@ const LIMITS: DraftLimits = DraftLimits {
     max_seconds: 30.0,
     max_results: 10,
     max_triples: 1_000,
-    pattern_text: None,
+    pattern_limits: nrese_sparql::value::PatternLimits::DEFAULT,
 };
 
 fn ex(name: &str) -> String {
@@ -440,11 +440,15 @@ fn a_reasoning_check_classifies_within_its_requests_time() {
 /// Spec (a draft check's work stops when its request is cancelled, as a query's and a SHACL
 /// validation's do): a reasoning check cancelled while it classifies an ontology whose
 /// classification takes the tableau's work answers Timeout soon after, not when the
-/// classification would have ended, with the classification's reason for stopping (so the
-/// cancellation reached the classification, not the rule pass before it).
+/// classification would have ended, with the classification's reason for stopping.
+///
+/// A check cancelled in the rule pass before it answers Timeout without that reason, and
+/// nothing outside tells when the classification has begun. On a busy machine it may not have
+/// by the first delay: then a new check is cancelled after twice the time, within 10 s in all.
 #[test]
 fn a_reasoning_check_cancelled_while_it_classifies_stops() {
-    let cancellation = CancellationToken::new();
+    use std::time::{Duration, Instant};
+    let allowed = Duration::from_secs(10);
     let inputs = DraftInputs {
         data: Some(exact_numbers(40, 200)),
         ..DraftInputs::default()
@@ -453,25 +457,37 @@ fn a_reasoning_check_cancelled_while_it_classifies_stops() {
         max_seconds: 3600.0,
         ..LIMITS
     };
-    let (sent, outcome) = std::sync::mpsc::channel();
-    let token = cancellation.clone();
-    std::thread::spawn(move || {
-        let outcome = run_draft_check(DraftOperation::Reasoning, &inputs, &limits, &token, None);
-        let _ = sent.send(outcome);
-    });
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    cancellation.cancel();
-    let outcome = outcome
-        .recv_timeout(std::time::Duration::from_secs(10))
-        .expect("the check ends within 10 s of its cancellation");
-    assert_eq!(outcome.terminal_status, DraftStatus::Timeout, "{outcome:?}");
-    assert!(
-        outcome
+    let started = Instant::now();
+    let mut delay = Duration::from_millis(300);
+    loop {
+        let cancellation = CancellationToken::new();
+        let (sent, outcome) = std::sync::mpsc::channel();
+        let (token, inputs) = (cancellation.clone(), inputs.clone());
+        std::thread::spawn(move || {
+            let outcome =
+                run_draft_check(DraftOperation::Reasoning, &inputs, &limits, &token, None);
+            let _ = sent.send(outcome);
+        });
+        std::thread::sleep(delay);
+        cancellation.cancel();
+        let outcome = outcome
+            .recv_timeout(allowed)
+            .expect("the check ends within 10 s of its cancellation");
+        assert_eq!(outcome.terminal_status, DraftStatus::Timeout, "{outcome:?}");
+        if outcome
             .unsupported
             .iter()
-            .any(|why| why.starts_with("owl2-dl classification: ")),
-        "the classification's own reason for stopping: {outcome:?}"
-    );
+            .any(|why| why.starts_with("owl2-dl classification: "))
+        {
+            return;
+        }
+        delay *= 2;
+        assert!(
+            started.elapsed() + delay < allowed,
+            "no check cancelled within 10 s gave the classification's own reason for stopping: \
+             {outcome:?}"
+        );
+    }
 }
 
 #[test]

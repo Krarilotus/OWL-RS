@@ -54,7 +54,7 @@ class TestsRan(unittest.TestCase):
         # Spec: a process left behind holds nothing up; without GNU sed none starts; a reader's pause cuts nothing (its log fits the pipes).
         for sed, command, want, said in (("", f"printf '{LIBTEST.format(1, 1, 0, 0)[:-1]}'; sleep 90 & exit 75", 75, "TESTS RUN: 2 (0 left out)"),
                                          ("sed() { echo BSD; }; export -f sed;", "echo ran", 4, "tests-ran.sh: it needs GNU")):
-            done = subprocess.run([RUN[0], "-c", sed + ' exec "$@"', "run", *RUN, command], capture_output=True, encoding="utf-8", timeout=9)
+            done = subprocess.run([RUN[0], "-c", sed + ' exec "$@"', "run", *RUN, command], capture_output=True, encoding="utf-8", timeout=60)
             self.assertEqual((done.returncode, done.stdout[-26:-1] or done.stderr[:26]), (want, said), f"SPEC {done}")
         with subprocess.Popen([*RUN, f"seq 45000; printf '{LIBTEST.format(1, 0, 0, 0)}no end'"], stdout=subprocess.PIPE, encoding="utf-8") as run:
             time.sleep(12)

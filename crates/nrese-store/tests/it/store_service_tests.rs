@@ -72,6 +72,55 @@ fn ontology_preload_requires_existing_file() -> Result<(), Box<dyn std::error::E
     }
 }
 
+/// Spec (docs/ops/server-setup.md, "Each file's format comes from its extension"): a file a bulk
+/// load reads by its extension is read as the configured ontology too, to the same statement.
+#[test]
+fn the_ontology_file_takes_every_extension_a_load_takes() {
+    let temp = tempdir().unwrap();
+    let triple = "<http://example.com/s> <http://example.com/p> <http://example.com/o> .\n";
+    let xml = "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' \
+               xmlns:ex='http://example.com/'><rdf:Description \
+               rdf:about='http://example.com/s'><ex:p rdf:resource='http://example.com/o'/>\
+               </rdf:Description></rdf:RDF>";
+    let json =
+        r#"{"@id":"http://example.com/s","http://example.com/p":{"@id":"http://example.com/o"}}"#;
+    let files = [
+        (["nt", "ntriples", "nq", "nquads"].as_slice(), triple),
+        (&["ttl", "turtle", "trig", "n3"], triple),
+        (&["rdf", "xml", "owl", "rdfxml", "OWL"], xml),
+        (&["jsonld", "json"], json),
+        (&["brf"], triple),
+    ];
+    let holds = |service: &StoreService| {
+        let ask = "ASK { <http://example.com/s> <http://example.com/p> <http://example.com/o> }";
+        let answer = service.execute_query_str(ask).unwrap().payload;
+        String::from_utf8(answer).unwrap().contains("true")
+            && service.stats().unwrap().quad_count == 1
+    };
+    for (extensions, text) in files {
+        for extension in extensions {
+            let path = temp.path().join(format!("ontology.{extension}"));
+            fs::write(&path, text).unwrap();
+            if *extension == "brf" {
+                let triples = temp.path().join("ontology.nt");
+                nrese_store::convert_file(&triples, &path).unwrap();
+            }
+            let loaded = new_in_memory_service().unwrap();
+            let request = nrese_store::BulkLoadRequest {
+                files: vec![path.clone()],
+                replace: false,
+                graph: GraphTarget::DefaultGraph,
+                invalid: Some(nrese_store::InvalidStatements::Strict),
+            };
+            loaded.bulk_load(&request).unwrap();
+            assert!(holds(&loaded), ".{extension}: the load");
+            let preloaded = StoreService::new(StoreConfig::in_memory().with_ontology(path))
+                .unwrap_or_else(|error| panic!(".{extension}: {error}"));
+            assert!(holds(&preloaded), ".{extension}: the ontology file");
+        }
+    }
+}
+
 #[test]
 fn graph_store_named_graph_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
     let config = StoreConfig::in_memory();
@@ -445,5 +494,52 @@ fn a_materialisation_stops_at_the_process_memory_limit() -> Result<(), Box<dyn s
     );
     let store = StoreService::new(StoreConfig::in_memory())?;
     assert!(store.process_memory_bytes().expect("the limit reads here") > 0);
+    Ok(())
+}
+
+/// Spec (`RdfParser::with_preload_names`): the startup preload gives the names it has always given,
+/// so that the same file adds nothing at a second start, nor at the first one after an upgrade: the
+/// names here are those that stores of earlier versions hold. A JSON-LD node without an `@id` and
+/// one with a label; and a Binary RDF label that N-Triples can't write, `a.`.
+#[test]
+fn an_ontology_keeps_its_names_at_a_second_start() -> Result<(), Box<dyn std::error::Error>> {
+    use nrese_rdf_io::{RdfFormat, RdfSerializer};
+    let json = r#"[{"http://e/p": "x"}, {"@id": "_:jane", "http://e/p": "y"}]"#;
+    let mut binary = RdfSerializer::from_format(RdfFormat::BinaryRdf).for_writer(Vec::new());
+    binary.serialize_quad(&nrese_rdf::Quad::new(
+        nrese_rdf::BlankNode::new_unchecked("a."),
+        nrese_rdf::NamedNode::new_unchecked("http://e/p"),
+        nrese_rdf::Literal::new_simple_literal("x"),
+        nrese_rdf::GraphName::DefaultGraph,
+    ))?;
+    let mut wrong = Vec::new();
+    for (name, document, names) in [
+        (
+            "ontology.jsonld",
+            json.as_bytes().to_vec(),
+            vec!["_:jg0", "_:jx6a616e65"],
+        ),
+        ("ontology.brf", binary.finish()?, vec!["_:a."]),
+    ] {
+        let temp = tempdir()?;
+        let ontology = temp.path().join(name);
+        fs::write(&ontology, document)?;
+        let config = StoreConfig::on_disk(temp.path().join("data")).with_ontology(ontology);
+        for start in 1..=2 {
+            let store = StoreService::new(config.clone())?;
+            let quads = store.statements(
+                &nrese_store::ReadContext::all(),
+                &nrese_store::StatementPattern::default(),
+            )?;
+            let mut subjects: Vec<String> = quads.iter().map(|q| q.subject.to_string()).collect();
+            subjects.sort();
+            if subjects != names {
+                wrong.push(format!(
+                    "{name}, start {start}: {subjects:?}, not {names:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }

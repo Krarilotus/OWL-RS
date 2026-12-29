@@ -23,7 +23,7 @@ import unittest
 
 import isolation  # the suite's git environment policy (inherit())
 
-READS = ("scripts/check-python-names.py", "scripts/check.sh", "scripts/lib/target_list.py")
+READS = ("scripts/check-python-names.py", "scripts/check.sh")
 
 ROOT = Path(__file__).resolve().parents[3]
 BASH = shutil.which("bash")
@@ -64,7 +64,10 @@ CARGO = '#!/bin/sh\necho "cargo $*" >> "$FAKE/calls"\n[ "$1" != metadata ] || ec
 STUBS = {
     "scripts/fetch-w3c-tests.sh": '#!/bin/sh\nexit 0\n',
     "scripts/check-names.sh": '#!/bin/sh\nexit 0\n',
-    "scripts/lib/source-scans.txt": "",  # no test reads a file outside its crate (check.sh source_scans)
+    "scripts/check-doc-paths.py": "",  # every path the documents name exists (check.sh guards)
+    "scripts/cargo-guarded.sh": "#!/bin/sh\nexit 0\n",
+    "crates/scan/Cargo.toml": '[package]\nname = "scan"\n',
+    "crates/scan/src/lib.rs": "fn checkout_read() {}\n",  # check.sh source_scans
     "scripts/check-python-names.py": 'import os, sys\nopen(os.environ["FAKE"] + "/calls", "a")'
                                      '.write("names " + " ".join(sys.argv[1:]) + "\\n")\n'
                                      'sys.exit(os.path.exists(os.environ["FAKE"] + "/undefined"))\n',
@@ -105,14 +108,14 @@ class PushTier(unittest.TestCase):
         for rel, text in STUBS.items():
             (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / rel).write_text(text, newline="\n")
+        (self.repo / "scripts/cargo-guarded.sh").chmod(0o755)  # check.sh runs it, as the tree's is
         shutil.copy(ROOT / "benches/suite/tests/contracts.py", self.repo / "benches/suite/tests/contracts.py")
-        shutil.copy(ROOT / "scripts/lib/target_list.py", self.repo / "scripts/lib/target_list.py")
         for args in (["add", "-A"], ["commit", "-q", "-m", "base"],
                      ["update-ref", "refs/remotes/origin/refactor/engine-v2", "HEAD"]):
             subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True, env=self.env)
 
     def test_the_changed_python_is_checked_and_a_name_found_fails_the_tier(self):
-        self.files.write_text("benches/fast/fast.py\nscripts/seed-sweep.py\napps/x/tool.py\nbenches/fast/CATALOG.md\n",
+        self.files.write_text("benches/fast/fast.py\nscripts/ratchet.py\napps/x/tool.py\nbenches/fast/CATALOG.md\n",
                               newline="\n")
         for undefined, code in ((False, 0), (True, 1)):
             with self.subTest(undefined=undefined):
@@ -126,7 +129,7 @@ class PushTier(unittest.TestCase):
                 self.assertEqual(done.returncode, code, f"SPEC python-names-push-tier: a name found fails the tier:\n{out}")
                 calls = (self.fake / "calls").read_text().splitlines() if (self.fake / "calls").exists() else []
                 self.assertEqual([c for c in calls if c.startswith("names")],
-                                 ["names benches/fast/fast.py scripts/seed-sweep.py"],
+                                 ["names benches/fast/fast.py scripts/ratchet.py"],
                                  f"SPEC python-names-push-tier: the changed Python under benches/ and scripts/, once:\n{out}")
                 if undefined:
                     self.assertRegex(done.stdout, r"(?m)^  1  python names \(",

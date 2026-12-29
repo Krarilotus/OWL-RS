@@ -148,6 +148,8 @@ benches/
     ├── clients/         RDF4J, Jena and rdflib clients, and an application's, against NRESE
     ├── oracle/          Jena's ARQ as a second oracle for SPARQL answers
     ├── release-diff/    the last release and a candidate asked the same, every difference listed
+    ├── kept/            programs over the released versions, built once per host and kept
+    ├── ask/             a program that answers the questions of a file, over any version
     ├── oxigraph-comparison/  NRESE's RDF bundle against Oxigraph's libraries
     ├── nrese-bench-harness/  the Rust HTTP client: query-mix, write-scaling, compatibility packs
     ├── probes/          single measurements: HTTP latency, large results, memory, autocompletion
@@ -178,9 +180,10 @@ benches/
 | perf lab | the store and query engine without HTTP, per query p50; the fast suite's measuring tool, on the perf lab's datasets the `lab-*` cases | `fast.py run --cases lab-…` | — | `baselines/perf-lab/*.json` (until 27 Sep 2026; `compare` reads them) |
 | [probes](probes/README.md) | one property at a time | one script each | stdout | — |
 | [term-reads-count](term-reads-count/src/lib.rs) | instructions and allocations per row of the engine's committed term reads and a transaction's pending deltas, A against B (a count case pending its registry kind; Linux, under `perf stat`) | `term-reads-count --shape … --op …`, `--count allocs` | the job's directory | — |
-| [count](count/README.md) | instructions of seven store cases, two commits against each other; it reports and decides nothing (callgrind, one fleet job) | `count.sh BEFORE AFTER`, `count.sh report JOB` | the fleet job's results | — |
 | [count, night plan](count/README.md#the-night-plan) | instructions of the catalogue's cases on the last release and on one head, by row and crate | `night.sh [HEAD] [--crates A,B]`, `night.sh report JOB` | the fleet job's results | — |
-| [release-diff](release-diff/README.md) | what a candidate answers differently from the last release: random queries, also through `SERVICE`, and some 1,160 OWL 2 stores under three regimes; no time | `run.sh [CANDIDATE [RELEASE [INPUTS]]]` | the fleet job's results | — |
+| [release-diff](release-diff/README.md) | whether a head loses anything against the last release: its answers to random queries, also through `SERVICE`, and to some 1,160 OWL 2 stores under three regimes, and the count above; one page; no time | `run.sh [HEAD [RELEASE [INPUTS]]]`, `run.sh report SET` | the fleet jobs' results | — |
+| [kept](kept/README.md) | nothing itself: it hands a job a finished program over a released version, so that no job compiles one again; never for a timed job | `kept.sh VERSION PROGRAM [PROFILE]` | — | — |
+| [ask](ask/README.md) | the answers to a file of questions and their status, and on request the instructions of each, over a released version or a head; no time | `ask QUESTIONS.jsonl`, `count.sh ASK QUESTIONS.jsonl` | stdout | — |
 | [cluster](cluster/README.md) | the suite on a SLURM cluster | `suite.sbatch` | the job's directory | record in `runs/` |
 
 A case without an answer check times only that it ran: consult its checks before reading

@@ -1247,3 +1247,283 @@ fn the_ranges_leave_room_unless_they_take_the_whole_map() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Spec (the module docs of `bounds::tables`): the bound says once what many definitions over a
+/// role say, so its work grows with their number and not with its square or cube. A circle of
+/// `n` classes `Cᵢ ≡ ∃p.Dᵢ`, `Dᵢ ⊑ ∃p.Dᵢ₊₁` over a transitive `p`, an individual in each `Dᵢ`:
+/// twice the classes take at most two and a half times the work.
+#[test]
+fn many_definitions_over_one_role_take_work_in_proportion_to_their_number() {
+    let work = |n: usize| {
+        let mut text = String::from(
+            "@prefix : <http://example.org/kex#> .
+             @prefix owl: <http://www.w3.org/2002/07/owl#> .
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+             :p a owl:ObjectProperty , owl:TransitiveProperty .\n",
+        );
+        let part = |i: usize| {
+            format!("[ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :D{i} ]")
+        };
+        for i in 0..n {
+            text.push_str(&format!(
+                ":C{i} a owl:Class ; owl:equivalentClass {} .
+                 :D{i} a owl:Class ; rdfs:subClassOf {} . :a{i} a :D{i} .\n",
+                part(i),
+                part((i + 1) % n)
+            ));
+        }
+        let mut table = Table::default();
+        let input = table.parse(RdfFormat::Turtle, text.as_bytes());
+        let (ontology, normalised) = support::read(&mut table, &input);
+        let program = support::compile(&mut table, &ontology, &normalised);
+        support::upper_work(&mut table, &program, &input)
+    };
+    let (half, whole) = (work(100), work(200));
+    assert!(
+        2 * whole <= 5 * half,
+        "work {half} for 100 definitions, {whole} for 200"
+    );
+}
+
+/// Spec (the module docs of `bounds::tables`): the parts two classes ask for over one role with
+/// one filler are one constant where nothing flows from who asks into the part, and stay two
+/// where something does, so that the bound says of `:b` only what holds of it. `:a` is an `:A`,
+/// `:b` a `:B`, and each class asks for an `:r` that is a `:D`; twenty classes are defined by an
+/// `:r`, enough for a table.
+#[test]
+fn two_parts_are_one_constant_only_where_nothing_flows_into_them() {
+    const ASKED: &str = ":r a owl:ObjectProperty . :s a owl:ObjectProperty .
+        :q a owl:ObjectProperty . :t a owl:ObjectProperty .
+        :A a owl:Class . :B a owl:Class . :D a owl:Class . :K a owl:Class . :W a owl:Class .
+        :X a owl:Class . :a a :A . :b a :B . :a owl:differentFrom :b .
+        :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :D ] .
+        :B rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :D ] .
+        [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :X ] rdfs:subClassOf :W .";
+    const SELF: &str = "[ a owl:Restriction ; owl:onProperty :r ; owl:hasSelf true ] \
+                        rdfs:subClassOf :X .";
+    let others: String = (0..20)
+        .map(|i| {
+            format!(
+                ":X{i} a owl:Class . :W{i} a owl:Class .
+                 [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :X{i} ]
+                   rdfs:subClassOf :W{i} .\n"
+            )
+        })
+        .collect();
+    let only = |class: &str, role: &str| {
+        format!(
+            "{class} rdfs:subClassOf \
+             [ a owl:Restriction ; owl:onProperty {role} ; owl:allValuesFrom :X ] ."
+        )
+    };
+    let mut wrong = Vec::new();
+    for (case, axioms, one) in [
+        ("nothing more", String::new(), true),
+        (
+            "a transitive role",
+            ":r a owl:TransitiveProperty .".into(),
+            true,
+        ),
+        ("what every part is", ":r rdfs:range :X .".into(), true),
+        (
+            "what the part says of who asks",
+            only(":D", "[ owl:inverseOf :r ]"),
+            true,
+        ),
+        ("a universal of one of the two", only(":A", ":r"), false),
+        (
+            "a universal over a role above",
+            format!(":r rdfs:subPropertyOf :s . {}", only(":A", ":s")),
+            false,
+        ),
+        (
+            "a universal along a transitive role",
+            format!(":r a owl:TransitiveProperty . {}", only(":A", ":r")),
+            false,
+        ),
+        (
+            "a role above, transitive and read both ways",
+            ":r rdfs:subPropertyOf :s . :s a owl:TransitiveProperty , owl:SymmetricProperty ."
+                .into(),
+            false,
+        ),
+        (
+            "a number",
+            ":r a owl:InverseFunctionalProperty .".into(),
+            false,
+        ),
+        (
+            "a chain through the part",
+            ":s owl:propertyChainAxiom ( :r [ owl:inverseOf :r ] ) .".into(),
+            false,
+        ),
+        (
+            "a key",
+            ":A rdfs:subClassOf :K . :B rdfs:subClassOf :K . :K owl:hasKey ( :r ) .".into(),
+            false,
+        ),
+        (
+            "a key over a transitive role",
+            ":r a owl:TransitiveProperty . :A rdfs:subClassOf :K . :B rdfs:subClassOf :K .
+             :K owl:hasKey ( :r ) ."
+                .into(),
+            false,
+        ),
+        (
+            "a chain that ends in the part, below another through it",
+            ":a :q :a . :b :q :b . :t owl:propertyChainAxiom ( :q :r ) .
+             :s owl:propertyChainAxiom ( :t [ owl:inverseOf :t ] ) ."
+                .into(),
+            false,
+        ),
+        (
+            "a chain that stays at the part by a reflexive role, below another through it",
+            ":q a owl:ReflexiveProperty . :t owl:propertyChainAxiom ( :r :q ) .
+             :s owl:propertyChainAxiom ( :t [ owl:inverseOf :t ] ) ."
+                .into(),
+            false,
+        ),
+        (
+            "a clash of what the two askers are",
+            "[ a owl:Restriction ; owl:onProperty [ owl:inverseOf :r ] ; owl:someValuesFrom :A ]
+               owl:disjointWith
+             [ a owl:Restriction ; owl:onProperty [ owl:inverseOf :r ] ; owl:someValuesFrom :B ] ."
+                .into(),
+            false,
+        ),
+        (
+            "a part that asks for its like",
+            format!(
+                ":D rdfs:subClassOf \
+                   [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :D ] . {SELF}"
+            ),
+            false,
+        ),
+    ] {
+        let mut e = with_prefixes(&format!("{ASKED} {others} {axioms}"));
+        let [a, b, r, s, w] = ["a", "b", "r", "s", "W"].map(|t| ex(&mut e.table, t));
+        let names = &e.program.names;
+        let (ty, clash) = (names.rdf_type, names.clash);
+        let holds = |fact: Triple| e.upper.facts.binary_search(&fact).is_ok();
+        // Nothing here makes `:b` a `:W` unless every part is an `:X`, no case leads from `:a` to
+        // `:b`, and every case has a model.
+        let every = case == "what every part is";
+        if holds([b, ty, w]) != every
+            || holds([a, r, b])
+            || holds([a, s, b])
+            || e.upper.facts.iter().any(|f| f[1] == clash)
+        {
+            wrong.push(format!("{case}: the bound says too much of `:b`"));
+        }
+        let parts = |of: u64| -> BTreeSet<u64> {
+            let facts = e.upper.facts.iter();
+            facts
+                .filter(|f| f[0] == of && f[1] == r)
+                .map(|f| f[2])
+                .collect()
+        };
+        if parts(a).is_empty() || (parts(a) == parts(b)) != one {
+            wrong.push(format!(
+                "{case}: one part {}, wanted {one}",
+                parts(a) == parts(b)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (*OWL 2 Direct Semantics* §2.3: `owl:topObjectProperty` relates every two individuals,
+/// so a property above it does too): `:a` is an `:A`, whose every `:r` is a `:C`, so `:b` is a
+/// `:C`, which its class `:B` excludes. There is no model, and the bound proves none, though the
+/// ontology states no `:r` edge.
+#[test]
+fn a_property_above_the_universal_one_carries_a_universal_to_everything() {
+    let mut proved = Vec::new();
+    for (case, axioms, role) in [
+        (
+            "above it",
+            "owl:topObjectProperty rdfs:subPropertyOf :r .",
+            ":r",
+        ),
+        (
+            "equivalent to it",
+            ":r owl:equivalentProperty owl:topObjectProperty .",
+            ":r",
+        ),
+        (
+            "an inverse of it",
+            ":r owl:inverseOf owl:topObjectProperty .",
+            ":r",
+        ),
+        (
+            "above a chain with it inside",
+            ":r owl:propertyChainAxiom ( :s owl:topObjectProperty ) . :a :s :c .",
+            ":r",
+        ),
+        (
+            "above such a property",
+            "owl:topObjectProperty rdfs:subPropertyOf :r . :r rdfs:subPropertyOf :t .
+             :t a owl:ObjectProperty , owl:TransitiveProperty .",
+            ":t",
+        ),
+    ] {
+        let e = with_prefixes(&format!(
+            ":r a owl:ObjectProperty . :s a owl:ObjectProperty .
+             :A a owl:Class . :B a owl:Class . :C a owl:Class . :B owl:disjointWith :C .
+             :A rdfs:subClassOf
+               [ a owl:Restriction ; owl:onProperty {role} ; owl:allValuesFrom :C ] .
+             :a a :A . :b a :B . {axioms}"
+        ));
+        if upper_proves_consistency(&e) {
+            proved.push(case);
+        }
+    }
+    assert!(
+        proved.is_empty(),
+        "proved consistent without a model: {proved:?}"
+    );
+}
+
+/// Spec (`by_inclusions` of a clause's flags): the bound leaves out a step of a role's automaton
+/// only where the role's own step is kept beside it, which a minimal automaton needn't have. A
+/// universal over a transitive role above another holds at the end of the lower one's steps, in
+/// the bound of either form of the clauses.
+#[test]
+fn a_universal_reaches_along_a_lower_transitive_role_whichever_automaton_is_compiled() {
+    let some = |role: &str, class: &str| {
+        format!("[ a owl:Restriction ; owl:onProperty {role} ; owl:someValuesFrom {class} ]")
+    };
+    let text = format!(
+        "@prefix : <http://example.org/kex#> .
+         @prefix owl: <http://www.w3.org/2002/07/owl#> .
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+         :r a owl:ObjectProperty , owl:TransitiveProperty .
+         :s a owl:ObjectProperty , owl:TransitiveProperty ; rdfs:subPropertyOf :r .
+         :A a owl:Class ; rdfs:subClassOf {} ,
+           [ a owl:Restriction ; owl:onProperty :r ; owl:allValuesFrom :B ] .
+         :E a owl:Class ; rdfs:subClassOf {} . :F a owl:Class . :B a owl:Class .
+         [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom
+           [ a owl:Class ; owl:intersectionOf ( :F :B ) ] ] rdfs:subClassOf :G .
+         :G a owl:Class . :a a :A .",
+        some(":s", ":E"),
+        some(":s", ":F"),
+    );
+    for exact_provenance in [true, false] {
+        let mut table = Table::default();
+        let input = table.parse(RdfFormat::Turtle, text.as_bytes());
+        let (ontology, _) = support::read(&mut table, &input);
+        let options = nrese_owl::Options {
+            exact_provenance,
+            ..nrese_owl::Options::default()
+        };
+        let normalised = nrese_owl::normalise_with(&ontology, options);
+        let program = support::compile(&mut table, &ontology, &normalised);
+        let upper = support::upper(&mut table, &program, &input);
+        let (a, g) = (ex(&mut table, "a"), ex(&mut table, "G"));
+        let fact = [a, program.names.rdf_type, g];
+        assert!(
+            upper.facts.binary_search(&fact).is_ok(),
+            "exact provenance {exact_provenance}: `:a` is a `:G`"
+        );
+    }
+}

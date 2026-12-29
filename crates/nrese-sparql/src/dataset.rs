@@ -4,8 +4,8 @@
 //! graphs, as in Jena, GraphDB and Oxigraph: a deliberate deviation from the RDF merge of
 //! SPARQL 1.1 §13.2, which keeps them apart (docs/ops/http-api.md, the owner's decision).
 
-use nrese_engine::{EncodedQuad, ReadModel, Snapshot, TermId};
-use nrese_rdf::{GraphName, GraphNameRef, NamedOrBlankNodeRef};
+use nrese_engine::{EncodedQuad, GraphSelector, QuadPattern, ReadModel, Snapshot, TermId};
+use nrese_rdf::{GraphName, GraphNameRef, NamedNodeRef, NamedOrBlankNodeRef};
 use nrese_sparql_syntax::algebra::QueryDataset;
 
 use crate::graph_patterns::GraphPatterns;
@@ -60,6 +60,205 @@ impl std::fmt::Debug for GraphAccess {
             .field("excluded_prefixes", excluded_prefixes)
             .field("service", service)
             .finish()
+    }
+}
+
+/// The graphs of a snapshot in a user's `access`, and what they hold of the statements of a
+/// scan over every graph. Such a scan is read for a few statements of other graphs and some more
+/// for each of these; then each of these is sought in. So what the other graphs
+/// hold decides no more of the cost than that. Graphs given by a prefix are found among every
+/// stored graph's name: they are listed once, where a question first needs them.
+pub struct ReadableGraphs<'a> {
+    pub access: &'a GraphAccess,
+    snapshot: &'a Snapshot,
+    /// What the list is charged to, and the stop that ends its making and the seeks.
+    resources: crate::Resources,
+    /// Sorted, each once, with its charge; `None` where the request was stopped or has no room
+    /// for it.
+    list: std::cell::OnceCell<Option<(Vec<TermId>, nrese_exec::Reservation)>>,
+    /// How often [`Self::has`] was asked.
+    asked: std::cell::Cell<usize>,
+}
+
+/// So many statements are read, or graphs asked for, before the readable graphs are listed.
+const FEW: usize = 16;
+
+impl<'a> ReadableGraphs<'a> {
+    pub fn new(
+        snapshot: &'a Snapshot,
+        access: &'a GraphAccess,
+        resources: crate::Resources,
+    ) -> Self {
+        Self {
+            access,
+            snapshot,
+            resources,
+            list: std::cell::OnceCell::new(),
+            asked: std::cell::Cell::new(0),
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.resources.check().is_err()
+    }
+
+    fn list(&self) -> Option<&[TermId]> {
+        let made = self.list.get_or_init(|| {
+            let (access, snapshot) = (&self.access.patterns, self.snapshot);
+            let stored: Box<dyn Iterator<Item = TermId>> = if access.prefixes.is_empty() {
+                // Checked against the exclusions alone: `allows` would scan the list again.
+                let named = access.graphs.iter().filter(|g| !access.excludes(g));
+                Box::new(
+                    named.filter_map(|g| snapshot.lookup(NamedNodeRef::new_unchecked(g).into())),
+                )
+            } else {
+                let named = snapshot.named_graphs().take_while(|_| !self.stopped());
+                Box::new(named.filter(|&g| access.allows_id(snapshot, g)))
+            };
+            let mut graphs = Vec::new();
+            // Optional: without the list, a scan is read as far as it goes.
+            let budget = std::sync::Arc::new(self.resources.memory.optional_part());
+            let mut held = nrese_exec::Reservation::new(budget);
+            for graph in stored.chain(access.default_graph.then_some(TermId::DEFAULT_GRAPH)) {
+                if graphs.len() == graphs.capacity() {
+                    let more = graphs.len().max(16);
+                    held.charge(more * std::mem::size_of::<TermId>()).ok()?;
+                    graphs.reserve_exact(more);
+                }
+                graphs.push(graph);
+            }
+            graphs.sort_unstable();
+            graphs.dedup();
+            (!self.stopped()).then_some((graphs, held))
+        });
+        made.as_ref().map(|(graphs, _)| &graphs[..])
+    }
+
+    fn each(&self) -> impl Iterator<Item = TermId> + '_ {
+        self.list().into_iter().flatten().copied()
+    }
+
+    /// Whether a scan that passed `others` statements of other graphs is read no further, for a
+    /// seek in each of these. Never without their list.
+    fn past(&self, others: usize) -> bool {
+        // A seek costs as much as passing some statements. With so many read for each graph
+        // first, a scan that would have ended just past the bound costs no more than read on.
+        const FOR_EACH: usize = 4;
+        others >= FEW
+            && self
+                .list()
+                .is_some_and(|own| others >= FEW + FOR_EACH * own.len())
+    }
+
+    fn has(&self, graph: TermId) -> bool {
+        self.asked.set(self.asked.get() + 1);
+        // `allows` compares each name a reader lists: asked often, they are looked up once.
+        let named = self.access.patterns.prefixes.is_empty() && self.asked.get() > FEW;
+        if (named || self.list.get().is_some())
+            && let Some(own) = self.list()
+        {
+            return own.binary_search(&graph).is_ok();
+        }
+        self.access.patterns.allows_id(self.snapshot, graph)
+    }
+
+    /// Whether one of these graphs holds one of `statements`, a scan over every graph;
+    /// `holds` seeks one in a graph. For a stopped request, whose run ends with its error,
+    /// perhaps `true`.
+    pub fn hold(
+        &self,
+        statements: impl Iterator<Item = EncodedQuad>,
+        mut holds: impl FnMut(TermId) -> bool,
+    ) -> bool {
+        for (others, statement) in statements.enumerate() {
+            if self.stopped() || self.has(statement.graph) {
+                return true;
+            }
+            if self.past(others + 1) {
+                return self.each().any(|graph| self.stopped() || holds(graph));
+            }
+        }
+        false
+    }
+
+    /// [`Self::hold`] of the asserted statements that match `pattern`, its graph left aside.
+    pub fn asserts(&self, pattern: &QuadPattern) -> bool {
+        let every = self.scan(pattern, GraphSelector::Any);
+        self.hold(every, |g| self.holds(pattern, g))
+    }
+
+    fn holds(&self, pattern: &QuadPattern, graph: TermId) -> bool {
+        let graph = GraphSelector::Exact(graph);
+        (self.snapshot).exists_in(ReadModel::Asserted, &QuadPattern { graph, ..*pattern })
+    }
+
+    fn scan(
+        &self,
+        pattern: &QuadPattern,
+        graph: GraphSelector,
+    ) -> impl Iterator<Item = EncodedQuad> + use<'a> {
+        let pattern = QuadPattern { graph, ..*pattern };
+        (self.snapshot).quads_for_pattern_in(ReadModel::Asserted, &pattern)
+    }
+
+    /// The asserted statements of `pattern` in each of these graphs in turn. Most hold none, and
+    /// are asked that first: opening a scan costs several times as much.
+    fn sought(&self, pattern: QuadPattern) -> impl Iterator<Item = EncodedQuad> + '_ {
+        self.each()
+            .filter(move |&g| self.holds(&pattern, g))
+            .flat_map(move |g| self.scan(&pattern, GraphSelector::Exact(g)))
+    }
+
+    /// The asserted statements in these graphs that match `pattern`, its graph left aside, some
+    /// perhaps twice.
+    pub fn stated(&self, pattern: QuadPattern) -> impl Iterator<Item = EncodedQuad> + '_ {
+        let mut every = self.scan(&pattern, GraphSelector::Any);
+        let (mut others, mut sought) = (0, None);
+        std::iter::from_fn(move || {
+            while sought.is_none() {
+                let statement = every.next()?;
+                if self.has(statement.graph) {
+                    return Some(statement);
+                }
+                others += 1;
+                if self.past(others) {
+                    sought = Some(self.sought(pattern));
+                }
+            }
+            sought.as_mut()?.next()
+        })
+    }
+
+    /// The first `wanted` one of the asserted statements in these graphs with `predicate`, by
+    /// object, as a scan over every graph has them.
+    pub fn first(
+        &self,
+        predicate: TermId,
+        mut wanted: impl FnMut(&EncodedQuad) -> bool,
+    ) -> Option<EncodedQuad> {
+        let mut pattern = QuadPattern::all();
+        pattern.predicate = Some(predicate);
+        let mut others = 0;
+        for statement in self.scan(&pattern, GraphSelector::Any) {
+            if self.has(statement.graph) {
+                if wanted(&statement) {
+                    return Some(statement);
+                }
+                continue;
+            }
+            others += 1;
+            if self.past(others) {
+                // Each graph's own first, read no further than the least found before it.
+                let own = self.each().filter(|&g| self.holds(&pattern, g));
+                return own.fold(None, |least: Option<EncodedQuad>, g| {
+                    (self.scan(&pattern, GraphSelector::Exact(g)))
+                        .take_while(|q| least.is_none_or(|least| q.object < least.object))
+                        .find(&mut wanted)
+                        .or(least)
+                });
+            }
+        }
+        None
     }
 }
 

@@ -5,7 +5,7 @@ The parsers of untrusted input (RDF in every format, SPARQL queries and updates,
 - no input makes the parser panic;
 - what parses is written back and read back the same.
 
-On stable Rust they run from corpora and mutations as a test (`cargo test -p nrese-fuzz`, and in `scripts/fuzz-campaign.sh`). Here they run guided by coverage, on nightly.
+On stable Rust they run from corpora and mutations as a test (`cargo test -p nrese-fuzz`, and in `scripts/check.sh seeds`). Here they run guided by coverage, on nightly.
 
 ```sh
 cargo install cargo-fuzz

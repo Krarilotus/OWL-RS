@@ -133,7 +133,7 @@ pub fn print<V: ReadView>(
         reasons.push("a text search, which standard SPARQL 1.1 doesn't have".to_owned());
     }
     let reserved = needed.clone().unwrap_or_default();
-    let gathered = crate::native::ql::gathered(pattern, needed.as_deref());
+    let gathered = crate::native::ql::gathered(pattern, needed.as_deref(), None);
     let pattern = gathered.as_ref().unwrap_or(pattern);
     let (rewritten, report) =
         // Without the data check: the printed query holds for any data.

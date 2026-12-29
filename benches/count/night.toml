@@ -8,7 +8,7 @@
 #   load      a bulk load of `data`, against one of `twice`, twice its size
 #   read      the perf lab's option that reads `data` and stores nothing, `calls` times
 #   fits      a memory limit in bytes under which the `query` has to be answered, once: not counted
-#   landing   a case of the landing plan, by its own calls
+#   landing   a case of the runner (src/), by its own calls
 #   planted   the row whose query this one runs too, 2 % more often on the head than it says
 # and `data` (a perf_lab generator; below, people=5000), `rows` of the answer and `value` of a one-row answer,
 # `route` (the operators the plan must have), `args` for the perf lab, `beside` (the ending of the file to
@@ -21,14 +21,21 @@
 #   rows      the number of rows: a LIMIT without an order, or a tie at its end, has more than one right answer
 # A query of some ten thousand instructions runs with the result cache at its default size, as on a server, and
 # `cache` says what every run has to be: "all hits", the same query again and again, or "no hits", each call about
-# another subject, put in the place of `subject`. A larger one runs without the cache: repeated, it would count
+# another subject, put in the place of `subject`, or, without one, the cache emptied before each call: so run the rows that count
+# what keeping an answer costs, whatever their size. Any other larger one runs without the cache: repeated, it would count
 # hits. limit-pattern and ask-pattern have no subject to change, so only the first kind. The hits stand for the
 # `route`: with the cache on, EXPLAIN shows what was kept and not the query's plan.
 
 [release]
+name = "v1.5.1"
+# The tag's own commit, or, where the tag isn't in this line's history, the commit of this line that has its tree. Keep the
+# form of `commit` and `tree`: scripts/lib/over-release.sh reads them too, here and below.
+commit = "825dab14f60eb19d3dd3fbf241a5a18cfba51ba1"
+tree = "c4c12933f9110258179ee8290f67546498357bbe"
+
+# The release that every row is still held against beside the last one (README.md, "Two releases").
+[first]
 name = "v1.5.0"
-# The commit of this line that has the tag's tree: the tag itself isn't in the line's history. Keep the form of
-# `commit`: scripts/lib/over-release.sh reads it too.
 commit = "177a1c070305f7be4c8789d46056333b9dfd27cf"
 tree = "c8fee816ad0f78f66e6242a5a367034819983b08"
 
@@ -103,10 +110,22 @@ inferred-whole = { case = "inferred-whole", crates = "query", query = "inferred-
 stated-whole = { case = "stated-whole", crates = "query", query = "inferred-whole/whole", data = "pages rows=100000 partners=3 inferred=2000", calls = 30, compare = "bag", rows = 1, value = "100000", route = ["scan"] }
 lookup-limit-again = { bound = 0.015, code = true, case = "lookup-limit", crates = "query", query = "lookup-limit/limit", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
 lookup-ask-again = { code = true, case = "lookup-ask", crates = "query", query = "lookup-ask/ask", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
+# What keeping its answer costs a query that nobody has asked: 2,000 rows with a computed value in each, and the same
+# rows without one. point-each is such a query with a small answer. A row whose answer isn't in the cache after its last
+# call has no count, and one whose sides keep a different number of parts isn't comparable. Each less its form without the
+# cache, computed and plain, is what the cache costs such a query: the keeping, the emptying before each call, and the longer
+# way of a query of one pattern, which goes without its join planning where there is no cache.
+# plain-times watches the writer's other way: a value that lies in its id, as integers and points in time do, isn't looked up
+# in the dictionary but decoded.
+computed = { case = "kept-answers", crates = "query", query = "kept-answers/computed", calls = 50, compare = "bag", rows = 2000, route = ["scan"] }
+kept-computed = { case = "kept-answers", crates = "query", query = "kept-answers/computed", calls = 50, compare = "bag", cache = "no hits", rows = 2000 }
+plain = { case = "kept-answers", crates = "query", query = "kept-answers/plain", calls = 100, compare = "bag", rows = 2000, route = ["scan"] }
+plain-times = { case = "kept-answers", crates = "query", query = "kept-answers/times", calls = 10, compare = "bag", rows = 10000, route = ["scan"] }
+kept-plain = { case = "kept-answers", crates = "query", query = "kept-answers/plain", calls = 100, compare = "bag", cache = "no hits", rows = 2000 }
 filter-regex = { case = "filter-regex", crates = "query", query = "filter-regex/ten", data = "labels rows=5000 bare=50", calls = 12, compare = "bag", rows = 1, value = "4950", route = ["key count"] }
 ten-patterns = { case = "ten-patterns", crates = "query", query = "ten-patterns/ten", data = "pages rows=100000 partners=1", calls = 30000, compare = "bag", cache = "all hits", rows = 1 }
 filter-ids = { case = "filter-ids", crates = "query", query = "filter-ids/or", data = "kinds rows=100000 keep=100", calls = 20, compare = "bag", rows = 1, value = "1000", route = ["filter"] }
-exists-ql = { code = true, case = "exists-ql", crates = "query", query = "exists-ql/exists", data = "outer rows=20 values=20 matches=20", args = ["--reason", "owl2-ql"], calls = 3000, compare = "bag", rows = 15, route = ["semi join"] }
+exists-ql = { code = true, case = "exists-ql", crates = "query", query = "exists-ql/exists", data = "outer rows=20 values=20 matches=20 foreign=200000", args = ["--reason", "owl2-ql"], calls = 3000, compare = "bag", rows = 15, route = ["semi join"] }
 exists-ql-large = { case = "exists-ql-large", crates = "query", query = "exists-ql-large/not-exists", data = "outer rows=300 values=100 matches=100000 apart=1", args = ["--reason", "owl2-ql"], calls = 100, compare = "bag", rows = 147, route = ["group walk"] }
 join-ql = { code = true, case = "tiny-ql", crates = "query", query = "tiny-ql/join", data = "tiny things=2000", args = ["--reason", "owl2-ql"], calls = 1000, compare = "bag", rows = 20, route = ["union", "index join"] }
 search-ql = { case = "tiny-ql", crates = "query", query = "tiny-ql/search", data = "tiny things=2000", args = ["--reason", "owl2-ql"], calls = 1000, compare = "bag", rows = 2, route = ["union", "text search"] }

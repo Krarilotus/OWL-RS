@@ -216,7 +216,7 @@ fn sources(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
 
 /// Program selection, assessment and replica entailment share one setting decision.
 #[test]
-fn ql_setting_has_one_decider() {
+fn checkout_ql_setting_has_one_decider() {
     let crates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
     for krate in ["nrese-store", "nrese-server"] {
         let root = crates.join(krate);
@@ -300,7 +300,7 @@ fn product(text: &str) -> String {
 /// change of a repository's rules, twice: after the new inferences, or the old ones again,
 /// were made.
 #[test]
-fn only_a_change_of_rules_builds_a_pipeline_without_settling_the_inferences() {
+fn checkout_only_a_change_of_rules_builds_a_pipeline_without_settling_the_inferences() {
     let crates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut calls = Vec::new();
     for krate in ["nrese-store", "nrese-server"] {
@@ -342,7 +342,7 @@ fn enclosing_fn<'a>(lines: &[&'a str], at: usize) -> &'a str {
 /// loads, rematerialisation and a replica's log commit through operations of their own
 /// (`bulk_load`, `rematerialise`, `apply_replication_log`), not transactions.
 #[test]
-fn no_public_method_commits_outside_the_pipeline() {
+fn checkout_no_public_method_commits_outside_the_pipeline() {
     let crates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut files = Vec::new();
     for krate in ["nrese-store", "nrese-server"] {

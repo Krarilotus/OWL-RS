@@ -70,7 +70,7 @@ est_min = 20
 | `route` | the plan or engine path the case must take: `path = "OP VALUE"` (`==`, `<=`, `>=`, `has`, `lacks`) |
 | `expect` | `{ answers = [SYSTEM, ...] }`: the reference systems the comparators' captured answers are checked against, in order (the first with a complete, stable answer, confirmed by the next; never NRESE: [../suite/suitekit/answers.py](../suite/suitekit/answers.py)); default jena, oxigraph, virtuoso, qlever. Single answers the case checks (`q.NAME.value`, `q.NAME.rows`) are known answers to every system |
 | `reference` | a reference taxonomy file for the classification cases |
-| `phases` | a classifier tool's case (`classify-el`, `classify-horn`): the phases it is compared by; default all the tool prints and `wall`, the process's whole run as the harness times it (below, "What the tool can resolve"). A case that leaves one out declares `wall` too. A server's case (`endpoint-classify`, `endpoint-consistency`) has its request alone and no `wall`: it declares `["request"]`. The others stay in each record and report |
+| `phases` | a classifier tool's case (`classify-el`, `classify-horn`): the phases it is compared by; default all the tool prints and `wall`, the process's whole run as the harness times it (below, "What the tool can resolve"). A case that leaves one out declares `wall` too. The others stay in each record and report. A server's case (`endpoint-classify`, `endpoint-consistency`) has its request alone and no `wall`: it declares `["request"]` |
 | `older` | `{ "v1.5.0" = { check = { "reason.inferred" = N }, why = "REASON" } }`: the count an earlier release gives where `check` pins another, a number and never a query's rows. A release gate checks that release's side against it, and no other side ([../PROTOCOL.md](../PROTOCOL.md) §5) |
 | `absent` | `{ "v1.5.0" = "CAPABILITY" }`: a release-gate baseline, by its release (`base` and `main` mean the two builds before v1.5.0), whose product lacks what the case needs; the gate declares no hypothesis against it and the verdict names it "main has no CAPABILITY" ([../PROTOCOL.md](../PROTOCOL.md) §5). A baseline that has it but whose measurement build can't run it is absent only by the maintainer's entry in [../release-tradeoffs.toml](../release-tradeoffs.toml) |
 | `outcome`, `known`, `frontier` | a known product issue: the outcome a run ends as (`memory-limit`, `gave-up`, `timeout`, `unsupported`, `wrong`), what the issue is (required with an outcome), and the settings to run it once more past its limit (`cap_gb`, `timeout_s`) |
@@ -111,6 +111,8 @@ Paths in a perf-lab result: `reason.inferred`, `reason.rounds`, `reason.p50_ms`,
   what it names. `commits` and `merges` tell how many there were.
 - `q.QUERY.cache_hits`: with `--cache-hits`, what the result cache (`--cache-bytes`) answered in the
   query's timed runs, whole results and parts. 0 where a case says that its queries never repeat.
+- `q.QUERY.cache_entries`: with `--empty-cache`, what the query's last run left in the cache that was
+  emptied before it. 0 where nothing of it is kept.
 - `recall`, `recall_worst`: of a vector case, the share of the true nearest its five queries found, and
   the worst query's own. Read from the answers each side's perf lab writes.
 - `gate.proof`: with `--shacl-gate`, `held` where the SHACL commit gate did what the setting says:

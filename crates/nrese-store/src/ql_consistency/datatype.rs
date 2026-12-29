@@ -7,34 +7,9 @@ use nrese_xsd::owl::{Datatype, Value, ValueSet};
 
 pub(super) type QlDatatype = Datatype;
 
-fn range(datatype: Datatype) -> bool {
-    use Datatype::*;
-    matches!(
-        datatype,
-        Literal
-            | PlainLiteral
-            | XmlLiteral
-            | Real
-            | Rational
-            | Decimal
-            | Integer
-            | NonNegativeInteger
-            | String
-            | NormalizedString
-            | Token
-            | NmToken
-            | Name
-            | NcName
-            | HexBinary
-            | Base64Binary
-            | AnyUri
-            | DateTime
-            | DateTimeStamp
-    )
-}
-
+/// A datatype a QL range may name: one of QL's datatypes (the profile's own list).
 pub(super) fn from_iri(iri: &str) -> Option<Datatype> {
-    Datatype::from_iri(iri).filter(|&datatype| range(datatype))
+    Datatype::from_iri(iri).filter(|&datatype| nrese_owl::profile::el_ql_datatype(datatype))
 }
 
 pub(super) fn within(narrower: Datatype, wider: Datatype) -> bool {

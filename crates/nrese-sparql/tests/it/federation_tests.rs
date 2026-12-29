@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use nrese_engine::{Engine, EngineConfig};
 use nrese_rdf::{BlankNode, GraphName, Literal, NamedNode, Quad, Term, Triple, Variable};
 use nrese_sparql::{
-    QueryEvaluationError, QueryOptions, QueryResults, ServiceCall, ServiceClient, ServiceResults,
-    Services, evaluate_query, explain_query,
+    CancellationToken, QueryEvaluationError, QueryOptions, QueryResults, ServiceCall,
+    ServiceClient, ServiceResults, Services, evaluate_query, explain_query,
 };
 use nrese_sparql_syntax::SparqlParser;
 
@@ -84,6 +84,95 @@ fn data() -> (Vec<Quad>, Vec<Quad>) {
         ));
     }
     (local, remote)
+}
+
+/// Spec (SPARQL 1.1 Federated Query §4; docs/design/ql-rewriting.md §3): an `EXISTS` that calls an endpoint calls it as
+/// often under OWL 2 QL as without it, also where one solution outside has a value for a search's node and one hasn't.
+#[test]
+fn an_exists_with_a_search_and_a_service_asks_it_as_often_when_rewritten() {
+    use nrese_sparql::ql::{Closure, QlRewriting};
+    let mut tx_data = data();
+    let label = Literal::new_simple_literal("alpha");
+    tx_data.0.push(Quad::new(
+        ex("a"),
+        ex("label"),
+        label,
+        GraphName::DefaultGraph,
+    ));
+    let local = engine(&tx_data.0);
+    let schema = "PREFIX ex: <http://example.com/> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+        PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> INSERT DATA { ex:a a ex:C .
+        ex:C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:p ; owl:someValuesFrom owl:Thing ] }";
+    let update = SparqlParser::new().parse_update(schema).unwrap();
+    let mut tx = local.transaction();
+    nrese_sparql::apply_update(&mut tx, &update, &nrese_sparql::UpdateOptions::default()).unwrap();
+    tx.commit().unwrap();
+    let text = format!(
+        "PREFIX ex: <http://example.com/> PREFIX luc: <http://www.ontotext.com/owlim/lucene#>
+        SELECT ?k {{ VALUES (?k ?z) {{ (1 ex:a) (2 UNDEF) }} FILTER EXISTS {{ ?z ex:p _:m ; luc:idx \"alpha\" .
+        ex:a ex:p _:m ; luc:score ?r . SERVICE <{REMOTE}> {{ ex:city1 ex:country ?c }} }} }}"
+    );
+    let asked = [false, true].map(|ql| {
+        let endpoint = Arc::new(Endpoint {
+            engine: engine(&tx_data.1),
+            queries: Mutex::default(),
+            fail: false,
+        });
+        let options = QueryOptions {
+            services: Some(Services(endpoint.clone())),
+            ql: ql.then(|| Arc::new(QlRewriting::new(Closure { lists: true }))),
+            ..QueryOptions::default()
+        };
+        rows(&local, &text, &options).unwrap();
+        endpoint.queries.lock().unwrap().len()
+    });
+    assert!(asked[0] > 0 && asked[0] == asked[1], "{asked:?}");
+}
+
+/// Spec (SPARQL 1.1 §18.6): no solution is left to test, so no endpoint is asked: also where the query itself chooses
+/// between two by `BOUND`, and the call stands in an `EXISTS` inside the one chosen.
+#[test]
+fn a_choice_by_bound_over_no_solutions_asks_no_endpoint() {
+    let call = format!("SERVICE <{REMOTE}> {{ ?s ?p ?o }}");
+    for (text, asked) in [
+        (
+            format!(
+                "SELECT ?x {{ VALUES ?x {{}} FILTER(IF(BOUND(?x), true, EXISTS {{ FILTER EXISTS {{ {call} }} }})) }}"
+            ),
+            0,
+        ),
+        (
+            format!(
+                "SELECT ?x {{ VALUES ?x {{}} FILTER(IF(BOUND(?x), EXISTS {{ {call} }}, EXISTS {{ {call} }})) }}"
+            ),
+            0,
+        ),
+        (
+            format!(
+                "SELECT ?k {{ VALUES ?k {{ 1 }} FILTER(IF(BOUND(?x), true, EXISTS {{ {call} }})) }}"
+            ),
+            1,
+        ),
+    ] {
+        for as_written in [false, true] {
+            let endpoint = Arc::new(Endpoint {
+                engine: engine(&data().1),
+                queries: Mutex::default(),
+                fail: false,
+            });
+            let options = QueryOptions {
+                services: Some(Services(endpoint.clone())),
+                as_written,
+                ..QueryOptions::default()
+            };
+            rows(&engine(&[]), &text, &options).unwrap();
+            assert_eq!(
+                endpoint.queries.lock().unwrap().len(),
+                asked,
+                "{as_written}: {text}"
+            );
+        }
+    }
 }
 
 fn engine(quads: &[Quad]) -> Engine {
@@ -548,6 +637,56 @@ fn service_sends_the_same_iris_under_base() {
             reparsed.to_string().contains(want_iri),
             "sent query lost {want_iri}: {sent}"
         );
+    }
+}
+
+/// Spec: `ServiceClient::select`: SILENT ignores a failed call, whosever fault it is. It doesn't
+/// ignore the query's cancellation, and a call that fails once the query is cancelled is that.
+#[test]
+fn every_failed_call_is_silenced_alike_but_none_that_a_cancellation_stopped() {
+    type Kind = fn(Box<dyn std::error::Error + Send + Sync>) -> QueryEvaluationError;
+    /// Fails each call as `.0`, after it cancelled the query if told so.
+    struct Failing(Kind, Option<CancellationToken>);
+    impl ServiceClient for Failing {
+        fn select(
+            &self,
+            _: &str,
+            _: &str,
+            _: ServiceCall<'_>,
+        ) -> Result<ServiceResults, QueryEvaluationError> {
+            self.1.iter().for_each(CancellationToken::cancel);
+            Err(self.0("down".into()))
+        }
+    }
+    let kinds: [Kind; 3] = [
+        QueryEvaluationError::Service,
+        QueryEvaluationError::ServiceTimedOut,
+        QueryEvaluationError::ServiceRefused,
+    ];
+    let local = engine(&[]);
+    for kind in kinds {
+        for cancels in [false, true] {
+            let token = CancellationToken::new();
+            let client = Failing(kind, cancels.then(|| token.clone()));
+            let options = QueryOptions {
+                services: Some(Services(Arc::new(client))),
+                resources: nrese_sparql::Resources {
+                    cancellation: Some(token),
+                    ..Default::default()
+                },
+                ..QueryOptions::default()
+            };
+            let told = |service: &str| {
+                let query = format!("SELECT * WHERE {{ {service} <{REMOTE}> {{ ?s ?p ?o }} }}");
+                rows(&local, &query, &options).map(|rows| rows.len())
+            };
+            let cancelled = Err(QueryEvaluationError::Cancelled.to_string());
+            let failed = Err(kind("down".into()).to_string());
+            // SILENT first: the first call cancels the query for good.
+            let silent = if cancels { cancelled.clone() } else { Ok(1) };
+            assert_eq!(told("SERVICE SILENT"), silent, "{failed:?}, {cancels}");
+            assert_eq!(told("SERVICE"), if cancels { cancelled } else { failed });
+        }
     }
 }
 

@@ -264,6 +264,42 @@ fn a_replica_takes_the_conversion_from_its_primary() {
     assert_eq!(replica.current_revision(), primary.current_revision());
 }
 
+/// Spec (`budgets.pattern_text`, `budgets.pattern_work`): the conversion reads the stored shapes within
+/// the store's limits on a pattern, as a write does. Shapes past one can't be read, so nothing is
+/// converted, and the next open within the limits converts.
+#[test]
+fn a_conversion_reads_the_shapes_within_the_stores_limits_on_patterns() {
+    let dir = tempfile::tempdir().expect("dir");
+    let sh = |name: &str| NamedNode::new_unchecked(format!("http://www.w3.org/ns/shacl#{name}"));
+    let shape = |predicate: NamedNode, object: Term| {
+        let graph = NamedNode::new_unchecked(DEFAULT_SHAPES_GRAPH);
+        Quad::new(iri("shape"), predicate, object, graph)
+    };
+    written(
+        dir.path(),
+        &[
+            quad("s", "p", untagged(rdf::LANG_STRING)),
+            shape(rdf::TYPE.into_owned(), sh("NodeShape").into()),
+            shape(sh("targetObjectsOf"), iri("p").into()),
+            shape(sh("pattern"), Literal::from("x?").into()),
+        ],
+    );
+    let plain = "<urn:s> <urn:p> \"x\" .".to_owned();
+    for (text, converted) in [(1, false), (2, true)] {
+        let store = StoreService::new(StoreConfig {
+            shacl_gate: ShaclGate::Enforce(GateSeverity::Violation),
+            pattern_limits: nrese_sparql::value::PatternLimits {
+                text,
+                ..Default::default()
+            },
+            ..StoreConfig::on_disk(dir.path())
+        })
+        .expect("the store opens");
+        let held = lines(&store);
+        assert_eq!(held.contains(&plain), converted, "{text}: {held:#?}");
+    }
+}
+
 /// Spec: under an enforcing gate, a shape that asks for `rdf:langString` took the old literal
 /// and doesn't take the plain string. The conversion tells the violation, the store opens
 /// converted all the same, a validation reports the violation, and the gate, which refuses what a commit introduces, lets

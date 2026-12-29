@@ -57,7 +57,7 @@ fn engine() -> Engine {
     engine
 }
 
-fn select(engine: &Engine, query: &str) -> Vec<Vec<Option<Term>>> {
+pub(super) fn select(engine: &Engine, query: &str) -> Vec<Vec<Option<Term>>> {
     let text = format!("{PREFIXES}{query}");
     let query = SparqlParser::new()
         .parse_query(&text)
@@ -1023,6 +1023,50 @@ fn geometry_literals_are_read_to_a_fixed_depth() {
         wrong.push(format!("related: {related:?}"));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (OGC 22-047r1, 10.8.1.1 and 10.9.39): EPSG:4326 is latitude first under each of its names,
+/// and a shape keeps the name its literal uses.
+#[test]
+fn epsg_4326_is_latitude_first_under_each_of_its_names() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    for name in [
+        "http://www.opengis.net/def/crs/EPSG/0/4326",
+        "http://www.opengis.net/def/crs/EPSG/8.9.2/4326",
+        "urn:ogc:def:crs:EPSG::4326",
+    ] {
+        let there = format!("'<{name}> POINT(52 13)'^^geo:wktLiteral");
+        let rows = select(
+            &engine,
+            &format!(
+                "SELECT (geof:sfEquals({there}, 'POINT(13 52)'^^geo:wktLiteral) AS ?same) \
+                 (STR(geof:getSRID({there})) AS ?system) (STR(geof:asWKT({there})) AS ?text) WHERE {{}}"
+            ),
+        );
+        let found: Vec<_> = rows[0].iter().flatten().map(ToString::to_string).collect();
+        let text = |t: &str| Literal::from(t).to_string();
+        let same = Literal::from(true).to_string();
+        assert_eq!(
+            found,
+            [same, text(name), text(&format!("<{name}> POINT(52 13)"))]
+        );
+    }
+}
+
+/// Spec (OGC 22-047r1, 10.9.25): a length is measured between places. A coordinate that isn't a number
+/// names none, and there is none past a pole: no value, whatever else the shape holds.
+#[test]
+fn a_length_needs_places() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let line = |points: &str| format!("<LineString><posList>{points}</posList></LineString>");
+    let gml = |inside: &str| format!("'<MultiGeometry>{inside}</MultiGeometry>'^^geo:gmlLiteral");
+    let good = format!("<geometryMember>{}</geometryMember>", line("0 0 0 1"));
+    let bad = format!("<geometryMember>{}</geometryMember>", line("0 0 NaN 1"));
+    let length =
+        |shape: String, unit| number(&engine, &format!("geof:length({shape}, uom:{unit})"));
+    assert_eq!(length(gml(&good), "degree"), Some(1.0));
+    assert_eq!(length(gml(&(good + &bad)), "degree"), None);
+    assert_eq!(length(wkt("LINESTRING(0 0, 1 91)"), "metre"), None);
 }
 
 /// GeoJSON and GML literals take part like WKT ones: in relations as triple patterns, in

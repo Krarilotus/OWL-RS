@@ -39,7 +39,9 @@ pub enum EngineError {
     TransactionTooLarge { bytes: u64 },
     #[error("data directory {0} is locked by another process")]
     Locked(std::path::PathBuf),
-    #[error("an unfinished restore: empty the directory and restore again")]
+    #[error(
+        "an unfinished restore: a restore of the image alone finishes when the same is run again. To restore another image there, delete restore.pending, checkpoint-*.nck, checkpoint-*.nck.placing and wal/ in this directory, and nothing else; a point-in-time restore also needs wal-cut/ deleted and then an empty directory, which a server's own directory is not"
+    )]
     UnfinishedRestore,
     #[error("{0} uses an unsupported storage format; reload the data into a new directory")]
     UnsupportedFormat(std::path::PathBuf),

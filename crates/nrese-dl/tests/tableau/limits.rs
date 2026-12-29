@@ -148,6 +148,11 @@ const NOT_BUDGETS: &[(&str, &str, &str)] = &[
         "atoms per rule of U1, folded exactly",
     ),
     (
+        "bounds/tables.rs",
+        "ROWS",
+        "pairs of one role worth a table in U1, a route threshold",
+    ),
+    (
         "bounds/upper.rs",
         "MAX_HEAD",
         "atoms per rule head of U1, split exactly",
@@ -199,6 +204,17 @@ const NOT_BUDGETS: &[(&str, &str, &str)] = &[
         "dl/bounds_carry.rs",
         "PROBE_UNITS",
         "work one carry-over probe does, past which the commit reads",
+    ),
+    (
+        "dl/bounds_plain.rs",
+        "STANDING",
+        "statements looked at for one that keeps a name's kind, past which a pending read reads \
+         the ontology",
+    ),
+    (
+        "dl/bounds_plain.rs",
+        "HEADERS",
+        "ontology nodes read once for a pending change, past which each subject is looked up",
     ),
     (
         "dl/source.rs",
@@ -343,7 +359,7 @@ fn literal_budget(line: &str) -> bool {
 }
 
 #[test]
-fn no_literal_budget_hides_in_the_dl_sources() {
+fn checkout_no_literal_budget_hides_in_the_dl_sources() {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     for dir in ["src", "examples", "../nrese-store/src/dl"] {

@@ -970,4 +970,25 @@ mod tests {
         }
         assert!(decoded > 100_000, "{decoded} decoded");
     }
+
+    /// The packed table's bounds are the datatype map's (Structural Specification §4.1),
+    /// each cut to what 64 bits hold: its limits are its own, its datatypes' ranges not.
+    #[test]
+    fn the_packed_integer_bounds_are_the_maps() {
+        let cut = |bound: Option<i128>, end: i64| {
+            bound.map_or(end, |b| b.clamp(i64::MIN.into(), i64::MAX.into()) as i64)
+        };
+        for (datatype, min, max) in DERIVED {
+            let map = nrese_xsd::owl::Datatype::from_iri(datatype.as_str())
+                .and_then(nrese_xsd::owl::Datatype::integer_bounds);
+            let Some((lo, hi)) = map else {
+                panic!("{datatype} is no integer datatype of the map");
+            };
+            assert_eq!(
+                (min, max),
+                (cut(lo, i64::MIN), cut(hi, i64::MAX)),
+                "{datatype}"
+            );
+        }
+    }
 }

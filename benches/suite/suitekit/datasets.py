@@ -19,7 +19,6 @@ from __future__ import annotations
 import argparse
 import datetime
 import hashlib
-import subprocess
 import tomllib
 from pathlib import Path
 
@@ -218,7 +217,7 @@ def main(argv: list[str], workloads: dict, root: Path) -> int:
     standard = standard_inputs(root, workloads)
     total = sum(listing.values())
     catalogued = sum(listing.get(f, 0) for f in by_file)
-    print(f"budget {catalog['budget_gb']} GB; volume {catalog['volume']}: {gib(total)} GiB in {len(listing)} files, "
+    print(f"budget {catalog['budget_gb']} GB; {args.data or f'volume {store.volume}'}: {gib(total)} GiB in {len(listing)} files, "
           f"{gib(catalogued)} GiB catalogued\n")
     print(f"{'file':44} {'GiB':>7}  {'state':10} workload/tier")
     for f in sorted(set(listing) | set(by_file) | set(standard)):

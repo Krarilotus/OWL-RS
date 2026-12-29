@@ -27,13 +27,15 @@ from suitekit.workloads import Plan  # noqa: E402
 READS = ("benches/",)
 
 
-def competed(case: dict, runs: int, run_case=None, docker=None, suite=None, failing=None, then=()) -> tuple[dict, list[list[str]]]:
+def competed(case: dict, runs: int, run_case=None, docker=None, suite=None, failing=None, then=(),
+             counts_only=False) -> tuple[dict, list[list[str]]]:
     """`fast.py compete` on CASE alone: its entry in compete.json, and the argv of every suite run it starts. Nothing
     runs: NRESE's own runs are `run_case`'s records, its containers `docker`'s answers, a suite run is `suite`'s (its
     options) and leaves no rows; `failing`: a suite run ends with this code, having said this much; `then`: the cases
-    asked for after it. The entry's `exit` is compete's own exit code."""
+    asked for after it. The entry's `exit` is compete's own exit code, its `programs` those of the build that the image
+    is asked about (clib.py)."""
     done = subprocess.CompletedProcess([], 0, "", "")
-    suites = []
+    suites, asked = [], []
 
     def launch(start, command, **kwargs):
         if command[0] == "git":
@@ -49,13 +51,13 @@ def competed(case: dict, runs: int, run_case=None, docker=None, suite=None, fail
         return subprocess.CompletedProcess(command, failing[0], "", "") if failing else done
 
     args = SimpleNamespace(cases=",".join(c["name"] for c in (case, *then)), areas=None, systems=None, runs=runs, licensed=False,
-                           counts_only=False)
+                           counts_only=counts_only)
     with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as patched:
         root = Path(tmp).resolve()
         for target, name, value in (
                 (fast, "load_cases", lambda: [case, *then]), (fast, "ensure_data", lambda spec: {}),
                 (fast.manifest, "git", lambda root: {}),
-                (fast, "pin_images", lambda tags: None), (fast, "pinned", lambda tag: tag),
+                (fast, "pin_images", lambda tags, programs=(): asked.extend(programs)), (fast, "pinned", lambda tag: tag),
                 (fast, "quiet_slot", lambda what: contextlib.nullcontext({})), (fast, "SCRATCH", root / "scratch"),
                 (fast, "run_case", run_case), (fast, "docker", docker or (lambda argv, **kwargs: done)),
                 (fast.hosts, "launch", launch), (compete, "results_home", lambda: root)):
@@ -63,7 +65,8 @@ def competed(case: dict, runs: int, run_case=None, docker=None, suite=None, fail
         (root / "scratch").mkdir()
         code = compete.compete(args)
         report = json.loads(next(root.glob("*/compete.json")).read_text(encoding="utf-8"))
-    return {**report["cases"][case["name"]], "exit": code, "nrese": report.get("nrese"), "cores": report.get("cores")}, suites
+    return {**report["cases"][case["name"]], "exit": code, "nrese": report.get("nrese"), "cores": report.get("cores"),
+            "programs": set(asked)}, suites
 
 
 class TheSameWork(unittest.TestCase):
@@ -395,7 +398,8 @@ class Sides:
         status, ms, answer = next(self.readings["nrese"])
         (path,) = case.get("check") or {"answer": None}
         checks = [{"path": path, "expected": answer, "got": answer, "ok": True}] if case.get("check") else []
-        return {"status": status, "metric": ms, "checks": checks, "notes": [], "result": {"answer": answer}}
+        # `read` and `write` as every classifier of ours prints them.
+        return {"status": status, "metric": ms, "checks": checks, "notes": [], "result": {"answer": answer, "read": 0.0, "write": 0.0}}
 
     def docker(self, argv, **kwargs):
         done = subprocess.CompletedProcess(argv, 0, "", "")
@@ -405,13 +409,16 @@ class Sides:
             manifest, results = (Path(mounts["/out"]) / argv[argv.index("batch") + i].removeprefix("/out/") for i in (1, 2))
             rows = []
             for line in manifest.read_text(encoding="utf-8").splitlines():
-                case, system, task, _ = line.split("\t")
+                case, system, task, file = line.split("\t")
+                if file == "/work/" + fast.data_file(compete.START).removeprefix("/fast/"):  # a process's own start
+                    rows.append("\t".join((case, system, task, "consistent", "7", "", "")) + "\n")
+                    continue
                 self.order.append(system)
                 status, ms = next(self.readings[system])
                 if status == "killed":  # at the memory cap: the task it was on has no row
                     done.returncode = 137
                     break
-                rows.append("\t".join((case, system, task, status, str(ms), "")) + "\n")
+                rows.append("\t".join((case, system, task, status, str(ms), "", "convert=40ms axioms=3" if system == "konclude" else "")) + "\n")
                 if status == "timeout":  # Runner.java writes the row, then leaves the rest to a fresh JVM
                     done.returncode = 3
                     break
@@ -440,6 +447,15 @@ class Repeats(unittest.TestCase):
         # A repetition is a fresh process on NRESE's side too: its own repeats inside one would warm it alone.
         self.assertEqual([(c["repeat"], c["cap_gb"]) for c in sides.cases], [(1, compete.DL_MEMORY_GB)] * 3)
         self.assertIn("reading the file", found["span"])
+
+    def test_what_lies_beside_a_process_s_clock_is_on_record_and_its_own_start_too(self):
+        """Konclude is a process of its own: its start is inside its time, our conversion of the file isn't."""
+        sides = Sides([("ok", 2.0, "consistent")], hermit=[("consistent", 30)], konclude=[("consistent", 50)])
+        found = competed(DL, 1, sides.run_case, sides.docker)[0]["comparisons"]["dl"]
+        konclude, hermit = found["results"]["konclude"], found["results"]["hermit"]
+        self.assertEqual((konclude["ms"], konclude["start_ms"], konclude["runs"][0]["beside"]), (50.0, 7.0, "convert=40ms axioms=3"))
+        self.assertNotIn("start_ms", hermit)
+        self.assertIn("start_ms", found["span"])
 
     def test_a_reasoner_that_ran_out_of_time_never_ends_the_next_one(self):
         # A reasoner behind one that timed out was recorded as a timeout of exactly the limit and never started.
@@ -478,6 +494,59 @@ class Repeats(unittest.TestCase):
                 sides = Sides([(status, 2.0, "consistent")], hermit=[("consistent", 30)])
                 case = {**DL, "systems": ["hermit:dl"], **({"outcome": declared} if declared else {})}
                 self.assertEqual(competed(case, 1, sides.run_case, sides.docker)[0]["exit"], code)
+
+    def test_every_tool_of_ours_is_timed_from_the_file_to_its_answer(self):
+        """A reference's time holds its reading of the file and ends with its answer, so each tool's does, whatever its case is timed by:
+        `classify` counts the writing of its result too, `context_classify` leaves its reading out, the server its load."""
+        parts = {"read": 5.0, "write": 30.0, "load_ms": 40.0}
+        for tool, ms in (("classify-el", 70.0), ("classify-horn", 105.0), ("endpoint-classify", 140.0), ("endpoint-consistency", 100.0), ("tableau", 100.0)):
+            record = {"status": "ok", "metric": 100.0, "result": {**parts, "hash": "h"}}
+            with self.subTest(tool), patch.object(fast, "run_case", return_value=record):
+                self.assertEqual(compete.nrese_reading({"name": "c", "tool": tool}, 1)["ms"], ms)
+
+    def test_the_limit_holds_until_nrese_s_answer_whatever_tool_gives_it(self):
+        """As for a reference: an answer inside the limit counts with its time, one after it is a timeout, though the process was given
+        longer. The classifiers write their result after the answer and have room for it; the tableau's own limit starts late."""
+        for tool, given in (("classify-el", 120 + compete.BESIDE_S), ("classify-horn", 120 + compete.BESIDE_S), ("tableau", 120), ("endpoint-consistency", 120)):
+            for metric, ends in ((119_000.0, ("ok", 119_000.0)), (121_000.0, ("timeout", None))):
+                record = {"status": "ok", "metric": metric, "result": {"read": 0.0, "write": 0.0, "hash": "h"}}
+                with self.subTest(tool=tool, metric=metric), patch.object(fast, "run_case", return_value=record) as run:
+                    found = compete.nrese_reading({"name": "c", "tool": tool, "timeout_s": 120}, 1)
+                    self.assertEqual((found["status"], found["ms"]), ends)
+                    self.assertEqual(found["answer"] is None, ends[1] is None)
+                    self.assertEqual(run.call_args.args[0]["timeout_s"], given)
+
+    def test_an_answer_we_could_not_read_is_no_timeout_and_the_runner_has_room_to_say_so(self):
+        """The runner's words stand in the record, without a time; it is waited for past the reasoner's limit and its own."""
+        why = "answered in 48.0 s, our reading of the answer ended at its limit"
+
+        def runner(what, argv, timeout, memory_gb, name):
+            waited.append(timeout)
+            (fast.SCRATCH / "w.results.tsv").write_text(f"c\thermit\tclassify\terror\t48000\t{why}\t\n", encoding="utf-8")
+
+        waited = []
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fast, "SCRATCH", Path(tmp)), patch.object(fast, "pinned", side_effect=str), \
+                patch.object(fast, "data_file", return_value="/fast/c.nt"), patch.object(compete, "comparator", side_effect=runner):
+            found = compete.dl_reading({"name": "c", "data": "x", "timeout_s": 120}, "hermit", "classify", "w", 1)
+        self.assertEqual((found["status"], found["answer"], found["ms"], found["detail"]), ("error", None, None, why))
+        self.assertGreater(waited[0], 120 + compete.BESIDE_S)
+
+    def test_a_printer_or_an_export_of_ours_that_failed_fails_the_comparison_and_no_store_runs(self):
+        """The printer ends with 1 both where a printed query answers differently, which it then says, and where it broke off:
+        the queries it never reached would be missing without a word."""
+        line = "q01       paths            3        3  yes  complete          90      1.0      1.0      1.0"
+        head, differ = f"query form\n{line}", "1 printed queries answer differently"
+        case = {"name": "ql", "semantics": "owl2-ql", "data": "graph nodes=4", "cap_gb": 4, "metric": "sum_p50_ms", "queries": "lubm", "check": {}, "rewrite": "expressible"}
+        for pair, code, out, err, failed in (("rewritten", 0, head, "", False), ("rewritten", 1, head, differ, False), ("rewritten", 1, head, "Error: no room", True),
+                                             ("rewritten", 137, "", "", True), ("closure", 0, "", "", False), ("closure", 3, "", "no room", True)):
+            with self.subTest(pair=pair, code=code, err=err), patch.object(fast, "container", return_value=(code, out, err, 1.0)), \
+                    patch.object(compete, "printed_dir", return_value=Path("printed")):
+                # No closure lies there from before: `test -s` finds none.
+                found, suites = competed({**case, "systems": [f"qlever:{pair}"]}, 1, docker=lambda argv, **_: subprocess.CompletedProcess(argv, int("test" in argv), "", ""))
+                self.assertEqual(not suites, failed)
+                self.assertEqual([why for why in found["no_runner"] if "NRESE's" in why and " failed" in why] != [], failed)
+                if failed:  # else the stand-in for the suite, which leaves no rows, decides the exit
+                    self.assertEqual(found["exit"], 1)
 
     def test_nemo_and_nrese_reason_once_in_every_repetition(self):
         sides = Sides([("ok", ms, "42") for ms in (3.0, 1.0, 2.0)], nemo=[(30, 42), (10, 42), (20, 42)])
@@ -553,6 +622,31 @@ class ReasonsWhenAsked(unittest.TestCase):
                 self.assertEqual((found["nrese_query_ms"], found["their_query_ms"]), (10.0, 40.0) if judged else (None, None))
                 for record in (entry, found):
                     self.assertEqual("reasons when it is first asked" in record.get("why", ""), not judged)
+
+
+class AskedPrograms(unittest.TestCase):
+    """The image is asked about the programs that the comparison starts, no others: a build made on a newer host is
+    refused for a program that would not start, never for one that isn't used."""
+    LAB, SERVER, PRINTER = "release/examples/perf_lab", "release/nrese-server", "release/examples/ql_print_check"
+    STORE = {"name": "lookups", "semantics": "none", "data": "social people=10", "queries": "@none", "cap_gb": 4,
+             "metric": "sum_p50_ms", "check": {}}
+
+    def programs(self, systems: list[str], counts_only: bool = False) -> set[str]:
+        return competed({**self.STORE, "systems": systems}, 1, counts_only=counts_only)[0]["programs"]
+
+    def test_beside_a_store_the_server_too(self):
+        self.assertEqual(self.programs(["jena:plain"]), {self.LAB, self.SERVER})
+
+    def test_for_rewritten_queries_their_printer_too(self):
+        self.assertEqual(self.programs(["jena:rewritten"]), {self.LAB, self.SERVER, self.PRINTER})
+
+    def test_for_the_counts_alone_no_server(self):
+        self.assertEqual(self.programs(["jena:plain", "jena:rewritten"], counts_only=True), {self.LAB, self.PRINTER})
+
+    def test_beside_a_reasoner_the_case_s_own_tool(self):
+        sides = Sides([("ok", 2.0, "consistent")], hermit=[("consistent", 30)])
+        found, _ = competed({**DL, "systems": ["hermit:dl"]}, 1, sides.run_case, sides.docker)
+        self.assertEqual(found["programs"], {self.LAB, "release/examples/tableau_consistency"})
 
 
 class StoppedRuns(unittest.TestCase):

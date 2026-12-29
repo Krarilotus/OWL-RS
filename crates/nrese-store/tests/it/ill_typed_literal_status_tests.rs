@@ -12,7 +12,8 @@ use crate::support::Writes;
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
 use nrese_store::{
     ConsistencyStatus, MutationCommand, MutationPipeline, MutationTicket, Requester,
-    SolutionsResultFormat, SparqlQueryRequest, SparqlUpdateRequest, StoreConfig, StoreService,
+    SolutionsResultFormat, SparqlQueryRequest, SparqlUpdateRequest, StatementOp, StatementsRequest,
+    StoreConfig, StoreService,
 };
 
 const PREFIXES: &str = "PREFIX : <http://example.org/> \
@@ -309,6 +310,77 @@ fn a_store_reopened_without_a_rebuild_still_withholds() {
         }
     }
     assert_none(&unmet, "a reopened store is told otherwise");
+}
+
+/// Spec (docs/spec/reasoning-semantics.md, a read inside a transaction reads its pending
+/// statements): a read inside a transaction that deleted the ill-typed literal's last statement
+/// isn't told that the store holds that literal, and one inside another transaction still is.
+#[test]
+fn a_literal_a_transaction_deleted_is_not_named_inside_it() {
+    let pipeline = open("owl2-dl", None);
+    update(&pipeline, "INSERT DATA { :a :d \"abc\"^^xsd:integer }");
+    let store = pipeline.store();
+    let (_, reasons) = read(store);
+    let named = |reasons: &[String]| reasons.iter().any(|r| r.contains("\"abc\""));
+    assert!(named(&reasons), "setup: {reasons:?}");
+    let request = SparqlQueryRequest::all(format!("{PREFIXES}{READ}"));
+    let prepared = store.prepare_query(&request).expect("the read parses");
+    for (body, still) in [
+        ("DELETE DATA { :a :d \"abc\"^^xsd:integer }", false),
+        ("INSERT DATA { :b :d \"well\" }", true),
+    ] {
+        let update = SparqlUpdateRequest::new(format!("{PREFIXES}{body}"));
+        let pending = StatementsRequest::new(vec![StatementOp::Update(update)]);
+        let mut told = Vec::new();
+        store
+            .run_query_pending_reporting(
+                &pending,
+                &prepared,
+                &nrese_store::CancellationToken::new(),
+                &mut Vec::new(),
+                |claim, _| {
+                    let status = claim.expect("a status");
+                    told = status.reasons.iter().map(|r| r.text.clone()).collect();
+                    None
+                },
+            )
+            .expect("the pending read runs");
+        let ill_typed = told.iter().any(|r| r.contains(REASON));
+        assert!(ill_typed, "{body}: the base's check stands: {told:?}");
+        assert_eq!(named(&told), still, "{body}: {told:?}");
+    }
+}
+
+/// Spec (contract A §6.5: a status pays per read only for what depends on that read): whether the
+/// store still holds the literal is read off its first statement. A version's second read counts
+/// no more deletions beside 3,200 statements with it than beside 64, where their commit deleted
+/// another. (The 16,000 before it keep that commit a run of its own in the index: a run at most
+/// four times as long as the next is merged with it, and the deletion goes.)
+#[cfg(debug_assertions)]
+#[test]
+fn a_second_read_seeks_the_ill_typed_literal_to_its_first_statement() {
+    use nrese_engine::witness::{Site, get};
+    let before: String = (0..16_000).map(|i| format!(":o{i} :p :o . ")).collect();
+    let counted = [64, 3_200].map(|n| {
+        let pipeline = open("owl2-dl", None);
+        update(
+            &pipeline,
+            &format!("INSERT DATA {{ :a :d \"well\" . {before} }}"),
+        );
+        let held: String = (0..n)
+            .map(|i| format!(":s{i} :d \"abc\"^^xsd:integer . "))
+            .collect();
+        let body = format!("DELETE DATA {{ :a :d \"well\" }} ; INSERT DATA {{ {held} }}");
+        update(&pipeline, &body);
+        let store = pipeline.store();
+        read(store);
+        store.clear_query_cache();
+        let before = get(Site::TombstoneWords);
+        let (_, reasons) = read(store);
+        assert!(reasons.iter().any(|r| r.contains("\"abc\"")), "{reasons:?}");
+        get(Site::TombstoneWords) - before
+    });
+    assert!(counted[1] <= counted[0] + 5, "tombstone words: {counted:?}");
 }
 
 /// Deleting the literal restores the profile's normal verdict; on disk, after a reopen without

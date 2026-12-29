@@ -43,7 +43,17 @@ with your data loaded, and how to stop and upgrade it. Every setting is in the
   before it changes the default repository or, as a replica, asks for an image: if one of the two is
   refused, it doesn't start, and what was refused is as it was. (Its own store may have its
   `store.role` by then.) Another repository that is refused is listed as unavailable with the
-  message, or left out where its file says `role system`, and the server runs on.
+  message, or left out where its file says `role system`, and the server runs on. A folder
+  `repositories/` that is there but can't be listed, whole or one of its entries, stops the start
+  with the folder's path and the reason: a repository that can't be seen would be neither served
+  nor listed. A link at that path whose target is missing (a share not mounted) stops it too; only
+  where nothing is at the path are there no other repositories. An entry with a repository's name
+  of which it can't be told whether it is a folder (a link whose target is missing, or every entry
+  of a folder the server's user may list but not search) is listed as unavailable, with its path
+  and the reason. So is a repository's folder that holds nothing at all, a volume not mounted there
+  for instance: nothing is written into it; mount the volume and start again, or delete the
+  repository. An empty `repositories/` can't be told from "no repositories": where that folder
+  itself is a mount point, make the server's start depend on the mount.
 - The same process serves the SPARQL endpoints, the console at `/console` (`/` redirects there)
   and the operator page at `/ops` (also at `/ui`).
 - For more queries, [read replicas](replication.md) follow a primary's log. Nothing partitions
@@ -81,6 +91,17 @@ NRESE_AUTH_JWT_ISSUER=https://login.example.org/
 The image's entrypoint is `nrese-server`, so a [command](#commands) runs as
 `docker run --rm nrese check-config`. On Kubernetes, use `/readyz` as the readiness probe,
 `/healthz` as the liveness probe and a persistent volume for the data.
+
+A start that has to derive a repository's inferences (there is no usable record of them, or the
+recorded ones don't fit its rules or their settings) says so first, once, in the log at `INFO`:
+the data directory (for a store on disk), the number of stated statements, the rules and the
+reason. The store serves nothing until that is done, and the port opens only after every
+repository has been opened or listed as unavailable, one after another, so give the liveness
+probe a start-up time longer than all their derivations together. A start whose inferences are
+current says nothing of it. Where the derivation ends in quarantine, the log line that says so
+names the first contradiction, where it has one: the rule's, where the rules decide, else the
+OWL 2 QL clash, and the statements or terms it is about, where the rule keeps them, at most
+2,000 bytes of it. It is only in the log, since a reader may not see every graph.
 
 ## Under systemd
 
@@ -196,7 +217,8 @@ same address. Without it, no request authenticates.
 - The server listens only where the proxy reaches it, and the proxy's TLS passes a scanner.
 - Backups are scheduled, and a [restore was drilled](backups.md#a-complete-drill).
 - `/metrics` is scraped and the log collected, with alerts on `5xx` answers
-  (`nrese_http_responses_total`) and on the data volume's free space.
+  (`nrese_http_responses_total`) and on the data volume's free space. The metric's `5xx` counts the
+  502 and 504 of a failing [`SERVICE` endpoint](http-api.md#status-codes) too; the log tells of each 500.
 - The ontology preload, if any, was tried on a copy.
 
 ## Loading data
@@ -286,6 +308,11 @@ setting) they lock its data directory, so they fail while another process has it
 default in-memory mode they open an empty store and read nothing of the directory, so set the
 mode for them as for the server.
 
+With an on-disk store, the server and every command that reads the configuration also check the
+default repository's stored settings (`repository.json` in the data directory) before they open
+or change the store. Settings that can't be read or fail their checks stop them, `backup` and
+`restore` too, with an error that names the file and the reason.
+
 <a id="what-an-open-writes"></a>Each of them can write to the directory as it opens it, also one that only reads:
 
 - The file [`store.role`](#store-role), where there is none.
@@ -299,16 +326,16 @@ A read replica's store gets neither the ontology nor the new format.
 
 | Command | Arguments and options (defaults) | What it does | Fails when |
 |---|---|---|---|
-| (none) | | *store*. Opens the store, brings the inferred statements up to date, then serves HTTP on `server.bind_address` until SIGTERM or SIGINT ([stopping](#stopping)) | the configuration is invalid; the directory is locked; the address can't be bound ([`failed to bind`](#err-failed-to-bind)); reasoning at start fails |
-| `load` | `FILE...` (format by extension); `--replace` (default: add); `--graph IRI` (triple formats; default: the default graph); `--strict` or `--quarantine` (older `--skip-errors`; default: `store.invalid_statements`) | *store*. Commits the files' statements, then, with reasoning on, derives the inferences again, and prepares the planner's statistics ([loading data](#loading-data)) | no file; a file can't be read or parsed (with `--strict`: any bad statement); the data is inconsistent under the ruleset (exit `1`, the data stays loaded, and the server starts in quarantine) |
+| (none) | | *store*. Opens the store, brings the inferred statements up to date, then serves HTTP on `server.bind_address` until SIGTERM or SIGINT ([stopping](#stopping)) | the configuration is invalid; the directory is locked; the address can't be bound ([`failed to bind`](#err-failed-to-bind)); reasoning at start fails; the folder `repositories/` is there but can't be listed, a link there whose target is missing too ([what runs](#what-runs)) |
+| `load` | `FILE...` (format by extension); `--replace` (default: add); `--graph IRI` (triple formats; default: the default graph); `--strict` or `--quarantine` (older `--skip-errors`; default: `store.invalid_statements`) | *store*. Commits the files' statements, then, with reasoning on, derives the inferences again, and prepares the planner's statistics ([loading data](#loading-data)) | no file; a file can't be read or parsed (with `--strict`: any bad statement); the data is inconsistent under the ruleset (exit `1`, the data stays loaded, and the server starts in quarantine); the record of the statements it couldn't read can't be kept (exit `1`; where the message names a published revision, the data stays loaded and the inferences are derived) |
 | `query` | `QUERY` or `--file FILE`; `--format` `json`, `xml`, `csv`, `tsv`, or for CONSTRUCT and DESCRIBE `nt`, `ttl`, `nq`, `trig`, `rdf`, `jsonld` (default JSON, N-Triples) | *store*. Answers one query over every graph, to standard output. The first one on a store of an earlier version [upgrades](#upgrading) it, with no way back | both or neither of `QUERY` and `--file`; an unknown format; the query doesn't parse or fails |
 | `print-query` | `QUERY` or `--file FILE`; `--form paths\|values` (default `paths`); `--schema FILE` (repeatable; default: the configured store) | *store* without `--schema`. Prints the query as plain SPARQL 1.1. Upgrades no store, but [opening it can write](#what-an-open-writes) | exit `2`: it can't be written exactly, with the reasons on standard error. Exit `1`: both or neither of `QUERY` and `--file`; another `--form`; the query doesn't parse; without `--schema`, the directory is locked |
 | `convert` | `INPUT OUTPUT` (formats by extension) | Writes `OUTPUT` from `INPUT`, without a store | not two files; an unknown extension; a named graph in a format without graphs; a triple term in N3 ([limits](../limits.md#rdf-syntaxes)) |
 | `check-config` | | Validates the configuration and prints the main settings in effect, a `cpu:` line and `configuration is valid` ([what it prints](config-reference.md#validation)) | the configuration is invalid: it names the setting and the reason |
 | `config-schema` | | Prints the JSON Schema of the configuration file | |
 | `--version` | (alone, first) | Prints `nrese-server VERSION`, and the source revision the build was given (`NRESE_BUILD_REVISION`) after it, then exits | |
-| `backup` | `DIR` | *store*. Writes an [image](backups.md#image-backups) of the default repository's store into `DIR` | the directory is locked; `DIR` already holds a backup; writing fails |
-| `restore` | `DIR`; `--wal LOGDIR` (repeatable; default: no replay); `--until-revision N`, `--until-time T`, or both | Places the image in `DIR` in the configured data directory, then replays the log ([point-in-time restore](backups.md#point-in-time-restore)) | the data directory holds a store, or something of a removed one (`reasoning.state`, `store.hold`, `quarantine/converted-*`), or, with `--wal`, `--until-revision` or `--until-time`, anything but `LOCK`, `store.role` and an empty `wal/`; its `store.role` says that it is the server's own store; the directory is locked, or holds an unfinished point-in-time restore; the image fails its manifest check; the image is newer than `N`, or the log ends before `N`; `T` comes before the image's last commit, or the image has no commit times |
+| `backup` | `DIR` | *store*. Writes an [image](backups.md#image-backups) of the default repository's store into `DIR` | the directory is locked; `DIR` already holds a backup; another backup is being written into `DIR`, or one was cut off there: its `manifest.tmp` is in `DIR` ([image backups](backups.md#image-backups)); writing fails |
+| `restore` | `DIR`; `--wal LOGDIR` (repeatable; default: no replay); `--until-revision N`, `--until-time T`, or both | Places the image in `DIR` in the configured data directory, then replays the log ([point-in-time restore](backups.md#point-in-time-restore)) | the data directory holds a store, or something of a removed one (`reasoning.state`, `store.hold`, `quarantine/converted-*`), or, with `--wal`, `--until-revision` or `--until-time`, anything but `LOCK`, `store.role` and an empty `wal/`; its `store.role` says that it is the server's own store; the directory is locked, or holds an unfinished restore of another image or a point-in-time restore (the same restore again finishes one of its own); the image fails its manifest check; the image is newer than `N`, or the log ends before `N`; `T` comes before the image's last commit, or the image has no commit times |
 | `prune-archive` | `REVISION` | Removes the segments in `wal-archive/` whose records all come before `REVISION`. Safe while the server runs | no revision, or not a number |
 
 `query` first brings the inferred statements up to date, as a start does, and derives them again
@@ -429,8 +456,8 @@ one's slope.
 
 A data directory written by an earlier NRESE, [the earlier `main`](../releases/v1.5.md) included, opens as it is, with no
 step of yours. Checkpoints of formats 4 to 12 are read, and the log is replayed (also after a
-crash or a kill). **The first start of v1.5.2 brings the store to a new format, once, and earlier
-versions can't open it after that:** take the copy in step 1 before it.
+crash or a kill). **The first start of a version after 1.5.2 brings the store to a new format, once,
+and versions up to 1.5.2 can't open it after that:** take the copy in step 1 before it.
 
 - Text values stored as `rdf:langString` or `rdf:dirLangString` without a language, which RDF
   doesn't have, become plain strings. The log says how many, how many
@@ -483,10 +510,11 @@ What changes on purpose:
   them. A commit that adds one is now refused, and a store from the earlier `main` that holds one starts
   in quarantine: `/readyz` answers 503 `quarantined`, and
   `GET /api/v1/repositories/{id}/info` says `inconsistent` with the number of violations.
-  Reads are still answered, never `complete`, and so are writes. Nothing names the statement,
-  so look for such
-  literals before you upgrade, or after, among the values of properties that have a range,
-  and delete them: the store is ready again at once, and stays so across restarts.
+  Reads are still answered, never `complete`, and so are writes. The start that derives the
+  inferences names the first contradiction in its log, such a literal's value where that is the
+  first, in the line that tells the quarantine ([above](#in-a-container)); look for such
+  literals before you upgrade, or after, among the values of properties that have a range, and
+  delete them: the store is ready again at once, and stays so across restarts.
 - Under `owl2-ql`, answers come through existentials. The QL rewriting is on by default there
   (`reasoner.ql_rewriting = "auto"`), so a query can find individuals that only an existential
   axiom makes match: with `Employee ⊑ ∃worksFor`, an employee with no stated employer now works

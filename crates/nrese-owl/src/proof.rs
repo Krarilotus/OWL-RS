@@ -58,6 +58,9 @@ pub struct Justifications<A> {
     /// Every justification was found (no limit or budget stopped the enumeration, and the
     /// graph is complete).
     pub complete: bool,
+    /// Those found are the smallest there are (the budget didn't stop the enumeration, and the
+    /// graph is complete).
+    pub ranked: bool,
 }
 
 impl<F: Node, A: Node> ProofGraph<F, A> {
@@ -233,7 +236,8 @@ impl<F: Node, A: Node> ProofGraph<F, A> {
     }
 
     /// The justifications, smallest first: at most `limit`, processing at most `budget`
-    /// clauses.
+    /// clauses. Where the budget ends before the first, [`Self::one`]'s, so that none are listed
+    /// only where the goal isn't derived.
     pub fn justifications(&self, limit: usize, budget: usize) -> Justifications<A> {
         let mut found = Vec::new();
         let mut it = self.enumerate(budget);
@@ -247,9 +251,13 @@ impl<F: Node, A: Node> ProofGraph<F, A> {
                 None => break !it.stopped,
             }
         };
+        if it.stopped && found.is_empty() {
+            found.extend(self.one());
+        }
         Justifications {
             found,
             complete: complete && self.complete,
+            ranked: !it.stopped && self.complete,
         }
     }
 
@@ -263,7 +271,7 @@ impl<F: Node, A: Node> ProofGraph<F, A> {
 
     /// The justifications as a lazy iterator, smallest first, processing at most
     /// `budget` clauses.
-    pub fn enumerate(&self, budget: usize) -> Enumeration<'_, F, A> {
+    fn enumerate(&self, budget: usize) -> Enumeration<'_, F, A> {
         let mut e = Enumeration {
             graph: self,
             queue: BinaryHeap::new(),
@@ -305,7 +313,7 @@ impl<F: Node, A: Node> Clause<F, A> {
 }
 
 /// The resolution enumeration of justifications ([`ProofGraph::enumerate`]).
-pub struct Enumeration<'g, F: Node, A: Node> {
+struct Enumeration<'g, F: Node, A: Node> {
     graph: &'g ProofGraph<F, A>,
     /// Smallest first: by axioms, then premises, then age.
     queue: BinaryHeap<Reverse<QueueEntry<F, A>>>,
@@ -360,11 +368,6 @@ impl<F: Node, A: Node> Enumeration<'_, F, A> {
             self.seq,
             Queued(clause),
         )));
-    }
-
-    /// Whether the budget stopped the enumeration.
-    pub fn stopped(&self) -> bool {
-        self.stopped
     }
 
     fn resolve(&mut self, waiting: usize, premise: F, derived: usize) {
