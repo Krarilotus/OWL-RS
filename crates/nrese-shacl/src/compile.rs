@@ -407,7 +407,7 @@ impl<V: ReadView> Compiler<'_, V> {
 
     /// A parameter whose values are literals of the datatype `xsd:string`: one with a language tag
     /// or of another type is none.
-    fn string(&mut self, node: TermId, id: TermId, local: &str) -> Option<nrese_rdf::Literal> {
+    fn xsd_string(&mut self, node: TermId, id: TermId, local: &str) -> Option<nrese_rdf::Literal> {
         let string = self
             .literal(id)
             .filter(|literal| literal.datatype() == nrese_rdf::vocab::xsd::STRING);
@@ -776,11 +776,11 @@ impl<V: ReadView> Compiler<'_, V> {
         }
         let flags = self
             .one(node, "flags")
-            .and_then(|flags| self.string(node, flags, "flags"))
+            .and_then(|flags| self.xsd_string(node, flags, "flags"))
             .map(|flags| flags.value().to_owned())
             .unwrap_or_default();
         for pattern in self.values(node, "pattern") {
-            let Some(pattern) = self.string(node, pattern, "pattern") else {
+            let Some(pattern) = self.xsd_string(node, pattern, "pattern") else {
                 continue;
             };
             match self.patterns.matcher(pattern.value(), &flags) {
