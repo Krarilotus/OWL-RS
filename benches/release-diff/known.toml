@@ -67,6 +67,14 @@ ground = "https://www.w3.org/TR/sparql11-query/#variableScope"
 cases = { "owl2-dl/witness/a-subquery-s-own-variable-by-an-answer-s-name#q" = "sound-only, 1 rows 64293d1e" }
 
 [[entry]]
+says = "Where the data import an ontology that is not loaded, the lists of classes and types are no longer called complete: what it would add is not known. The entries stay."
+ground = "https://www.w3.org/TR/owl2-syntax/#Imports"
+input = "owl2-dl/w3c"
+word = "complete -> sound-only"
+number = 24
+checksum = "fc8b7d0b3b1bf317"
+
+[[entry]]
 says = "Under `owl2-dl`, `/explain` with `justifications=one` gives the reason of a statement that only OWL 2 DL entails; 1.5.1 answered that it doesn't hold, and explained it without the parameter."
 ground = "docs/ops/http-api.md: a statement the rules don't derive but OWL 2 DL entails is explained by `owl2_dl`"
 [entry.cases]

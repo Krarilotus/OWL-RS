@@ -4215,23 +4215,26 @@ impl StoreService {
         let found = self.proof_within(|stop| {
             nrese_reasoner::engine::explain_fact_until(&program, snapshot, fact, None, stop)
         })?;
-        (found.transpose()).map_err(|exhausted| self.unexplained(snapshot, regime, exhausted))
+        (found.transpose())
+            .map_err(|exhausted| self.unexplained(snapshot, regime, "rules", exhausted))
     }
 
-    /// The answer for a statement the rules hold and whose search, for a derivation or for
-    /// justifications, was `exhausted`: found none within its limits.
-    fn unexplained(
+    /// The answer for a statement that isn't explained nor told not to hold, and `why`, which
+    /// `source` says: such as one the rules hold, whose search for a derivation or for
+    /// justifications found none within its limits.
+    pub(crate) fn unexplained(
         &self,
         snapshot: &Snapshot,
         regime: nrese_sparql::Regime,
-        exhausted: impl fmt::Display,
+        source: &'static str,
+        why: impl fmt::Display,
     ) -> StoreError {
         let claim = self.assess(
             Revision::Committed(snapshot),
             Evidence::Unexplained {
                 regime,
-                source: "rules",
-                why: exhausted.to_string(),
+                source,
+                why: why.to_string(),
             },
         );
         StoreError::Incomplete(Box::new(crate::IncompleteAnswer {
@@ -4297,7 +4300,7 @@ impl StoreService {
             )
         })?;
         let found = (found.transpose())
-            .map_err(|exhausted| self.unexplained(snapshot, regime, exhausted))?;
+            .map_err(|exhausted| self.unexplained(snapshot, regime, "rules", exhausted))?;
         Ok(found.map(|answer| {
             let beyond = beyond.or_else(|| (!answer.stand).then(|| PART.to_owned()));
             let claim = self.assess(

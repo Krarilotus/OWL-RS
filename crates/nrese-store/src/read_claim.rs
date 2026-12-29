@@ -1,4 +1,4 @@
-use nrese_sparql::Completeness;
+use nrese_sparql::{Completeness, Rows};
 
 use super::{PreparedQuery, StoreService, context_outside_dl, dl_context, status_for_its_reader};
 use crate::ConsistencyStatus;
@@ -65,7 +65,7 @@ impl Claim {
     pub(crate) fn unreasoned(_checked: Unreasoned) -> Self {
         Self {
             reported: false,
-            status: Completeness::default(),
+            status: Completeness::default().stated(Rows::Asserted),
             consistency: ConsistencyStatus::Unknown,
             ground: None,
             ql: None,
@@ -77,7 +77,7 @@ impl Claim {
     }
 
     fn lower(&mut self, source: &'static str, reason: &str) {
-        self.status.complete = false;
+        self.status.doubt();
         self.note(source, reason);
     }
 
@@ -260,6 +260,7 @@ pub(crate) enum RulesEntailment {
 }
 
 const QL_NOT_ASSESSED: &str = "consistency-not-assessed";
+const UNSTATED: &str = "nothing states why every answer is there";
 
 impl StoreService {
     pub(crate) fn assess(&self, at: Revision<'_>, evidence: Evidence<'_>) -> Claim {
@@ -297,8 +298,10 @@ impl StoreService {
         let mut entailment = None;
         let mut entailment_certificates = Vec::new();
         let mut dl_answer = None;
+        // What an ontology that isn't loaded may add, where the regime reads imports.
+        let import = |regime| crate::dl::query::import_beside(snapshot, regime);
         let mut header_cache = None;
-        let (status, consistency, dl_verdict) = match evidence {
+        let (mut status, consistency, dl_verdict) = match evidence {
             Evidence::Unviewed => (
                 Some(Completeness::not_certified()),
                 ConsistencyStatus::Unknown,
@@ -368,7 +371,14 @@ impl StoreService {
                 for why in open {
                     status.incomplete("dl", why);
                 }
+                status.state(Rows::Finished);
                 crate::dl::explain::limit_claim(&mut status, mode, cut, beyond);
+                // The one asked for was found; what is said of every one may lack the import's.
+                if mode != crate::reasoning::JustificationMode::One
+                    && let Some((source, why)) = import(status.regime)
+                {
+                    crate::dl::explain::others_missing(&mut status, mode, source, why);
+                }
                 (Some(status), ConsistencyStatus::Unknown, None)
             }
             Evidence::Unexplained {
@@ -387,6 +397,7 @@ impl StoreService {
                 joined_kinds,
             } => {
                 let mut status = Completeness::under(nrese_sparql::Regime::Owl2Dl);
+                status.state(Rows::Finished);
                 for why in incomplete {
                     status.incomplete("dl", why.clone());
                 }
@@ -446,7 +457,7 @@ impl StoreService {
                     .map_or(nrese_sparql::Regime::Rdfs, |record| {
                         nrese_sparql::Regime::of_ruleset(&record.state.ruleset)
                     });
-                let mut status = Completeness::under(regime);
+                let mut status = Completeness::under(regime).stated(Rows::Finished);
                 entailment = match evidence {
                     _ if let Some(ql) = ql
                         && matches!(
@@ -493,6 +504,7 @@ impl StoreService {
             Evidence::DlEntailment { premise, answer } => {
                 use crate::dl::entailment::Entailed;
                 let mut status = Completeness::under(nrese_sparql::Regime::Owl2Dl);
+                status.state(Rows::Finished);
                 entailment = match (&premise, answer) {
                     (Verdict::Inconsistent, Entailed::Yes) => Some(Entailment::InconsistentPremise),
                     (_, Entailed::Yes) => Some(Entailment::Entailed),
@@ -506,10 +518,31 @@ impl StoreService {
                 (Some(status), ConsistencyStatus::Unknown, Some(premise))
             }
         };
+        // "Doesn't follow" is of the data with all they import.
+        if entailment == Some(Entailment::NotEntailed)
+            && let Some(status) = &mut status
+            && let Some((source, why)) = import(status.regime)
+        {
+            entailment = None;
+            dl_answer = dl_answer.map(|_| crate::dl::entailment::Entailed::Unknown(why.clone()));
+            status.incomplete(source, why);
+        }
+        // A route that neither states why every row is there nor says what speaks against it: the
+        // one place where such an answer loses the word. A route forgot; the tests stop here.
+        if let Some(status) = &mut status
+            && status.undoubted()
+            && !status.complete
+        {
+            debug_assert!(status.complete, "{UNSTATED}: {status:?}");
+            status.incomplete("status", UNSTATED.to_owned());
+            if let Some(query) = query {
+                crate::dl::query::negation_rule(status, query, "status");
+            }
+        }
         // Every field by name: one added later has to be decided here.
         let mut claim = Claim {
             reported: status.is_some(),
-            status: status.unwrap_or_default(),
+            status: status.unwrap_or_else(|| Completeness::default().stated(Rows::Asserted)),
             consistency,
             ground: None,
             ql: ql_report,
@@ -571,7 +604,7 @@ impl StoreService {
             // A clash can leave query rows missing. It can also be the complete
             // answer of a service that decides whether the ontology has a model.
             if lowers {
-                let newly_incomplete = claim.complete;
+                let newly_incomplete = claim.undoubted();
                 if reason == QL_CLASH {
                     claim.note(source, QL_SCOPE_HOLD);
                 }
