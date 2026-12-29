@@ -5,7 +5,8 @@
 //! 1. **Closed predicates.** Where U1 has no fact beyond L on any predicate (or class)
 //!    the query reads, L's answers are the certain ones: the query runs once, over L.
 //!    This holds for every operator, negation and aggregates included: they then read
-//!    exactly the entailed facts.
+//!    exactly the entailed facts. So it does where U1's facts beyond L all have one of its own
+//!    terms where the query reads a name ([`closed_for_answers`]).
 //! 2. **Bounds.** Otherwise a monotone query (basic graph patterns, paths, joins, unions,
 //!    filters, projection, `DISTINCT`, `ORDER BY`, `BIND`, `VALUES`) runs over L (`A_L`)
 //!    and over L ∪ U1 (`A_U`, rows binding U1's own terms left out). `A_U ⊇` the certain
@@ -56,6 +57,7 @@ mod analysis;
 mod equalities;
 mod exact;
 mod gap;
+mod names;
 use analysis::*;
 use equalities::{Equalities, equal_terms};
 pub(crate) use exact::{Ids, ground_axiom};
@@ -411,9 +413,9 @@ impl Status {
         self.verdict = Some(verdict);
     }
 
-    /// Names an unresolved candidate (the first [`super::UNRESOLVED_SHOWN`]).
+    /// Names an unresolved candidate (the first [`super::UNRESOLVED_SHOWN`] that have a name).
     fn unresolved(&mut self, candidate: String) {
-        if self.detail.unresolved.len() < super::UNRESOLVED_SHOWN {
+        if !candidate.is_empty() && self.detail.unresolved.len() < super::UNRESOLVED_SHOWN {
             self.detail.unresolved.push(candidate);
         }
     }
@@ -2618,6 +2620,7 @@ fn decide_answers(
         status.path("skolem-only-gap");
         #[cfg(debug_assertions)]
         return Ok(status.answers(check_closed_for_answers(
+            analysis,
             view,
             prepared,
             settings,
@@ -2838,7 +2841,7 @@ fn decide_answers(
                         Entailed::No => counts.refuted += 1,
                         Entailed::Unknown(_) => {
                             counts.unresolved += 1;
-                            status.unresolved(render_row(&variables, row));
+                            status.unresolved(render_row(&view.lower, &variables, row));
                         }
                     }
                 }
@@ -2856,7 +2859,8 @@ fn decide_answers(
                     if status.detail.unresolved.len() == super::UNRESOLVED_SHOWN {
                         break;
                     }
-                    status.unresolved(render_row(&variables, &pair.upper_row(index)));
+                    let row = pair.upper_row(index);
+                    status.unresolved(render_row(&view.lower, &variables, &row));
                 }
             }
             (TypedResults::Solutions(pair.into_lower()), counts, why)
@@ -2880,12 +2884,15 @@ fn decide_answers(
     Ok(status.answers(answers))
 }
 
-/// A candidate row as `?x=<…> ?y=<…>` (unbound variables left out).
-fn render_row(variables: &[Variable], row: &[Option<Term>]) -> String {
+/// A candidate row as `?x=<…> ?y=<…>`, by terms the data has: a value the query computes is left
+/// out, which may be made from the name of one of U1's own terms.
+fn render_row(data: &Snapshot, variables: &[Variable], row: &[Option<Term>]) -> String {
     let bound: Vec<String> = variables
         .iter()
         .zip(row)
-        .filter_map(|(v, t)| t.as_ref().map(|t| format!("?{}={t}", v.as_str())))
+        .filter_map(|(v, t)| Some((v, t.as_ref()?)))
+        .filter(|(_, t)| data.lookup(t.as_ref()).is_some())
+        .map(|(v, t)| format!("?{}={t}", v.as_str()))
         .collect();
     bound.join(" ")
 }
