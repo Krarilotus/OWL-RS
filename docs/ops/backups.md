@@ -18,9 +18,11 @@ its users and every repository, copy the data directory.
 
 <a id="put-back"></a>**Before you put one repository back** into its folder in `repositories/`, from an image,
 an export (`nrese-server load`) or a copied folder: if this repository was deleted before, start the
-server once and stop it again. That finishes the removal and clears the folder. Only where a file
-`~deleted-<id>`, or an earlier version's `~removed-<id>`, is still in `repositories/` after that, do it by
-hand: with the server stopped, see that no folder of that name is left there, and take the file out.
+server once and stop it again. That finishes the removal and clears the folder. Where a mark of
+that name, `~deleted-<id>` or an earlier version's `~removed-<id>`, is still in `repositories/`
+after that, the removal waits, and each start tries it again. So, with the server stopped, any
+program that has its store open ended, and before anything is copied: move the folder `<id>` and
+every mark of that name out of `repositories/`, then put the repository back.
 
 ## Image backups
 

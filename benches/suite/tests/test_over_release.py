@@ -11,14 +11,15 @@ import re
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 
 import isolation  # the suite's git environment policy (inherit())
+from test_job_namespace import BASH  # Git's bash on Windows, not WSL's launcher
 
-READS = ("scripts/lib/over-release.sh",)
+READS = ("scripts/lib/over-release.sh", "benches/count/night.toml", "benches/suite/tests/test_job_namespace.py")
 
 ROOT = Path(__file__).resolve().parents[3]
-BASH = shutil.which("bash")
 LAB = "crates/nrese-store/examples/perf_lab/main.rs"
 # The build admission, called in the release's source: each call one line in $CALLS, then what it found there. It says of our
 # crates what cargo does, except of STALE: a crate that cargo takes for compiled. A call holding FAIL_AT ends with FAIL_AS, one
@@ -105,6 +106,15 @@ class OverRelease(unittest.TestCase):
         out = done.stdout + done.stderr
         self.assertEqual([p.name for p in self.target.glob("*")], [], f"SPEC over-release-clean\n{out}")
         return done.returncode, calls.read_text().splitlines() if calls.exists() else [], out
+
+    def test_each_release_of_the_real_list_is_read_as_one_commit(self):
+        # Spec: over-release.sh reads night.toml by its lines; what else stands there must not add a second commit or tree.
+        listed = tomllib.loads((ROOT / "benches/count/night.toml").read_text(encoding="utf-8"))
+        named = re.search(r"^named\(\) .*$", (ROOT / "scripts/lib/over-release.sh").read_text(encoding="utf-8"), re.M)[0]
+        for which in ("release", "first"):
+            for key in ("commit", "tree"):
+                done = subprocess.run([BASH, "-c", f"{named}\nnamed {which} {key}"], cwd=ROOT, capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.stdout.split(), [listed[which][key]], f"SPEC over-release-one {which} {key}")
 
     def test_this_trees_programs_are_checked_over_the_releases_crates(self):
         # Spec: both programs, each whole from this tree (a file it dropped isn't left from the release), over the

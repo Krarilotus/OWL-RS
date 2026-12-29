@@ -34,7 +34,7 @@ cp benches/release-diff/ontologies.rs crates/nrese-owl/examples/release_diff.rs
   && echo "$(sed -n 's/^OWL_TESTS_SHA256=//p' scripts/fetch-w3c-tests.sh)  $all" | sha256sum -c --quiet -; } \
   || no_verdict "the W3C OWL 2 test cases don't match their pin"
 
-python3 benches/release-diff/cases.py "$work/dump" "$all" "$work/ontologies" "$work" "$inputs" 2>&1 || no_verdict "no cases"
+python3 benches/release-diff/cases.py "$work/dump" "$all" "$work/ontologies" "$work" "$inputs" "$(python3 benches/count/night.py released "$release" | cut -d' ' -f1)" 2>&1 || no_verdict "no cases"
 cp "$work/asked.json" "$out/" && gzip -c "$work/cases.jsonl" > "$out/cases.jsonl.gz"
 timeout -k 60 7200 python3 benches/release-diff/ask.py "$work/cases.jsonl" "$work/bin/last" "$work/bin/candidate" "$work/run" \
   "$out/answers.jsonl.gz" 2>&1 | tee "$out/logs/ask.log"
@@ -44,7 +44,7 @@ for log in "$work"/run/*/*.log; do # SETTINGS/ARM.log
 done
 [ "$end" = 0 ] || no_verdict "a server or the driver failed (logs/ask.log)"
 awk '{ printf "peak %d MiB\n", $1 / 1048576 }' "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.peak" >> "$out/builds.txt"
-python3 benches/release-diff/verdict.py "$out/answers.jsonl.gz" "$out/asked.json" "$release" "$candidate" > "$out/report.txt" 2> "$out/logs/verdict.log"
+{ grep '^left out, ' "$out/logs/ask.log"; python3 benches/release-diff/verdict.py "$out/answers.jsonl.gz" "$out/asked.json" "$release" "$candidate"; } > "$out/report.txt" 2> "$out/logs/verdict.log"
 end=$?
 [ -s "$out/logs/verdict.log" ] && no_verdict "the comparison failed: $(tail -1 "$out/logs/verdict.log")"
 case $end in 0 | 1 | 75) ;; *) no_verdict "the comparison ended with $end" ;; esac

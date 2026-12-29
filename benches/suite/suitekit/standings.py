@@ -81,7 +81,7 @@ def home_turf(records: list[dict], systems: dict, catalog: list[dict]) -> list[s
                     notes.append(f"{c['name']} needs {c['cap_gb']:g} GB, above the gate's {GATE_MAX_GB}")
                 if c.get("outcome", "ok") != "ok":
                     notes.append(f"{c['name']}: declared {c['outcome']}")
-                if not c.get("check"):
+                if not registry.judged(c):
                     notes.append(f"{c['name']}: no content check (not timed)")
             runnable = ("licensed: runs, its results stay local" if s.get("publish") == "permission" else "yes") \
                 + ("; " + "; ".join(notes) if notes else "")

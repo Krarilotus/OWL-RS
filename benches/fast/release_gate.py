@@ -1564,6 +1564,8 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
                 continue
             row = compare_case(cand, evidence(by_side[side], case), side, checks.get(case, set()),
                                ((floor or {}).get("cases") or {}).get(case), entries.get(case), names[side])
+            if case in entries and not cases_registry.judged(entries[case]):
+                row["notes"].append(cases_registry.timed_only(entries[case]))
             if own := (entries.get(case, {}).get("older") or {}).get(releases.get(side)):
                 row["own_count"] = ", ".join(f"{p} {n} there, {entries[case]['check'][p]} here" for p, n in own["check"].items()) \
                     + f" ({own['why']})"
@@ -3818,7 +3820,7 @@ def paired_command(args) -> int:
           f"{sum(s[2:3] == ['block'] for s in job['steps'])} blocks on {declared['host']}, est {job['est_min']} min\n"
           f"  {path}: not submitted")
     controls = {c["case"] for c in declared["controls"]}
-    if unjudged := [c["name"] for c in catalog if c["name"] in controls and not paired.judged(c)]:
+    if unjudged := [c["name"] for c in catalog if c["name"] in controls and not cases_registry.judged(c)]:
         print(f"  a diagnostic, which clears nothing: no check judges the answer of {', '.join(unjudged)}")
     return 0
 

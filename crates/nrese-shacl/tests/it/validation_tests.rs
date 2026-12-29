@@ -89,6 +89,81 @@ fn ill_formed_shapes_are_errors_that_name_the_shape() {
     }
 }
 
+/// Spec ([`nrese_shacl::ShapeError`]): a problem in a shape without an IRI says where the shape stands: its
+/// path, if that is a property, and the nearest shape above it that has an IRI, whatever stands between.
+#[test]
+fn a_problem_in_a_shape_without_an_iri_says_where_it_stands() {
+    let (p, in_s) = (
+        format!("sh:path {}", ex("p")),
+        format!("in shape {}", ex("S")),
+    );
+    let both = format!("{p}, {in_s}");
+    let long = "n".repeat(300);
+    let bad = "sh:path ex:p ; sh:class \"C\"";
+    for (shapes, place) in [
+        ("ex:S sh:targetNode ex:a ; sh:class \"C\" .".to_owned(), None),
+        (format!("ex:S sh:targetNode ex:a ; sh:property [ {bad} ] ."), Some(&both)),
+        (
+            "ex:S sh:targetNode ex:a ; sh:property [ sh:path [ sh:inversePath ex:p ] ; sh:class \"C\" ] .".to_owned(),
+            Some(&in_s),
+        ),
+        // Below others without an IRI, and in a list.
+        (
+            format!("ex:S sh:targetNode ex:a ; sh:node [ sh:not [ sh:property [ {bad} ] ] ] ."),
+            Some(&both),
+        ),
+        (
+            "ex:S sh:targetNode ex:a ; sh:or ( ex:T [ sh:class \"C\" ] ) . ex:T sh:class ex:D .".to_owned(),
+            Some(&in_s),
+        ),
+        // Below none, also in a ring of shapes.
+        (format!("[] a sh:PropertyShape ; {bad} ."), Some(&p)),
+        ("_:a sh:targetNode ex:a ; sh:node _:b . _:b sh:node _:a ; sh:class \"C\" .".to_owned(), None),
+        // The nearest of two, whichever is read first.
+        (
+            format!("ex:R sh:targetNode ex:a ; sh:node [ sh:property _:b ] . ex:S sh:targetNode ex:a ; sh:property _:b . _:b {bad} ."),
+            Some(&both),
+        ),
+        (
+            format!("ex:S sh:targetNode ex:a ; sh:property _:b . ex:Z sh:targetNode ex:a ; sh:node [ sh:property _:b ] . _:b {bad} ."),
+            Some(&both),
+        ),
+        // A qualified shape stands below its own property shape, not below that one's neighbour.
+        (
+            "ex:S sh:targetNode ex:a ; sh:property ex:N , [ sh:path ex:p ; sh:qualifiedMinCount 1 ;
+                sh:qualifiedValueShape [ sh:class \"C\" ] ] .
+             ex:N sh:path ex:p ; sh:qualifiedValueShape [ sh:class ex:D ] ; sh:qualifiedMinCount 1 ;
+                sh:qualifiedValueShapesDisjoint true .".to_owned(),
+            Some(&in_s),
+        ),
+        // A name as long as this one floods whatever tells it.
+        (format!("ex:{long} sh:targetNode ex:a ; sh:property [ {bad} ] ."), Some(&p)),
+    ] {
+        let engine = engine("ex:a ex:p ex:b .", &shapes);
+        let snapshot = engine.snapshot();
+        let errors = compile(&snapshot, shapes_selection(&snapshot)).expect_err(&shapes);
+        let [error] = &errors[..] else {
+            panic!("one problem: {errors:?}")
+        };
+        assert_eq!(error.place.as_ref(), place, "{shapes}");
+        let told = error.to_string();
+        assert!(place.is_none_or(|place| told.ends_with(&format!(" ({place})"))), "{told}");
+    }
+    // Below two as near: always the same.
+    let shapes = format!(
+        "ex:S sh:targetNode ex:a ; sh:property _:b . ex:T sh:targetNode ex:a ; sh:property _:b . _:b {bad} ."
+    );
+    let engine = engine("ex:a ex:p ex:b .", &shapes);
+    let snapshot = engine.snapshot();
+    let places = [(); 3].map(|()| {
+        let errors = compile(&snapshot, shapes_selection(&snapshot)).expect_err(&shapes);
+        errors[0].place.clone().expect("a place")
+    });
+    let one = ["S", "T"].map(|shape| format!("{p}, in shape {}", ex(shape)));
+    assert!(one.contains(&places[0]), "{places:?}");
+    assert!(places.iter().all(|place| *place == places[0]), "{places:?}");
+}
+
 /// SHACL 1.0 §4.4.3: a value conforms to `sh:pattern` if SPARQL's REGEX with `sh:flags`
 /// matches it, so a flag also holds for the fixed text a pattern ends in.
 #[test]
