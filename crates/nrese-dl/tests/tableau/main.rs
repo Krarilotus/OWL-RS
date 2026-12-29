@@ -680,6 +680,23 @@ fn patterns_count_their_strings() {
     }
 }
 
+/// A length past 64 bits is a length: NCNames of 2⁶⁴ characters are many, so a value of
+/// `xsd:NCName[xsd:length 2⁶⁴]` exists.
+#[test]
+fn names_of_a_length_past_64_bits_are_values() {
+    let mut b = Build::default();
+    let ncname = b.term(Some("http://www.w3.org/2001/XMLSchema#NCName".into()));
+    let facet = b.term(Some("http://www.w3.org/2001/XMLSchema#length".into()));
+    let length = b.literal("18446744073709551616", "nonNegativeInteger");
+    let range = b.range(nrese_owl::DataRange::Restriction(
+        ncname,
+        vec![(facet, length)],
+    ));
+    let some = b.e(ClassExpr::DataSome(400, range));
+    b.assert(some, 100);
+    assert_eq!(answer(&b.o), Answer::Consistent);
+}
+
 /// Cardinalities against the values a range has: 256 bytes, but not 257. One individual
 /// and no choice: the search's switches don't bear on it (under all 64 it took 21 s).
 #[test]
@@ -760,6 +777,98 @@ fn keys_merge_named_individuals_only() {
     assert_eq!(base("01", false), Answer::Inconsistent);
     assert_eq!(base("2", false), Answer::Consistent);
     assert_eq!(base("01", true), Answer::Consistent);
+}
+
+/// Spec (Direct Semantics §2.3.1, §2.3.2, §2.3.5, §2.3.6): `R` functional, `R(s, x)` and `s : ∃R.F`
+/// put `x` in `F`; `F ⊑ ∀T.¬H` and `x : ∃T.H` then contradict each other. A key adds a condition, so it
+/// can't take that away; it says nothing about `x` and `y`, which differ in one of its two values. In
+/// every order in which the individuals are named.
+#[test]
+fn a_key_leaves_an_inconsistent_ontology_inconsistent() {
+    let mut wrong = Vec::new();
+    let [s, y, x] = [100, 101, 102];
+    for order in [
+        [s, y, x],
+        [s, x, y],
+        [y, s, x],
+        [y, x, s],
+        [x, s, y],
+        [x, y, s],
+    ] {
+        for keyed in [false, true] {
+            let mut b = Build::default();
+            let (f, h) = (b.class(1), b.class(2));
+            let (r, t) = (ObjProp::Named(200), ObjProp::Named(201));
+            let (some_f, some_h) = (b.some(r, f), b.some(t, h));
+            for individual in order {
+                let class = match individual {
+                    _ if individual == s => some_f,
+                    _ if individual == y => f,
+                    _ => some_h,
+                };
+                b.assert(class, individual);
+            }
+            b.characteristic(Characteristic::Functional, r);
+            b.role_assertion(200, s, x);
+            let not_h = b.not(h);
+            let only_not_h = b.all(t, not_h);
+            b.sub(f, only_not_h);
+            for (property, individual, value) in
+                [(400, x, "1"), (400, y, "2"), (401, x, "7"), (401, y, "7")]
+            {
+                let value = b.literal(value, "integer");
+                b.axiom(Axiom::DataPropertyAssertion(property, individual, value));
+            }
+            if keyed {
+                let thing = b.e(ClassExpr::Thing);
+                b.axiom(Axiom::HasKey(thing, Vec::new(), vec![400, 401]));
+            }
+            let answer = consistency(&b.o, &Config::default()).answer;
+            if answer != Answer::Inconsistent {
+                wrong.push(format!("{order:?}, the key {keyed}: {answer:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (Structural Specification §9.5, Direct Semantics §2.3.5: a key makes two named individuals
+/// one only where they share a value of each of its properties): the two members have a model in
+/// which their second values differ, in every order of the individuals and of the key's properties.
+#[test]
+fn two_that_differ_in_one_key_value_have_a_model() {
+    for [x, y] in [
+        [99, 100],
+        [99, 101],
+        [99, 102],
+        [100, 101],
+        [100, 102],
+        [101, 102],
+    ] {
+        for key in [[400, 401], [401, 400]] {
+            let mut b = Build::default();
+            let thing = b.e(ClassExpr::Thing);
+            b.axiom(Axiom::HasKey(thing, Vec::new(), key.to_vec()));
+            b.different(x, y);
+            let class = b.class(1);
+            let successor = b.some(ObjProp::Named(200), class);
+            let five = b.restricted("integer", &[("minInclusive", 5), ("maxInclusive", 5)]);
+            let any = b.datatype("integer");
+            let d = b.e(ClassExpr::DataSome(400, five));
+            let e = b.e(ClassExpr::DataSome(401, any));
+            for individual in 99..=102 {
+                if [x, y].contains(&individual) {
+                    b.assert(d, individual);
+                    b.assert(e, individual);
+                } else {
+                    b.assert(successor, individual);
+                }
+            }
+            let default = consistency(&b.o, &Config::default()).answer;
+            assert_eq!(default, Answer::Consistent, "{x}, {y}, the key {key:?}");
+            assert_eq!(answer(&b.o), Answer::Consistent);
+        }
+    }
 }
 
 #[test]

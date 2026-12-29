@@ -2473,6 +2473,38 @@ systems = []
 est_min = 1
 
 [[case]]
+name = "listed-graphs"
+area = "query"
+what = "two of 512 named graphs listed by FROM: a join of two patterns over them, 200 rows, and the first ten rows of a pattern that has 51,000 in the other graphs, of which only the number is checked. What the graphs that aren't listed cost"
+semantics = "none"
+data = "listed graphs=512 things=100"
+args = ["--runs", "50", "--batch", "5"]
+queries = "listed-graphs"
+metric = "sum_p50_ms"
+check = { "q.join.rows" = "expect.in_two", "q.limit.rows" = 10, "loaded" = "expect.statements" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "vector-first"
+absent = { main = "vector search" }
+area = "service"
+what = "the ten nearest of 1,000 embeddings, searched one by one, and the kind of each: a vector search joined with two patterns"
+semantics = "none"
+data = "vectors items=1000 dim=4 kinds=10"
+args = ["--runs", "50", "--batch", "20"]
+queries = "vector-first"
+metric = "sum_p50_ms"
+check = { "bag.nearest" = "8c86a6d4e6419faf" }
+pinned = "the ten nearest by the cosine, calculated from the generator without the store; the eleventh is clearly further"
+route = { "q.nearest.operators" = "has vector search first" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
 name = "vector-knn-exact"
 absent = { main = "vector search" }
 area = "service"
@@ -2988,6 +3020,37 @@ queries = "filter-ids"
 metric = "sum_p50_ms"
 check = { "q.or.value" = "expect.kept" }
 route = { "q.or.operators" = "has filter" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "filter-arithmetic"
+area = "operator"
+what = "a FILTER that computes with each of 5,000 numbers before it compares: the cost of reading an integer and of the arithmetic, a row"
+semantics = "none"
+data = "social people=5000"
+args = ["--runs", "50", "--batch", "10"]
+queries = "filter-arithmetic"
+metric = "sum_p50_ms"
+check = { "q.older.value" = "expect.older_than_60" }
+route = { "q.older.operators" = "has filter" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "exists-tiny"
+area = "query"
+what = "FILTER EXISTS over 20 outer rows, of which ten have what it asks for, beside 200,000 statements that it doesn't touch, without reasoning: what preparing a tiny one costs in a store like a user's"
+semantics = "none"
+data = "outer rows=20 values=20 matches=20 foreign=200000"
+args = ["--runs", "50", "--batch", "100"]
+queries = "exists-tiny"
+metric = "sum_p50_ms"
+check = { "q.exists.rows" = 10 }
+pinned = "the generator gives every other outer row a value"
+route = { "q.exists.operators" = "has semi join" }
 cap_gb = 4
 systems = []
 est_min = 1

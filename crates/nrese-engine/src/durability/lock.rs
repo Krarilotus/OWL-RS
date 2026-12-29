@@ -40,8 +40,10 @@ pub struct StoreLock {
     /// Holds the lock; unlocked and closed, when dropped, before [`OPEN`] lets another open of
     /// the store in.
     file: Option<File>,
-    /// Its entry in [`OPEN`].
+    /// The directory it locks, canonical.
     dir: PathBuf,
+    /// Its entry in [`OPEN`]: a store's directory, or the file of a lock of another kind.
+    key: PathBuf,
 }
 
 impl StoreLock {
@@ -49,27 +51,42 @@ impl StoreLock {
     /// this process or another, has it open.
     pub fn acquire(root: &Path) -> EngineResult<Self> {
         let dir = root.canonicalize()?;
+        Self::take(root, dir.clone(), dir.join("LOCK"), dir)
+    }
+
+    /// Locks the file `name` in `root` (created), which is no store: a folder that one process
+    /// at a time may change, as a server's folder of repositories. Refused as [`Self::acquire`]
+    /// is. Its entry in the registry is the file, so that no store's open is refused for it, nor
+    /// is it taken for an open store ([`Self::held_here`]).
+    pub fn acquire_file(root: &Path, name: &str) -> EngineResult<Self> {
+        let dir = root.canonicalize()?;
+        let file = dir.join(name);
+        Self::take(root, dir, file.clone(), file)
+    }
+
+    fn take(root: &Path, dir: PathBuf, path: PathBuf, key: PathBuf) -> EngineResult<Self> {
         let locked = || EngineError::Locked(root.to_path_buf());
         let mut open = OPEN
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if open.contains(&dir) {
+        if open.contains(&key) {
             return Err(locked());
         }
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(dir.join("LOCK"))?;
+            .open(path)?;
         match file.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => return Err(locked()),
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
-        open.insert(dir.clone());
+        open.insert(key.clone());
         Ok(Self {
             file: Some(file),
             dir,
+            key,
         })
     }
 
@@ -125,7 +142,7 @@ impl Drop for StoreLock {
         {
             tracing::warn!(dir = %self.dir.display(), %error, "unlocking a store failed; its lock goes with its last descriptor");
         }
-        open.remove(&self.dir);
+        open.remove(&self.key);
         drop(open);
         #[cfg(test)]
         tests::after_release();

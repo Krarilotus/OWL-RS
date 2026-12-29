@@ -3,7 +3,7 @@
 
 use nrese_sparql_syntax::algebra::{AggregateExpression, Expression, Function};
 
-use super::analysis::{path_reads, pattern_reads};
+use super::analysis::{owned, path_reads, pattern_reads};
 use super::*;
 
 /// A triple pattern or path step: what it reads and what stands at its ends.
@@ -42,7 +42,7 @@ fn end_of(term: &TermPattern) -> End {
 }
 
 fn atom_of(t: &TriplePattern, read: &Names<'_>) -> Atom {
-    let (predicate, class) = pattern_reads(t);
+    let (predicate, class) = owned(pattern_reads(t));
     let ends = [end_of(&t.subject), end_of(&t.object)];
     let named = |end: &End| match end {
         End::Term(_) => true,
@@ -163,7 +163,7 @@ pub(super) fn atoms_of<'a>(p: &'a GraphPattern, read: &Names<'a>, out: &mut Vec<
             let mut steps = Vec::new();
             path_reads(path, &mut steps);
             // A step's ends are nodes the query doesn't fix: any can be one.
-            out.extend(steps.into_iter().map(|(predicate, class)| Atom {
+            out.extend(steps.into_iter().map(owned).map(|(predicate, class)| Atom {
                 predicate,
                 class,
                 ends: [End::Step, End::Step],

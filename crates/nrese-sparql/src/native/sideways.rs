@@ -11,6 +11,7 @@
 //! | `P1 . P2` | `eval_from(eval_from(seed, P1), P2)`, a part that shares a variable with the rows so far first |
 //! | `P1 UNION P2` | the union of both, each from the seed |
 //! | `OPTIONAL`, `BIND`, `FILTER` | inside, when every seed variable the part reads is certainly bound by the part it applies to (else the seed's value would change what it computes) |
+//! | `SELECT DISTINCT` | from the seed's distinct values of what its triples certainly bind, where the seed is small beside it |
 //!
 //! Anything else is evaluated alone and joined. A `FILTER`, `BIND` or OPTIONAL condition
 //! that draws a new value per evaluation (`RAND`, `BNODE`, …, in an `EXISTS` too) would
@@ -508,6 +509,21 @@ impl Context<'_> {
                     self.drawn_from_keys(seed, pattern, inner, extend)
                 } else {
                     self.join_alone(seed, pattern)
+                }
+            }
+            GraphPattern::Distinct { inner: projected }
+                if let GraphPattern::Project { inner, variables } = &**projected =>
+            {
+                // Where every name it hands out is known, all that is asked is which values hold.
+                let known = variables.iter().all(|v| seed.column(v).is_some());
+                let looked = known.then(|| self.looked_up(&seed, projected));
+                let found = match looked.transpose()?.flatten() {
+                    None => self.set_from(&seed, inner, variables)?,
+                    looked => looked,
+                };
+                match found {
+                    Some(rows) => self.join(seed, rows),
+                    None => self.join_alone(seed, pattern),
                 }
             }
             _ => self.join_alone(seed, pattern),

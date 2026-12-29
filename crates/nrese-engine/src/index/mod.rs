@@ -771,20 +771,88 @@ impl<R: RunReference> IndexVersion<R> {
     }
 
     /// The smallest named graph with a visible quad whose id is greater than `after`
-    /// (or the smallest overall). A GSPO seek, O(r log n) per call when the graph is not
-    /// fully deleted, so listing g graphs costs O(g·r log n) instead of a full scan.
+    /// (or the smallest overall): a GSPO seek, O(r log n) a graph, so listing g graphs costs
+    /// O(g·r log n) instead of a full scan. The first key of each run answers it, with no merge,
+    /// which would decode a block of each run's keys for one: a run holds a key once, so the
+    /// least of them is visible where the runs' signs for it add up to more than nothing. Where it
+    /// was deleted, the lengths of the graph's ranges mostly say that it holds another; else the
+    /// runs are merged from there, over emptied graphs too, but for no more keys than there are
+    /// tombstone words to count: then these are ([`Self::count_plan`]).
     pub(crate) fn next_named_graph(&self, after: Option<TermId>) -> Option<TermId> {
-        let first = match after {
+        /// At least so many keys are merged: once opened, a merge passes a key for much less
+        /// than the searches for one more graph cost.
+        const KEYS: usize = 1024;
+        let mut first = match after {
             Some(graph) => graph.raw().checked_add(1)?,
             None => TermId::DEFAULT_GRAPH.raw() + 1,
         };
-        let plan = AccessPlan {
-            permutation: Permutation::Gspo,
-            low: [first, 0, 0, 0],
-            high: [u64::MAX; 4],
-            exclude_default_graph: false,
-        };
-        self.scan_plan(&plan).next().map(|quad| quad.graph)
+        loop {
+            let from = |first, last| AccessPlan {
+                permutation: Permutation::Gspo,
+                low: [first, 0, 0, 0],
+                high: [last, u64::MAX, u64::MAX, u64::MAX],
+                exclude_default_graph: false,
+            };
+            let AccessPlan {
+                permutation, low, ..
+            } = self.layout.adapt(&from(first, u64::MAX))?;
+            // No term's id is the largest.
+            let (mut least, mut sign) = ([u64::MAX; 4], 0);
+            for run in self.runs.iter() {
+                #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+                crate::witness::add(crate::witness::Site::RunProbes, 1);
+                let perm = run.permutation(permutation);
+                let at = perm.keys.bound_in(0, perm.keys.len(), &low, false);
+                if at == perm.keys.len() {
+                    continue;
+                }
+                let key = perm.keys.get(at);
+                if key < least {
+                    (least, sign) = (key, 0);
+                }
+                if key == least {
+                    sign += if perm.is_tombstone(at) { -1 } else { 1 };
+                }
+            }
+            if least == [u64::MAX; 4] {
+                return None;
+            }
+            let graph = least[0];
+            if sign > 0 {
+                return Some(TermId::from_raw(graph));
+            }
+            let own = self.layout.adapt(&from(graph, graph))?;
+            // A tombstone cancels an insert of an older run: there are at most as many in a run
+            // as entries before it.
+            let (mut entries, mut most, mut words) = (0, 0, 0);
+            let mut parts = Vec::with_capacity(self.runs.len());
+            for run in self.runs.iter() {
+                let perm = run.permutation(permutation);
+                let (start, end) = perm.range(&own.low, &own.high);
+                let len = end - start;
+                if !perm.tombstones.is_empty() {
+                    most += len.min(entries);
+                    words += len / 64;
+                }
+                entries += len;
+                parts.push((perm, start, perm.keys.len()));
+            }
+            if entries > 2 * most {
+                return Some(TermId::from_raw(graph));
+            }
+            let mut last = graph;
+            for (key, sum) in SignedMerge::new(parts).take(words.max(KEYS)) {
+                last = key[0];
+                if sum > 0 {
+                    return Some(TermId::from_raw(last));
+                }
+            }
+            if last == graph && self.count_plan(&from(graph, graph)) > 0 {
+                return Some(TermId::from_raw(graph));
+            }
+            // Every graph before `last` is empty.
+            first = last.max(graph + 1);
+        }
     }
 
     /// Exact number of visible quads matching `plan`. By the exact-delta invariant each

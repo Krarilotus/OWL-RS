@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use super::names::{Atom, End, Names, atoms_of};
 use super::*;
 
@@ -73,12 +75,17 @@ pub(super) struct Shape {
     pub(super) filter: bool,
 }
 
-pub(super) fn path_reads(
-    path: &PropertyPathExpression,
-    out: &mut Vec<(Option<String>, Option<String>)>,
-) {
+/// What a triple pattern or a path step reads, as [`Analysis::reads`] keeps it, in the query's
+/// own strings.
+type Read<'a> = (Option<&'a str>, Option<&'a str>);
+
+pub(super) fn owned((predicate, class): Read<'_>) -> (Option<String>, Option<String>) {
+    (predicate.map(str::to_owned), class.map(str::to_owned))
+}
+
+pub(super) fn path_reads<'a>(path: &'a PropertyPathExpression, out: &mut Vec<Read<'a>>) {
     match path {
-        PropertyPathExpression::NamedNode(n) => out.push((Some(n.as_str().to_owned()), None)),
+        PropertyPathExpression::NamedNode(n) => out.push((Some(n.as_str()), None)),
         PropertyPathExpression::Reverse(p)
         | PropertyPathExpression::ZeroOrMore(p)
         | PropertyPathExpression::OneOrMore(p)
@@ -92,29 +99,30 @@ pub(super) fn path_reads(
     }
 }
 
-pub(super) fn pattern_reads(t: &TriplePattern) -> (Option<String>, Option<String>) {
+pub(super) fn pattern_reads(t: &TriplePattern) -> Read<'_> {
     let predicate = match &t.predicate {
-        NamedNodePattern::NamedNode(n) => Some(n.as_str().to_owned()),
+        NamedNodePattern::NamedNode(n) => Some(n.as_str()),
         NamedNodePattern::Variable(_) => None,
     };
-    let class = match (&predicate, &t.object) {
-        (Some(p), TermPattern::NamedNode(c)) if p == RDF_TYPE => Some(c.as_str().to_owned()),
+    let class = match (predicate, &t.object) {
+        (Some(RDF_TYPE), TermPattern::NamedNode(c)) => Some(c.as_str()),
         _ => None,
     };
     (predicate, class)
 }
 
-fn variables_of(e: &nrese_sparql_syntax::algebra::Expression, out: &mut HashSet<String>) {
+/// Gives `out` each variable `e` reads.
+fn variables_of<'a>(e: &'a nrese_sparql_syntax::algebra::Expression, mut out: impl FnMut(&'a str)) {
     e.find(&mut |node| {
         if let Node::Expression(nrese_sparql_syntax::algebra::Expression::Variable(v)) = node {
-            out.insert(v.as_str().to_owned());
+            out(v.as_str());
         }
         // Variables of EXISTS patterns count too: a filter with one isn't over the row.
         if let Node::Pattern(GraphPattern::Bgp { patterns }) = node {
             for t in patterns {
                 for term in [&t.subject, &t.object] {
                     if let TermPattern::Variable(v) = term {
-                        out.insert(v.as_str().to_owned());
+                        out(v.as_str());
                     }
                 }
             }
@@ -132,7 +140,9 @@ fn bgp_under_filters(pattern: &GraphPattern) -> Option<(Vec<TriplePattern>, Hash
         GraphPattern::Bgp { patterns } => Some((patterns.clone(), HashSet::new())),
         GraphPattern::Filter { expr, inner } => {
             let (patterns, mut filtered) = bgp_under_filters(inner)?;
-            variables_of(expr, &mut filtered);
+            variables_of(expr, |v| {
+                filtered.insert(v.to_owned());
+            });
             Some((patterns, filtered))
         }
         GraphPattern::Join { inputs } => {
@@ -253,17 +263,19 @@ pub(crate) fn analyse(query: &Query) -> Analysis {
                             };
                             same_as && can_be_reflexive(t)
                         });
-                        analysis.reads.extend(patterns.iter().map(pattern_reads));
+                        let reads = patterns.iter().map(|t| owned(pattern_reads(t)));
+                        analysis.reads.extend(reads);
                         None
                     }
                     GraphPattern::Path { path, .. } => {
-                        let from = analysis.reads.len();
-                        path_reads(path, &mut analysis.reads);
+                        let mut steps = Vec::new();
+                        path_reads(path, &mut steps);
                         // A step's ends can be one node, and a negated property set (no
                         // predicate) can read owl:sameAs.
-                        analysis.reflexive_same_as |= analysis.reads[from..]
+                        analysis.reflexive_same_as |= steps
                             .iter()
-                            .any(|(p, _)| p.as_deref().is_none_or(|p| p == OWL_SAME_AS));
+                            .any(|(p, _)| p.is_none_or(|p| p == OWL_SAME_AS));
+                        analysis.reads.extend(steps.into_iter().map(owned));
                         None
                     }
                     GraphPattern::Graph { .. } | GraphPattern::Service { .. } => {
@@ -643,24 +655,30 @@ pub(super) fn typed_constant(query: &Query) -> Option<String> {
 /// can meet does it carry predicates: at two places that can hold a literal (an object, a path's
 /// end, the literal a text or a vector search finds), or at one that is bound, returned under `DISTINCT` or
 /// grouped; no other subject, predicate or graph name is a literal. A FILTER that compares values
-/// does so by value and adds no spelling comparison. One walk per query ([`Reads`]).
+/// does so by value and adds no spelling comparison. One walk per query ([`Reads`]), which every
+/// read's status takes: only what is returned is copied from the query.
 pub(super) type SpellingComparisons = Vec<(String, Vec<Option<String>>)>;
 
 /// The names and literals at the ends of each path that can match zero steps as it is written: the
 /// parts of a sequence, which the parser joins through made variables, are one path.
 pub(super) type NoStepEnds = Vec<Vec<Term>>;
 
-pub(super) fn compared_values(query: &Query) -> (SpellingComparisons, NoStepEnds) {
+/// A place of a variable or (`true`) a blank node, by its name; and what a literal there is read
+/// through, by its range in the walk's list: `None` where none can stand.
+type Place<'a> = ((bool, &'a str), Option<Range<usize>>);
+
+pub(super) fn compared_values<'a>(query: &'a Query) -> (SpellingComparisons, NoStepEnds) {
     use nrese_sparql_syntax::algebra::{AggregateExpression::*, Expression};
-    let (mut ends, mut grouped, mut bound) =
-        (HashMap::<_, Vec<_>>::new(), HashSet::new(), HashSet::new());
-    let (mut distinct, mut all, mut marks) = (false, false, Vec::new());
-    let (mut deduped, mut written) = (HashSet::new(), Vec::new());
+    // The predicates read, one after another: a place names its own by their range here.
+    let mut read: Vec<Option<&'a str>> = Vec::new();
+    let mut ends: Vec<Place<'a>> = Vec::new();
+    let (mut grouped, mut bound, mut deduped) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let (mut distinct, mut all, mut marks, mut written) = (false, false, Vec::new(), Vec::new());
     pattern_of(query).find(&mut |node| {
         // `p`: what a literal there is read through; `None` where none can stand.
-        let mut end = |t: &TermPattern, p: Option<Vec<Option<String>>>| match t {
-            TermPattern::Variable(v) => ends.entry(v.as_str().to_owned()).or_default().push(p),
-            TermPattern::BlankNode(b) => ends.entry(b.to_string()).or_default().push(p),
+        let mut end = |t: &'a TermPattern, p: Option<Range<usize>>| match t {
+            TermPattern::Variable(v) => ends.push(((false, v.as_str()), p)),
+            TermPattern::BlankNode(b) => ends.push(((true, b.as_str()), p)),
             TermPattern::Literal(l) if l.is_plain() => {
                 marks.extend(p.map(|p| (format!("the string {l}"), p)))
             }
@@ -671,29 +689,34 @@ pub(super) fn compared_values(query: &Query) -> (SpellingComparisons, NoStepEnds
         match node {
             Node::Pattern(GraphPattern::Bgp { patterns }) => {
                 for t in patterns {
-                    let read = pattern_reads(t).0;
-                    let found = read.as_deref().is_some_and(nrese_sparql::finds_literal);
-                    end(&t.subject, found.then(Vec::new));
-                    if let NamedNodePattern::Variable(v) = &t.predicate {
-                        end(&TermPattern::Variable(v.clone()), None);
-                    }
-                    end(&t.object, Some(vec![read]));
+                    let (at, predicate) = (read.len(), pattern_reads(t).0);
+                    read.push(predicate);
+                    let found = predicate.is_some_and(nrese_sparql::finds_literal);
+                    end(&t.subject, found.then_some(at..at));
+                    end(&t.object, Some(at..at + 1));
                     written.extend(PathPart::of(false, [&t.subject, &t.object]));
                 }
+                ends.extend(patterns.iter().filter_map(|t| match &t.predicate {
+                    NamedNodePattern::Variable(v) => Some(((false, v.as_str()), None)),
+                    NamedNodePattern::NamedNode(_) => None,
+                }));
             }
             Node::Pattern(GraphPattern::Path {
                 subject,
                 path,
                 object,
             }) => {
-                let mut reads = Vec::new();
-                path_reads(path, &mut reads);
-                let mut through: Vec<_> = reads.into_iter().map(|(p, _)| p).collect();
+                let at = read.len();
                 let can_stop_at_start = path.can_match_zero();
                 let can_step_back = reversed(path);
                 if can_stop_at_start {
-                    through = vec![None];
+                    read.push(None);
+                } else {
+                    let mut steps = Vec::new();
+                    path_reads(path, &mut steps);
+                    read.extend(steps.into_iter().map(|(p, _)| p));
                 }
+                let through = at..read.len();
                 end(
                     subject,
                     (can_stop_at_start || can_step_back).then(|| through.clone()),
@@ -710,23 +733,23 @@ pub(super) fn compared_values(query: &Query) -> (SpellingComparisons, NoStepEnds
             Node::Pattern(GraphPattern::Graph {
                 name: NamedNodePattern::Variable(v),
                 ..
-            }) => end(&TermPattern::Variable(v.clone()), None),
+            }) => ends.push(((false, v.as_str()), None)),
             Node::Pattern(GraphPattern::Values { variables, .. }) => {
-                bound.extend(variables.iter().map(|v| v.as_str().to_owned()));
+                bound.extend(variables.iter().map(|v| v.as_str()));
             }
             Node::Pattern(GraphPattern::Extend { bindings, .. }) => {
                 for (v, e) in bindings.iter().map(|(v, e)| (v.as_str(), e)) {
                     let alias = distinct || deduped.contains(v) || grouped.contains(v);
                     if alias && let Expression::Variable(n) = e {
-                        grouped.insert(n.as_str().to_owned());
+                        grouped.insert(n.as_str());
                     }
-                    bound.insert(v.to_owned());
+                    bound.insert(v);
                 }
             }
             Node::Pattern(GraphPattern::Distinct { inner } | GraphPattern::Reduced { inner }) => {
                 // What it returns: its projection; every end where no projection is under it.
                 if let GraphPattern::Project { variables, .. } = &**inner {
-                    deduped.extend(variables.iter().map(|v| v.as_str().to_owned()));
+                    deduped.extend(variables.iter().map(|v| v.as_str()));
                 } else {
                     distinct = true;
                 }
@@ -736,12 +759,14 @@ pub(super) fn compared_values(query: &Query) -> (SpellingComparisons, NoStepEnds
                 aggregates,
                 ..
             }) => {
-                grouped.extend(variables.iter().map(|v| v.as_str().to_owned()));
+                grouped.extend(variables.iter().map(|v| v.as_str()));
                 for (_, aggregate) in aggregates {
                     match aggregate {
                         CountSolutions { distinct } => all |= *distinct,
                         FunctionCall { expr, distinct, .. } if *distinct => {
-                            variables_of(expr, &mut grouped)
+                            variables_of(expr, |v| {
+                                grouped.insert(v);
+                            })
                         }
                         // Over every value as it comes: no two compared.
                         FunctionCall { .. } => {}
@@ -769,12 +794,15 @@ pub(super) fn compared_values(query: &Query) -> (SpellingComparisons, NoStepEnds
         }
         false
     });
+    let copied = |p: Range<usize>| read[p].iter().map(|p| p.map(str::to_owned));
+    ends.sort_by_key(|(name, _)| *name);
     let mut compared: Vec<_> = ends
-        .into_iter()
-        .filter_map(|(v, places)| {
-            let bound = bound.contains(&v);
-            let returned = distinct || deduped.contains(&v);
-            let grouped = all || grouped.contains(&v);
+        .chunk_by(|(a, _), (b, _)| a == b)
+        .filter_map(|places| {
+            let (blank, v) = places[0].0;
+            let bound = !blank && bound.contains(v);
+            let returned = distinct || (!blank && deduped.contains(v));
+            let grouped = all || (!blank && grouped.contains(v));
             let what = if places.len() > 1 || bound {
                 "a join on"
             } else if returned {
@@ -784,14 +812,18 @@ pub(super) fn compared_values(query: &Query) -> (SpellingComparisons, NoStepEnds
             } else {
                 return None;
             };
-            let mut through: Vec<_> = places.into_iter().flatten().collect();
-            if through.len() < 2 && !(bound || returned || grouped) {
-                through.clear();
-            }
-            Some((format!("{what} ?{v}"), through.concat()))
+            let through = places.iter().filter_map(|(_, p)| p.clone());
+            let meets = bound || returned || grouped || through.clone().count() > 1;
+            let through = through.filter(|_| meets).flat_map(copied).collect();
+            let label = if blank { "_:" } else { "" };
+            Some((format!("{what} ?{label}{v}"), through))
         })
         .collect();
-    compared.extend(marks);
+    compared.extend(
+        marks
+            .into_iter()
+            .map(|(what, p)| (what, copied(p).collect())),
+    );
     compared.sort();
     (compared, no_step_ends(written))
 }
@@ -956,10 +988,10 @@ pub(super) fn predicates(query: &Query) -> Vec<Option<String>> {
         false
     });
     let reads = reads.into_iter().map(|(p, _)| p);
-    let mut reads: Vec<_> = reads.filter(|p| p.as_deref() != Some(RDF_TYPE)).collect();
-    reads.sort();
+    let mut reads: Vec<_> = reads.filter(|p| *p != Some(RDF_TYPE)).collect();
+    reads.sort_unstable();
     reads.dedup();
-    reads
+    reads.into_iter().map(|p| p.map(str::to_owned)).collect()
 }
 
 /// [`denied`] for a read of `predicate` between `ends` (`None`: a path step's, which the
@@ -1291,10 +1323,12 @@ pub(super) fn check_closed_for_answers(
         }
         Node::Pattern(GraphPattern::Extend { .. }) => true,
         Node::Pattern(GraphPattern::Filter { expr, .. }) => {
-            let mut read = HashSet::new();
-            variables_of(expr, &mut read);
             let returned = analysis.answers.as_ref();
-            !returned.is_some_and(|returned| read.is_subset(returned))
+            let mut hidden = false;
+            variables_of(expr, |v| {
+                hidden |= !returned.is_some_and(|returned| returned.contains(v));
+            });
+            hidden
         }
         _ => false,
     });
