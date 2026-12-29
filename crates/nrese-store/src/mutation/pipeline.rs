@@ -502,10 +502,13 @@ impl MutationPipeline {
             // Whether the closure the commit leaves leaves out a list axiom: its program's
             // whole list diagnostics (the report's are only the new ones). With no program at
             // hand (an update with no reasoning delta, on a pipeline that caches none: a
-            // fresh one, a reopened store's), the store's record of the pending version.
+            // fresh one, a reopened store's), asked of its base and of the pending version.
             let lists_left_out = match changed.as_ref().or(ground_before) {
                 Some(p) => !p.list_diagnostics.is_empty(),
-                None => self.store.lists_left_out(&tx.pending_snapshot()),
+                None => {
+                    self.store.lists_left_out(tx.base())
+                        || self.store.lists_left_out(&tx.pending_snapshot())
+                }
             };
             crate::reasoning::log_diagnostics(
                 &materialisation.diagnostics,
@@ -807,7 +810,14 @@ impl MutationPipeline {
             if let Some(touched) = touched {
                 supports.note_commit(before, summary.revision, touched);
             }
-            (self.store.lists).commit(before, summary.revision, lists_left_out);
+            // Known to leave none out, by rules that read lists, the version isn't scanned for one
+            // at its first read.
+            let known = rules.has_list_rules() && !lists_left_out;
+            let published = self.store.engine().snapshot();
+            if known && published.revision() == summary.revision {
+                let facts = crate::reader_facts::ReaderFacts::of_every_graph(&published);
+                let _ = facts.list_left_out.set(false);
+            }
             if let Some((gate, bounds, left_out)) = dl {
                 crate::dl::bounds::install(
                     &self.store,

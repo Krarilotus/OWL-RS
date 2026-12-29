@@ -254,3 +254,33 @@ fn a_media_type_read_when_it_is_final_announces_what_the_body_announces() {
         "a media type read when final told otherwise: {wrong:?}"
     );
 }
+
+/// Spec (docs/ops/http-api.md: results announce RDF 1.2 when they may use it), with equal terms
+/// stored compactly: a read whose matches are expanded by an equality announces a stated triple
+/// term as any other read does.
+#[test]
+fn results_announce_a_triple_term_beside_a_compact_equality() {
+    let store = StoreService::new(StoreConfig {
+        equality_compact: true,
+        ..StoreConfig::in_memory()
+    })
+    .expect("store");
+    let same_as = "<http://www.w3.org/2002/07/owl#sameAs>";
+    store
+        .execute_update_str(&format!(
+            "INSERT DATA {{ <urn:a> {same_as} <urn:b> ; <urn:says> <<( <urn:x> <urn:y> <urn:z> )>> }}"
+        ))
+        .expect("data");
+    let rules = nrese_reasoner::rulesets::Ruleset::Owl2Rl;
+    store.rematerialise(rules).expect("reasoned");
+    let read = run(
+        &store,
+        "SELECT ?s { ?s <urn:says> ?o }",
+        GraphResultFormat::Turtle,
+    );
+    assert!(text(&read).contains("urn:b"), "setup: {}", text(&read));
+    assert_eq!(
+        read.media_type,
+        "application/sparql-results+json; version=1.2"
+    );
+}

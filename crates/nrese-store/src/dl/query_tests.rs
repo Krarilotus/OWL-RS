@@ -6,7 +6,8 @@ use nrese_reasoner::rulesets::Ruleset;
 
 /// [`by_ontology_within`], never stopped.
 fn by_ontology(snapshot: &Snapshot, ontology: &Ontology) -> Option<String> {
-    by_ontology_within(snapshot, ontology, equal_terms(snapshot), &|| false).expect("never stops")
+    by_ontology_within(snapshot, ontology, equal_terms(snapshot, None), &|| false)
+        .expect("never stops")
 }
 
 /// The check tier (`NRESE_CHECK_TIER`): `landing` (the default) or `nightly`.
@@ -1480,6 +1481,8 @@ fn a_pending_read_takes_its_bases_record_only_for_plain_changes() {
                     snapshot: &pending,
                     deletes: false,
                     cancel: &CancellationToken::new(),
+                    facts: None,
+                    memory: None,
                 };
                 let own = reads_differently(&store, at);
                 if !own.as_ref().is_some_and(|why| why.contains("two kinds")) {
@@ -1504,6 +1507,8 @@ fn a_pending_read_takes_its_bases_record_only_for_plain_changes() {
             snapshot: &pending,
             deletes: !deleted.is_empty(),
             cancel: &CancellationToken::new(),
+            facts: None,
+            memory: None,
         };
         let told = reads_differently(&store, at);
         let own = super::pending_reading_tests::alone(|| reads_differently(&store, at));
@@ -1947,6 +1952,8 @@ fn seeded_the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_st
             snapshot: &pending,
             deletes: true,
             cancel: &CancellationToken::new(),
+            facts: None,
+            memory: None,
         };
         let reads = [
             ("committed", Revision::Committed(&snapshot), &snapshot),
@@ -2176,6 +2183,8 @@ fn seeded_a_kept_record_marks_a_pending_read_as_its_own_ontology_does() {
                 snapshot: &pending,
                 deletes: !removed.is_empty(),
                 cancel: &CancellationToken::new(),
+                facts: None,
+                memory: None,
             };
             let told = reads_differently(&store, at);
             let own = super::pending_reading_tests::alone(|| reads_differently(&store, at));
