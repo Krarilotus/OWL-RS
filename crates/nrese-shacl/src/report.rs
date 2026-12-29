@@ -23,8 +23,8 @@ pub struct ValidationReport {
     pub failures: Vec<String>,
     /// Whether the check found the state it validated clean: no result of any severity and no
     /// failure in what it looked at, those a change's report leaves out for being there before
-    /// included. It speaks of nothing else: a check of a change looks only at what the change
-    /// can reach. `false` in the empty report that no validation made.
+    /// included. It speaks of nothing else: a check of a change may cover only the nodes it
+    /// affects. `false` in the empty report that no validation made.
     pub clean: bool,
     /// The report's charges to the envelope of the request that made it, held while the
     /// report (or a clone of it) lives. Declared last: the report is freed, then they go.
@@ -39,10 +39,12 @@ struct Held {
     _failures: Reservation,
 }
 
-/// Reports are equal when what they report is: their charge isn't part of it.
+/// Reports are equal when what they say is: their charge isn't part of it.
 impl PartialEq for ValidationReport {
     fn eq(&self, other: &Self) -> bool {
-        self.results == other.results && self.failures == other.failures
+        self.results == other.results
+            && self.failures == other.failures
+            && self.clean == other.clean
     }
 }
 

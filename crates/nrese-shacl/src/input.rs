@@ -3,6 +3,7 @@
 use std::borrow::Borrow;
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nrese_engine::{EncodedQuad, QuadPattern, ReadModel, Snapshot, TermId};
 use nrese_rdf::{Quad, Term, TermRef};
@@ -47,10 +48,24 @@ struct StoredReadView<'a> {
     snapshot: &'a Snapshot,
     allows: &'a (dyn Fn(TermId) -> bool + Sync),
     stopped: &'a (dyn Fn() -> bool + Sync),
+    /// Whether `stopped` ended a read.
+    cut: AtomicBool,
+}
+
+impl StoredReadView<'_> {
+    fn stops(&self) -> bool {
+        let stops = (self.stopped)();
+        if stops {
+            self.cut.store(true, Ordering::Relaxed);
+        }
+        stops
+    }
 }
 
 impl<'a> StoredRead<'a> {
-    /// Reads the snapshot's asserted rows in graphs admitted by `allows` until `stopped`.
+    /// Reads the snapshot's asserted rows in graphs admitted by `allows` until `stopped`. A
+    /// validation or a compilation that it ends a read of is
+    /// [`QueryEvaluationError::Cancelled`].
     pub fn new(
         snapshot: &'a Snapshot,
         allows: &'a (dyn Fn(TermId) -> bool + Sync),
@@ -60,6 +75,7 @@ impl<'a> StoredRead<'a> {
             snapshot,
             allows,
             stopped,
+            cut: AtomicBool::new(false),
         })
     }
 }
@@ -70,27 +86,27 @@ impl<'v> ReadView for StoredReadView<'v> {
         _model: ReadModel,
         pattern: &QuadPattern,
     ) -> impl Iterator<Item = EncodedQuad> + use<'a, 'v> {
-        (!(self.stopped)())
+        (!self.stops())
             .then(|| {
                 self.snapshot
                     .quads_for_pattern_in(ReadModel::Asserted, pattern)
             })
             .into_iter()
             .flatten()
-            .take_while(|_| !(self.stopped)())
+            .take_while(|_| !self.stops())
             .filter(|quad| (self.allows)(quad.graph))
     }
 
     fn named_graphs<'a>(&'a self) -> impl Iterator<Item = TermId> + use<'a, 'v> {
         self.snapshot
             .named_graphs()
-            .take_while(|_| !(self.stopped)())
+            .take_while(|_| !self.stops())
             .filter(|&graph| (self.allows)(graph))
     }
 
     fn contains_named_graph(&self, graph: TermId) -> bool {
         !graph.is_default_graph()
-            && !(self.stopped)()
+            && !self.stops()
             && (self.allows)(graph)
             && self
                 .snapshot
@@ -109,6 +125,12 @@ impl<'v> ReadView for StoredReadView<'v> {
 
     fn decode_quad(&self, quad: EncodedQuad) -> Option<Quad> {
         self.snapshot.decode_quad(quad)
+    }
+
+    fn cut_short(&self) -> Option<QueryEvaluationError> {
+        (self.cut.load(Ordering::Relaxed))
+            .then_some(QueryEvaluationError::Cancelled)
+            .or_else(|| self.snapshot.cut_short())
     }
 
     fn evaluation_snapshot(&self) -> Result<Cow<'_, Snapshot>, QueryEvaluationError> {

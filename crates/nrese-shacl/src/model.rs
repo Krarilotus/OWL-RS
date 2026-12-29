@@ -26,8 +26,8 @@ pub struct Shapes {
     pub(crate) active_obligations: bool,
     /// A cycle reachable from an active target through active shape references.
     pub(crate) has_cycles: bool,
-    /// [`Self::repeatable`], found while the shapes are compiled.
-    pub(crate) repeatable: bool,
+    /// Not [`Self::repeatable`], found while the shapes are compiled.
+    pub(crate) varies: bool,
     /// What its patterns are of: other shapes of the request share them.
     pub(crate) patterns: Arc<Patterns>,
 }
@@ -55,7 +55,7 @@ impl Shapes {
     /// ([`Function::varies`](nrese_sparql_syntax::algebra::Function::varies)). One with several
     /// right answers (`SAMPLE`, a `LIMIT` without a full order) can still give another.
     pub fn repeatable(&self) -> bool {
-        self.repeatable
+        !self.varies
     }
 
     /// Whether any shape, nested ones included, has a SHACL-SPARQL constraint (`sh:sparql`
