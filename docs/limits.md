@@ -778,24 +778,28 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   a second at the defaults of `budgets.pattern_text` and `budgets.pattern_work`, by measurement; longer with higher
   limits, and without them for as long as the pattern takes), and the graph
   kernel's sorts and set-up arrays.
-- A regular expression (`REGEX`, `REPLACE`, `sh:pattern`) is refused by name where its text is longer than
+- A regular expression (`REGEX`, `REPLACE`, `sh:pattern`) is read as XPath's `fn:matches` has it (Functions and
+  Operators of 2007, 7.6.1, which SPARQL 1.1 names): `[a-z-[aeiou]]` leaves out the vowels, `[a&&b]` holds three
+  characters, `\p{IsGreek}` is a block, and the flag `i` is of characters and ranges, not of `\p{Lu}`.
+  - **What differs:** `\w` is letters, marks, digits and `_`, and `\s` every space of Unicode. For another set write it
+    out, such as `[A-Za-z0-9_]`.
+  - **Read beside the standard:** `\b`, `\B`, `\A`, `\z`, `\a`, `\f`, `\xHH`, `\uHHHH`, `\pL`, properties that only Unicode
+    names (`\p{Alphabetic}`), a sign of ASCII after `\`, `}` and `]` by themselves, `(?i)`, `(?m)` and `(?s)`, also for
+    one group (`(?i:a)`), and named groups.
+  - **Refused by name:** back-references (`\1`), look-arounds (`(?=`), possessive quantifiers (`*+`), a `[` in a class
+    that isn't escaped (`[[:alpha:]]`), `\v`, and other flags in `(?…)`. In a pattern that the query is written with
+    (up to 4 KiB) they refuse the query before it runs. In one from the data they are an error of its row, as in an
+    expression that isn't valid.
+- A regular expression is refused by name where its text is longer than
   [`budgets.pattern_text`](ops/config-reference.md#budgets.pattern_text) (by default 256 KiB, a list of about 29,000
-  words), its parts nest more than 250 deep, or it compiles to more than 1 MiB. In a text of more than 128 bytes the
-  work for its classes (`\W`, `\p{L}`, `[…]`) and alternatives is estimated in two ways before it is done, both
-  rather too high, and it is refused where either is past
-  [`budgets.pattern_work`](ops/config-reference.md#budgets.pattern_work), by default 134 million steps:
-  - **Its ranges of characters,** every other case under the flag `i` counted as one: 128 steps for each, beyond 16
-    ranges for each byte of the text. Some 1,400 times `\W` are refused, or 400 times `\p{L}` under `i`.
-  - **The characters looked up for another case,** a step for each, again at each bracket around them: 41 times
-    `[\S&&[^,]]`, or 6,000 times `\d` in 180 nested brackets, are refused under `i`. **And the joining of classes:** for
-    each class with a name or in brackets, each `&&`, `--` or `~~`, and each alternative at each level of alternatives
-    it stands in, at least twice the number of different characters and ranges in the whole pattern, with their other
-    cases and the ranges of `\w` and its like. 16,000 characters, no two adjacent, beside 4,500 times `\s` are
-    refused, with `i` or without, and so is a plain list of some 400,000 words of 40 different letters in all, where
-    `budgets.pattern_text` allows it.
+  words), its parts nest more than 250 deep, or it compiles to more than 1 MiB. So is one whose character classes
+  (`\W`, `\p{L}`, `[…]`) and alternatives take more work than
+  [`budgets.pattern_work`](ops/config-reference.md#budgets.pattern_work), by default 134 million steps, which are counted
+  while it is read: 64 for each range of characters in each class, and 16 each time that ranges are put in order or
+  gone through. Some 1,700 alternatives `\W` are past it.
 - Compiled patterns count toward the memory of their request. While it compiles one, a request needs about 5 MiB
   free, 10 MiB for a text of more than 128 bytes or one that compiles to more than 128 KiB, and about 1 KiB for each
-  byte of its text; many large classes take up to 30 MiB more, and more with a higher `budgets.pattern_work`. With
+  byte of its text; many large classes take up to 60 MiB more, and more with a higher `budgets.pattern_work`. With
   plenty of memory free it can take the 10 MiB for
   a short text too, until the pattern is compiled.
 - The tables that the searches of a regular expression fill don't count against the memory of their request: some 20

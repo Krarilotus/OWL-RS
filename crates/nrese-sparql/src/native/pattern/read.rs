@@ -16,7 +16,7 @@ use super::{PatternError, PatternLimit};
 /// How deep the parts of a pattern may nest: the library's recursions follow it.
 const DEEPEST: usize = 250;
 /// The steps that a range costs in a pattern, and each time it is put in order or gone through.
-const KEPT: usize = 1 << 7;
+const KEPT: usize = 1 << 6;
 const SORTED: usize = 1 << 4;
 /// The ranges of all classes whose place a build has reserved, 32 bytes for each, and for each byte of
 /// the text [`SPARE`] more. What is past them is reserved as they come.
