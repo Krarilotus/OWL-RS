@@ -765,13 +765,7 @@ impl<'e> Transaction<'e> {
         self.pending.forget_inferred();
     }
 
-    /// Drops every inferred copy of an asserted quad, as the commit does: retracted later, the
-    /// quad would show its old copy again.
-    pub fn settle_inferred(&mut self) {
-        self.take_over_inferred();
-    }
-
-    /// [`Self::settle_inferred`] for the quads asserted since `mark` alone.
+    /// [`Self::take_over_inferred`] for the quads asserted since `mark` alone.
     pub fn settle_inferred_since(&mut self, mark: usize) {
         self.pending.settle_inferred_since(mark);
     }
@@ -810,8 +804,9 @@ impl<'e> Transaction<'e> {
             .map(|&quad| quad.into())
     }
 
-    /// Enforces disjointness: inferred quads that end up asserted leave the inferred stack.
-    fn take_over_inferred(&mut self) {
+    /// Enforces disjointness: inferred quads that end up asserted leave the inferred stack. The
+    /// commit does; before it, a quad retracted later would show its old copy again.
+    pub fn take_over_inferred(&mut self) {
         self.pending.take_over_inferred();
     }
 

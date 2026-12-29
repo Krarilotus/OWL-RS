@@ -89,9 +89,8 @@ struct Left {
     /// The asserted changes it knows ([`Transaction::changes_since`]).
     mark: usize,
     ground: Option<Arc<GroundProgram>>,
-    /// `ground` isn't the base's.
-    regrounded: bool,
-    /// No run up to here introduced a violation, left a list out or equated a literal.
+    /// No run up to here introduced a violation, left a list out, equated a literal or derived a
+    /// fact no store holds.
     clean: bool,
 }
 
@@ -136,11 +135,12 @@ impl EarlyRuns {
             Some(last) => last.go_on(step, tx)?,
             None => {
                 let done = step.run(before.as_deref(), tx)?;
-                tx.settle_inferred();
+                tx.take_over_inferred();
                 done
             }
         };
-        let found = !violations.consistent() || report.diagnostics_total > 0 || literal;
+        let found =
+            !violations.consistent() || report.diagnostics_total > 0 || literal || report.unstored;
         let state = tx.pending_snapshot_within(budget)?;
         let mark = tx.follow_changes();
         self.reach = Reach::default();
@@ -148,7 +148,6 @@ impl EarlyRuns {
         self.last = Some(Left {
             state,
             mark,
-            regrounded: ground.is_some() || last.as_ref().is_some_and(|last| last.regrounded),
             ground: ground.or(before),
             clean: !found && last.map_or(step.base_consistent, |last| last.clean),
         });
@@ -199,28 +198,15 @@ impl EarlyRuns {
             tx.forget_inferred();
             return Ok(step.run(ground, tx)?);
         };
-        let changes = tx.changes_since(last.mark);
-        let nothing_left = (last.ground.as_deref())
-            .is_some_and(|ground| step.program.leaves_as_is(ground, tx, changes));
-        let (violations, mut report, changed, literal) = if nothing_left {
-            tx.settle_inferred_since(last.mark);
-            let report = MaterialisationReport {
-                ruleset: step.program.program.name(),
-                revision: tx.base().revision() + 1,
-                asserted: tx.len_in(ReadModel::Asserted),
-                inferred: tx.len_in(ReadModel::Inferred),
-                ..MaterialisationReport::default()
-            };
-            (Violations::default(), report, None, false)
-        } else {
-            last.go_on(step, tx)?
-        };
+        let (violations, mut report, changed, literal) = last.go_on(step, tx)?;
         // Of the whole request, not of its last run. One that is stated now isn't counted as gone.
         let gone = (tx.inferred_deleted())
             .filter(|fact| !tx.contains_in(ReadModel::Asserted, &fact.in_default_graph()));
         report.inferred_deleted = gone.count() as u64;
         report.inferred_inserted = tx.inferred_pending().0 as u64;
-        let regrounded = last.ground.filter(|_| last.regrounded);
+        let regrounded = last
+            .ground
+            .filter(|now| !ground.is_some_and(|before| std::ptr::eq(Arc::as_ptr(now), before)));
         Ok((violations, report, changed.or(regrounded), literal))
     }
 }

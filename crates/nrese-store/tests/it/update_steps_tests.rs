@@ -47,7 +47,9 @@ fn update(pipeline: &MutationPipeline, text: &str) -> Result<u64, MutationError>
 
 /// Every statement, the inferred ones included, as sorted rows of the store's JSON results.
 fn statements(pipeline: &MutationPipeline) -> Vec<String> {
-    let query = SparqlQueryRequest::all("SELECT ?s ?p ?o { ?s ?p ?o }");
+    let query = SparqlQueryRequest::all(
+        "SELECT ?s ?p ?o ?g { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }",
+    );
     let answer = pipeline.store().execute_query(&query).unwrap();
     let text = String::from_utf8(answer.payload.to_vec()).unwrap();
     let mut rows: Vec<String> = text
@@ -94,7 +96,26 @@ fn both(
 #[test]
 fn a_where_reads_what_follows_from_the_operations_before_it() {
     let flag = "INSERT { :s :flag :yes } WHERE";
-    let cases: [(&str, &str, Vec<String>, &str); 18] = [
+    let cases: [(&str, &str, Vec<String>, &str); 20] = [
+        (
+            "inferred, then stated in a named graph alone",
+            ":wrote rdfs:domain :Doc . :a :wrote :w",
+            vec![
+                "INSERT DATA { GRAPH :g { :a a :Doc } }".into(),
+                format!("{flag} {{ :a a :Doc }}"),
+            ],
+            "",
+        ),
+        (
+            "stated in a named graph after a run",
+            ":wrote rdfs:domain :Doc . :a :wrote :w . :p rdfs:subPropertyOf :q",
+            vec![
+                "INSERT DATA { :x :p :y }".into(),
+                format!("{flag} {{ :x :q :y }}"),
+                "INSERT DATA { GRAPH :g { :a a :Doc } }".into(),
+            ],
+            "RO",
+        ),
         (
             "a path of no step, over a node that only an inference held",
             ":wrote rdfs:domain :Doc . :a :wrote :w . :s :p :s",
@@ -346,6 +367,58 @@ fn a_request_is_judged_by_the_state_it_ends_in() {
     }
 }
 
+/// A user may write some of the rules of equality without the others: they are rules as any.
+#[test]
+fn a_request_reads_and_keeps_what_one_rule_of_equality_gives() {
+    let rules = "@prefix owl: <http://www.w3.org/2002/07/owl#> .
+        { ?x owl:sameAs ?y } => { ?y owl:sameAs ?x } .
+        { ?x owl:sameAs <http://e/no> } => false .";
+    let setup = "INSERT DATA { :p rdfs:subPropertyOf :q }";
+    let read = "INSERT DATA { :x :p :y } ; INSERT { :s :one :yes } WHERE { :x :q :y }";
+    let pipeline = crate::user_rules_tests::pipeline(ReasoningMode::Rdfs, rules);
+    update(&pipeline, setup).unwrap();
+    let request = format!(
+        "{read} ; INSERT DATA {{ :a owl:sameAs :b }} ; \
+         INSERT {{ :s :flag :yes }} WHERE {{ :b owl:sameAs :a }}"
+    );
+    update(&pipeline, &request).unwrap();
+    let rows = statements(&pipeline);
+    assert!(
+        rows.iter().any(|row| row.contains("http://e/flag")),
+        "{rows:#?}"
+    );
+    let refused = update(
+        &pipeline,
+        &format!("{read} ; INSERT DATA {{ :no owl:sameAs :c }}"),
+    );
+    assert!(
+        matches!(refused, Err(MutationError::Rejected(_))),
+        "{refused:?}"
+    );
+}
+
+/// A literal's class is a fact no store holds: one that an operation derives still clashes with what
+/// a later one says, as when all are said at once.
+#[test]
+fn a_clash_through_a_literal_s_class_is_found_across_operations() {
+    let setup = ":p rdfs:domain :C ; rdfs:range :A . :q rdfs:range :B . :A owl:disjointWith :B";
+    for steps in [
+        vec!["INSERT DATA { :x :p 1 ; :q 1 }"],
+        vec![
+            "INSERT DATA { :x :p 1 }",
+            "INSERT { ?x :flag :yes } WHERE { ?x a :C }",
+            "INSERT DATA { :x :q 1 }",
+        ],
+    ] {
+        let pipeline = open(ReasoningMode::Owl2Rl, false, setup);
+        let refused = update(&pipeline, &steps.join(" ; "));
+        assert!(
+            matches!(refused, Err(MutationError::Rejected(_))),
+            "{steps:?}: {refused:?}"
+        );
+    }
+}
+
 /// A user's rule may name a class that is equal to another: what it gives belongs to both.
 #[test]
 fn a_where_reads_what_a_rule_gives_of_an_equal_class() {
@@ -505,22 +578,23 @@ impl Draw {
     fn fact(&mut self, data_alone: bool) -> String {
         let (i, j, k) = (self.below(5), self.below(5), self.below(3));
         let (c, d, p, q) = (self.below(4), self.below(4), self.below(3), self.below(3));
-        match self.below(if data_alone { 9 } else { 20 }) {
+        match self.below(if data_alone { 10 } else { 21 }) {
             0..=2 => format!(":i{k} a :C{c}"),
             3 | 4 => format!(":i{i} :p{p} :i{j}"),
             5 => format!(":i{i} :t{p} :i{j}"),
             6 => format!(":i{i} a :D{c}"),
             7 => format!(":i{k} :v{p} {j}"),
             8 => format!(":i{k} :v{p} \"{j}\""),
-            9 | 10 => format!(":C{c} rdfs:subClassOf :C{d}"),
-            11 => format!(":p{p} rdfs:subPropertyOf :p{q}"),
-            12 => format!(":p{p} rdfs:domain :C{c}"),
-            13 => format!(":p{p} rdfs:range :C{c}"),
-            14 => format!(":p{p} a owl:TransitiveProperty"),
-            15 => format!(":p{p} a owl:FunctionalProperty"),
-            16 => format!(":p{p} owl:inverseOf :p{q}"),
-            17 => format!(":v{p} owl:propertyDisjointWith :v{q}"),
-            18 => format!(":C{c} owl:disjointWith :D{d}"),
+            9 => format!("GRAPH :g {{ :i{k} a :C{c} }}"),
+            10 | 11 => format!(":C{c} rdfs:subClassOf :C{d}"),
+            12 => format!(":p{p} rdfs:subPropertyOf :p{q}"),
+            13 => format!(":p{p} rdfs:domain :C{c}"),
+            14 => format!(":p{p} rdfs:range :C{c}"),
+            15 => format!(":p{p} a owl:TransitiveProperty"),
+            16 => format!(":p{p} a owl:FunctionalProperty"),
+            17 => format!(":p{p} owl:inverseOf :p{q}"),
+            18 => format!(":v{p} owl:propertyDisjointWith :v{q}"),
+            19 => format!(":C{c} owl:disjointWith :D{d}"),
             _ => format!(":i{i} owl:sameAs :i{j}"),
         }
     }

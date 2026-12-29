@@ -167,6 +167,10 @@ impl Program {
         changes: impl IntoIterator<Item = (EncodedQuad, bool)>,
         reach: &mut Reach,
     ) {
+        let mut changes = changes.into_iter().peekable();
+        if changes.peek().is_none() {
+            return;
+        }
         if self.hide_unnamed_classes {
             // Which classes are left out is asked of the whole state.
             return reach.give_up();
@@ -199,28 +203,16 @@ impl Program {
             equal: (equal.as_ref().filter(|_| some_equal))
                 .map(|equal| equal as &dyn Fn(u64) -> bool),
         };
-        let changes = changes
-            .into_iter()
-            .map(|(quad, added)| (triple(quad), added));
+        let changes = changes.map(|(quad, added)| {
+            let fact = triple(quad);
+            // Stated in any graph, a fact has no inferred copy in the default graph: one goes when
+            // it is stated in a named graph, and may come when it is taken back.
+            let copy = || encode(fact).in_default_graph();
+            let goes =
+                !quad.graph.is_default_graph() && tx.contains_in(ReadModel::Inferred, &copy());
+            (fact, !added || goes)
+        });
         ground.reached_by(&around, changes, reach);
-    }
-
-    /// Whether `changes` of `tx` move none of its inferred statements and take part in no
-    /// violation: maintenance after them would find nothing. As [`Self::moved_by`], never a
-    /// "yes" that isn't sure.
-    pub fn leaves_as_is(
-        &self,
-        ground: &GroundProgram,
-        tx: &Transaction<'_>,
-        changes: &[(EncodedQuad, bool)],
-    ) -> bool {
-        let mut reach = Reach::default();
-        self.moved_by(ground, tx, changes.iter().copied(), &mut reach);
-        let added = changes
-            .iter()
-            .filter(|change| change.1)
-            .map(|change| triple(change.0));
-        reach.is_empty() && !ground.may_clash(added)
     }
 
     /// Compiles `program` against the engine dictionary; `intern` gives ids to the

@@ -97,7 +97,8 @@ impl Reach {
 }
 
 impl GroundProgram {
-    /// Adds to `reach` what `changes` may move: each an asserted fact, and whether it was added.
+    /// Adds to `reach` what `changes` may move: each an asserted fact, and whether a derived copy of
+    /// it may show or go with the change.
     pub(crate) fn reached_by(
         &self,
         around: &Surroundings<'_>,
@@ -105,7 +106,7 @@ impl GroundProgram {
         reach: &mut Reach,
     ) {
         let mut next = Vec::new();
-        for (fact, added) in changes {
+        for (fact, copy) in changes {
             let [s, p, o] = fact;
             if reach.everything
                 || (around.feeds_rules)(fact)
@@ -118,15 +119,15 @@ impl GroundProgram {
             if around.has_equal(s) || around.has_equal(o) {
                 reach.open(around, (p, None), &mut next);
             }
-            // An assertion taken back may still follow from what is left. (The built-in equality
-            // rules match any fact: they copy, which is seen to above.)
+            // It is one only where something derives the fact. (The equality module copies any fact,
+            // which is seen to above.)
             let still_derived = || {
                 self.bodiless.contains(&fact)
                     || (around.axiom)(&fact)
                     || self.transitive.contains(&p)
-                    || (self.heads.rules_matching(fact)).any(|rule| self.equality[rule].is_none())
+                    || (self.heads.rules_matching(fact)).any(|rule| !self.replaced(around, rule))
             };
-            if !added && still_derived() {
+            if copy && still_derived() {
                 reach.open(around, (p, Some(o)), &mut next);
             }
             self.follow(around, (p, Some(o)), reach, &mut next);
@@ -137,6 +138,12 @@ impl GroundProgram {
             }
             self.follow(around, pattern, reach, &mut next);
         }
+    }
+
+    /// Whether the equality module stands in for `rule`: only where the rules hold it whole. One of
+    /// its rules alone, a user's, is a rule as any other.
+    fn replaced(&self, around: &Surroundings<'_>, rule: usize) -> bool {
+        around.same_as.is_some() && self.equality[rule].is_some()
     }
 
     /// Opens what one step derives from a fact of `predicate` with `object` (`None`: any).
@@ -173,7 +180,7 @@ impl GroundProgram {
             let Head::Facts(heads) = &self.rules[rule].head else {
                 continue;
             };
-            if self.equality[rule].is_some() || !reach.rules.insert(rule) {
+            if self.replaced(around, rule) || !reach.rules.insert(rule) {
                 continue;
             }
             if reach.rules.len() > Reach::RULES {
@@ -187,15 +194,5 @@ impl GroundProgram {
                 }
             }
         }
-    }
-
-    /// Whether one of `facts`, newly asserted, may take part in a violation: a consistency rule
-    /// has an atom for it. (A list of disjoint classes or properties gives such rules too.)
-    pub(crate) fn may_clash(&self, mut facts: impl Iterator<Item = Triple>) -> bool {
-        facts.any(|fact| {
-            (self.consistency_dispatch.rules_matching(fact))
-                .next()
-                .is_some()
-        })
     }
 }
