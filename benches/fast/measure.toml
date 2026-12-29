@@ -55,8 +55,11 @@ seconds = 30.0
 power = 0.086
 
 [case.commits-plain]
-# By hand: its readers' queries have changed since the calibration, so only a pass's time is known.
-seconds = 2.1
+# Its commit takes some 13 µs, below the counter's step: noise and power are those of its memory.
+noise = 0.0
+blocks = 2
+seconds = 0.6
+power = 1.0
 
 [case.commits-rdfs]
 noise = 0.0
@@ -256,6 +259,15 @@ passes = 4
 seconds = 7.1
 power = 0.055
 
+[case.geo4-relations]
+runs = 40
+warmup = 3
+repeat = 2
+noise = 0.0414
+blocks = 2
+seconds = 12.6
+power = 0.004
+
 [case.horn-classify]
 repeat = 7
 noise = 0.0469
@@ -373,9 +385,11 @@ seconds = 16.6
 power = 0.849
 
 [case.mem-load-20m-2g]
-noise = 0.0
-passes = 2
-seconds = 1.8
+repeat = 3
+noise = 0.0716
+blocks = 2
+seconds = 12.8
+power = 0.003
 
 [case.mem-load-2g]
 repeat = 5
@@ -741,5 +755,8 @@ seconds = 10.3
 power = 0.0
 
 [case.writes-under-readers]
-# By hand: its readers' queries have changed since the calibration, so only a pass's time is known.
-seconds = 4.2
+repeat = 2
+noise = 0.141
+blocks = 2
+seconds = 13.4
+power = 0.003
