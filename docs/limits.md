@@ -683,8 +683,13 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   their inferences without checking them against the shapes, and
   later commits are checked only for what they introduce. Validate with `GET /dataset/shacl`
   after one.
-- With no shapes stored, `enforce` with the default `gates.undecided = mark` can publish a write
-  unchecked. With `refuse`, the gate refuses a write it cannot check. Imports have no check yet.
+- While the shapes check nothing (no active shape has a target and there is no `sh:entailment`),
+  `enforce` with the default `gates.undecided = mark` can publish a write unchecked. With
+  `refuse`, the gate refuses a data write then, and a shapes change after which the shapes check
+  nothing where before they checked something. A change of shapes that checked nothing before and
+  check nothing after it is admitted, marked,
+  [unless memory is too short to tell](ops/http-api.md#shapes-that-check-nothing). Imports have no
+  check yet.
   To permit an unchecked import, use `gates.undecided = mark` (`NRESE_GATES_UNDECIDED=mark`).
   An upload of shapes that
   fails (one that runs past its timeout, say) stores none. The repository's info says which
@@ -701,11 +706,14 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   update that removes the shapes and adds data is checked against none. It needs the right to
   write the shapes graph.
 - When a target reaches a recursive shape (one that refers to itself through `sh:node` or
-  `sh:property`, inside `sh:or` too), every data commit under the gate validates the whole
-  store, after the commit and, if that finds results, before it too. The cost grows with the
-  store. With LUBM 10's asserted data (1.27 million statements) and one recursive shape, a commit
-  of one new node took 87 ms and peaked at 12 MB on 4 cores. Without the recursive shape, it
-  took 5 ms and 1.7 MB.
+  `sh:property`, inside `sh:or` too), every data commit under the gate validates the whole store,
+  after the commit and, if that finds results or failures at focus nodes, before it too. The cost
+  grows with the store. With LUBM 10's asserted data (1.27 million statements) and one recursive
+  shape, a commit of one new node took 87 ms and peaked at 12 MB on 4 cores. Without the recursive
+  shape, it took 5 ms and 1.7 MB.
+- While a SPARQL constraint fails at a focus node, every data commit under the gate validates the
+  targets that reach a SPARQL constraint whole, after the commit and before it, to tell a new
+  failure from one that was there.
 - With the gate set to `report` or `enforce`, a write that leaves an uncompilable shapes graph
   unchanged is refused. A bulk load can store such shapes: the import's report then says why
   they don't compile (`shapes_problem`; not where the import ends in an error), as do a warning
