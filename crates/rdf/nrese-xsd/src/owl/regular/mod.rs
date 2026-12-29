@@ -18,10 +18,11 @@ mod syntax;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+pub use chars::CharSet;
 pub(crate) use chars::{NAME_MORE, NAME_START, in_table};
 pub(crate) use dfa::Dfa;
 use syntax::Ast;
-pub use syntax::PatternError;
+pub use syntax::{Build, Flags, Look, PatternError, Refused, read};
 
 use super::text::REGIONS;
 

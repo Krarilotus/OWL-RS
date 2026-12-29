@@ -1,6 +1,8 @@
-//! Sets of characters as sorted, disjoint, non-adjacent ranges of code points, within
-//! XML 1.0's `Char` (what a string value may hold): the classes of a pattern, and the
-//! symbols of an automaton.
+//! Sets of characters as sorted, disjoint, non-adjacent ranges of code points: the classes of a
+//! pattern, and the symbols of an automaton. Those of `xsd:pattern` are within XML 1.0's `Char`
+//! (what a string value may hold).
+
+use std::sync::OnceLock;
 
 use super::blocks::BLOCKS;
 
@@ -58,11 +60,100 @@ pub(crate) fn in_table(table: &[(u32, u32)], c: char) -> bool {
         .is_ok()
 }
 
-/// A set of characters (of `Char`).
+/// Each character that has another case, with that one: two are cases of each other whose small
+/// forms are equal, or whose capital forms are (F&O §7.6.1.1, the flag `i`). Sorted.
+fn cases() -> &'static [(u32, u32)] {
+    static CASES: OnceLock<Vec<(u32, u32)>> = OnceLock::new();
+    CASES.get_or_init(|| {
+        let mut forms: Vec<(bool, String, u32)> = Vec::new();
+        for c in '\0'..=LAST_CASED {
+            let (small, capital) = (c.to_lowercase(), c.to_uppercase());
+            if !small.clone().eq([c]) || !capital.clone().eq([c]) {
+                let c = u32::from(c);
+                forms.extend([(false, small.collect(), c), (true, capital.collect(), c)]);
+            }
+        }
+        forms.sort_unstable();
+        let alike = forms.chunk_by(|a, b| (a.0, &a.1) == (b.0, &b.1));
+        let mut cases: Vec<(u32, u32)> = alike
+            .flat_map(|alike| {
+                let others = move |a: u32| alike.iter().map(move |b| (a, b.2));
+                alike.iter().flat_map(move |a| others(a.2))
+            })
+            .filter(|(a, b)| a != b)
+            .collect();
+        cases.sort_unstable();
+        cases.dedup();
+        cases
+    })
+}
+
+/// No character after this plane has a case.
+const LAST_CASED: char = '\u{1FFFF}';
+
+/// A set of characters.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
-pub(crate) struct CharSet(Vec<(u32, u32)>);
+pub struct CharSet(Vec<(u32, u32)>);
 
 impl CharSet {
+    /// Every character of Unicode.
+    pub(super) fn unicode() -> Self {
+        Self(vec![(0, 0xD7FF), (0xE000, 0x10FFFF)])
+    }
+
+    /// Its ranges, from their first character to their last, in order and apart.
+    pub fn chars(&self) -> impl Iterator<Item = (char, char)> {
+        let bounds = |&(a, b): &(u32, u32)| Some((char::from_u32(a)?, char::from_u32(b)?));
+        self.0.iter().filter_map(bounds)
+    }
+
+    /// Its characters and their other cases ([`cases`]).
+    pub(super) fn with_cases(self) -> Self {
+        let cases = cases();
+        let mut ranges = self.0;
+        for at in 0..ranges.len() {
+            let (a, b) = ranges[at];
+            let from = cases.partition_point(|case| case.0 < a);
+            let of_these = cases[from..].iter().take_while(|case| case.0 <= b);
+            ranges.extend(of_these.map(|&(_, other)| (other, other)));
+        }
+        Self::of(ranges)
+    }
+
+    /// `\p{name}` for a property that Unicode has and XML Schema doesn't name (`Alphabetic`,
+    /// `Greek`), as the `regex` library reads it.
+    pub(super) fn unicode_property(name: &str) -> Option<Self> {
+        let plain = |c: char| c.is_ascii_alphanumeric() || " _-=:.".contains(c);
+        name.chars()
+            .all(plain)
+            .then(|| Self::library(&format!("\\p{{{name}}}")))?
+    }
+
+    /// `\w` or `\s` of Unicode, as the `regex` library reads them.
+    pub(super) fn unicode_perl(letter: &str) -> Self {
+        Self::library(&format!("\\{letter}")).unwrap_or_default()
+    }
+
+    /// The class that the library reads `text` as.
+    fn library(text: &str) -> Option<Self> {
+        let hir = regex_syntax::ParserBuilder::new()
+            .unicode(true)
+            .utf8(false)
+            .build()
+            .parse(text)
+            .ok()?;
+        match hir.kind() {
+            regex_syntax::hir::HirKind::Class(regex_syntax::hir::Class::Unicode(class)) => {
+                Some(Self::of(
+                    class
+                        .iter()
+                        .map(|r| (u32::from(r.start()), u32::from(r.end()))),
+                ))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn empty() -> Self {
         Self(Vec::new())
     }
@@ -82,7 +173,7 @@ impl CharSet {
     }
 
     /// The same, of any characters.
-    fn of(ranges: impl IntoIterator<Item = (u32, u32)>) -> Self {
+    pub(super) fn of(ranges: impl IntoIterator<Item = (u32, u32)>) -> Self {
         let mut v: Vec<(u32, u32)> = ranges.into_iter().filter(|(a, b)| a <= b).collect();
         v.sort_unstable();
         let mut merged: Vec<(u32, u32)> = Vec::with_capacity(v.len());
@@ -248,22 +339,7 @@ impl CharSet {
         if !known {
             return None;
         }
-        let hir = regex_syntax::ParserBuilder::new()
-            .unicode(true)
-            .utf8(false)
-            .build()
-            .parse(&format!("\\p{{{name}}}"))
-            .ok()?;
-        match hir.kind() {
-            regex_syntax::hir::HirKind::Class(regex_syntax::hir::Class::Unicode(class)) => {
-                Some(Self::from_ranges(
-                    class
-                        .iter()
-                        .map(|r| (u32::from(r.start()), u32::from(r.end()))),
-                ))
-            }
-            _ => None,
-        }
+        Self::library(&format!("\\p{{{name}}}"))
     }
 
     fn block(name: &str) -> Option<Self> {
@@ -275,7 +351,7 @@ impl CharSet {
         };
         let i = BLOCKS.binary_search_by(|(n, _, _)| (*n).cmp(name)).ok()?;
         let (_, lo, hi) = BLOCKS[i];
-        Some(Self::from_ranges([(lo, hi)]))
+        Some(Self::of([(lo, hi)]))
     }
 }
 
@@ -318,6 +394,42 @@ mod tests {
                 CharSet::from_ranges(left.map(single)),
                 "{one:?} {other:?}"
             );
+        }
+    }
+
+    /// Spec (F&O §7.6.1.1, the flag `i`): "a character C2 is considered to be a case-variant of another
+    /// character C1" if their `fn:lower-case` or their `fn:upper-case` are equal.
+    #[test]
+    fn a_character_stands_for_its_cases() {
+        let of = |c: char| CharSet::of([(u32::from(c), u32::from(c))]).with_cases();
+        let set = |text: &str| CharSet::of(text.chars().map(|c| (u32::from(c), u32::from(c))));
+        for (c, cases) in [
+            ('z', "zZ"),
+            ('Q', "qQ"),
+            ('k', "kK\u{212A}"),
+            ('s', "sS\u{17F}"),
+            ('\u{3C2}', "\u{3A3}\u{3C2}\u{3C3}"),
+            ('\u{131}', "\u{131}iI"),
+            ('1', "1"),
+        ] {
+            assert_eq!(of(c), set(cases), "{c:?}");
+        }
+        // Each pair both ways, over all characters, and no other: by the rule itself, for those that
+        // are the small or the capital form of one another.
+        for c in ('\0'..=char::MAX).filter(|c| c.is_alphabetic()) {
+            let forms = [
+                c.to_lowercase().collect::<String>(),
+                c.to_uppercase().collect(),
+            ];
+            for form in forms.iter().filter_map(|form| {
+                let mut chars = form.chars();
+                chars.next().filter(|_| chars.next().is_none())
+            }) {
+                let alike = c.to_lowercase().eq(form.to_lowercase())
+                    || c.to_uppercase().eq(form.to_uppercase());
+                assert_eq!(of(c).contains(form), alike || c == form, "{c:?} {form:?}");
+                assert_eq!(of(form).contains(c), alike || c == form, "{form:?} {c:?}");
+            }
         }
     }
 
