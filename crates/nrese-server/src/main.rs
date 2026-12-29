@@ -461,7 +461,7 @@ async fn run() -> Result<()> {
         None
     };
     state.mark_ready();
-    let app = build_app(state);
+    let app = build_app(state.clone());
 
     let listener = TcpListener::bind(config.bind_address)
         .await
@@ -525,6 +525,8 @@ async fn run() -> Result<()> {
         let (signal, started) = stopped_by.try_recv().ok()?;
         Some((signal, started, false))
     });
+    state.repositories().end_bounds();
+    drop(state);
     stop_step(1);
     if let Some(follower) = follower {
         follower.stop().await;
