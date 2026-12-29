@@ -319,7 +319,8 @@ fn consistency_at(
 /// The data's consistency at `snapshot`'s revision where it is known without a check:
 /// recorded by its commit, or proved by U1, or by the rules for this snapshot's revision, unknown
 /// there where it holds an ill-typed literal ([`gate::ILL_TYPED`]) or the search for one stopped
-/// ([`UNCHECKED`], never recorded: a later read searches again).
+/// ([`UNCHECKED`], never recorded: a later read searches again). U1's proof is kept for the
+/// store's own report alone (`PublicationBasis::record_proof`).
 fn consistency_known(
     store: &StoreService,
     snapshot: &Snapshot,
@@ -331,11 +332,15 @@ fn consistency_known(
         _ if !(view.proves_consistency || view.rules && super::bounds::rules_prove(snapshot)) => {
             None
         }
-        _ => Some(gate::consistent_beside(super::bounds::ill_typed(
-            store,
-            snapshot,
-            &|| cancellation.is_cancelled(),
-        ))),
+        _ => {
+            let stop = || cancellation.is_cancelled();
+            let found = super::bounds::ill_typed(store, snapshot, &stop);
+            let verdict = gate::consistent_beside(found);
+            if verdict == Verdict::Consistent && view.proves_consistency {
+                crate::service::PublicationBasis::record_proof(snapshot);
+            }
+            Some(verdict)
+        }
     }
 }
 
@@ -2138,7 +2143,7 @@ fn asserted_in(snapshot: &Snapshot, own: Option<&Own<'_>>, pattern: &QuadPattern
 /// whole store's, or, for a reader of some graphs (`own`), its own graphs': a reader by
 /// support reasons over them alone, and one who sees every inference is told nothing of a
 /// graph it can't read. One index lookup where the store never held `owl:imports`.
-fn unread_import(snapshot: &Snapshot, own: Option<&Own<'_>>) -> Option<String> {
+pub(crate) fn unread_import(snapshot: &Snapshot, own: Option<&Own<'_>>) -> Option<String> {
     once(&facts_of(snapshot, own).unread_import, || {
         let name = |target: TermId| match snapshot.decode(target) {
             // A label would differ from load to load; it sorts after every `<iri>`.

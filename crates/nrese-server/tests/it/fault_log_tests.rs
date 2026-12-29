@@ -3,7 +3,7 @@
 //! once, by the rebuild that finds it or at the start of a repository that is in it; the
 //! rebuild names its first contradiction. A start that derives says so first, at `INFO`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::Body;
 use axum::http::{HeaderValue, Method, Request, StatusCode};
@@ -56,6 +56,10 @@ impl Log {
     }
 
     fn dispatch_at(&self, level: tracing::Level) -> tracing::Dispatch {
+        /// Kept beside every log: where `tracing` knows one log alone, a line first met on a
+        /// thread without a log, another test's, is written to no log from then on.
+        static SECOND: OnceLock<tracing::Dispatch> = OnceLock::new();
+        SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
         let writer = self.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(level)

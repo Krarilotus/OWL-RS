@@ -1626,6 +1626,13 @@
             },
             "type": "array"
           },
+          "ground": {
+            "description": "Beside `consistent`, what it rests on: `rules` or `proven`, as in the repository's info.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "verdict": {
             "description": "The consistency verdict of the published assertions.",
             "type": "string"

@@ -760,6 +760,9 @@ struct ReasoningConsistency {
     verdict: &'static str,
     /// Causes recorded by the assessment.
     causes: Vec<&'static str>,
+    /// Beside `consistent`, what it rests on: `rules` or `proven`, as in the repository's info.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ground: Option<&'static str>,
 }
 
 #[derive(Clone, Serialize, utoipa::ToSchema)]
@@ -786,6 +789,7 @@ impl From<&nrese_store::MaterialisationReport> for ReasoningRun {
             consistency: ReasoningConsistency {
                 verdict: report.consistency.verdict,
                 causes: report.consistency.causes.clone(),
+                ground: report.consistency.ground,
             },
             violations: report.violations,
             violations_at_least: report.violations_at_least,

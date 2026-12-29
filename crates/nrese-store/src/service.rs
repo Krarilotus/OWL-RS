@@ -229,6 +229,8 @@ pub(crate) struct PublicationBasis {
     pub(crate) bare_unreasoned: bool,
     dl_route: (bool, bool),
     dl_status: std::sync::Mutex<Option<crate::dl::DlStatus>>,
+    /// Set where the upper bound proved the version consistent for a read ([`Self::proof`]).
+    proof: std::sync::OnceLock<()>,
     upper: std::sync::Mutex<Option<crate::dl::bounds::Published>>,
     left_out: std::sync::Mutex<Option<Option<String>>>,
     pub(crate) omission: std::sync::Mutex<Option<Option<String>>>,
@@ -355,6 +357,31 @@ impl PublicationBasis {
     }
 }
 
+impl PublicationBasis {
+    /// Keeps that the upper bound proved the version consistent for a read.
+    pub(crate) fn record_proof(snapshot: &Snapshot) {
+        if let Some(basis) = Self::of(snapshot) {
+            basis.proof.get_or_init(|| ());
+        }
+    }
+
+    /// The version's proof as a status, for what the store reports of itself alone. It is no
+    /// [`Self::dl_status`]: a commit whose base has one is checked by what it touches, and a read
+    /// before a commit must not change what that commit is checked by.
+    fn proof(snapshot: &Snapshot) -> Option<crate::dl::DlStatus> {
+        Self::of(snapshot)?.proof.get()?;
+        Some(crate::dl::DlStatus {
+            revision: snapshot.revision(),
+            consistency: crate::dl::consistency::Checked {
+                verdict: crate::dl::Verdict::Consistent,
+                engine: "upper-bound",
+                elapsed: std::time::Duration::ZERO,
+            },
+            left_out: None,
+        })
+    }
+}
+
 /// A version's ill-typed literal, if any: `None` until a search ends.
 pub(crate) type IllTyped = Option<Option<nrese_engine::TermId>>;
 
@@ -452,6 +479,9 @@ pub struct UndecidedConstruct {
 /// The facts and claim reported by repository information.
 pub struct PublicationReport {
     pub claim: Claim,
+    /// Beside `consistent`, an ontology the data import that isn't loaded, as a query's answer names
+    /// it: the word speaks of the loaded data alone. For readers of every graph.
+    pub unread_import: Option<String>,
     pub undecided: Option<UndecidedReport>,
     pub quarantined: bool,
     pub violations: Option<usize>,
@@ -486,6 +516,9 @@ pub struct UndecidedReason {
 pub struct ConsistencyReport {
     pub verdict: &'static str,
     pub causes: Vec<&'static str>,
+    /// Beside `consistent`, what it rests on ([`Claim::ground`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ground: Option<&'static str>,
 }
 
 impl ConsistencyReport {
@@ -493,6 +526,7 @@ impl ConsistencyReport {
         Self {
             verdict: status.as_str(),
             causes,
+            ground: None,
         }
     }
 }
@@ -506,6 +540,13 @@ impl Default for ConsistencyReport {
 impl Certificate {
     pub(crate) fn uses_owl2_ql(&self) -> bool {
         self.state.ruleset.split('+').next() == Some("owl2-ql")
+    }
+
+    /// Whether other rules than OWL 2 RL's made the closure `snapshot` is read with, going by its
+    /// record; a user's beside them don't count. A pending snapshot has its base's.
+    pub(crate) fn made_by_other_rules(snapshot: &Snapshot) -> bool {
+        Self::record(snapshot)
+            .is_some_and(|c| c.exact && c.state.ruleset.split('+').next() != Some("owl2-rl"))
     }
 
     /// Whether `snapshot` carries an exact, unheld, non-compact closure under a ruleset that
@@ -1395,6 +1436,7 @@ impl StoreService {
             bare_unreasoned,
             dl_route: (self.dl.active(), self.dl.user_rules()),
             dl_status: Default::default(),
+            proof: Default::default(),
             upper: Default::default(),
             left_out: Default::default(),
             omission: Default::default(),
@@ -1733,10 +1775,12 @@ impl StoreService {
         (self.assess(Revision::Committed(snapshot), evidence), dl)
     }
 
-    /// What a check of `snapshot`'s version under `owl2-dl` found, if one has ended; none is run.
+    /// What a check of `snapshot`'s version under `owl2-dl` found, if one has ended, or a read's
+    /// proof of it; none is run.
     fn known_dl(&self, snapshot: &Snapshot) -> Option<crate::dl::DlStatus> {
         let under_dl = Certificate::route(snapshot, &self.dl).0;
-        under_dl.then(|| PublicationBasis::dl_status(snapshot))?
+        let checked = || PublicationBasis::dl_status(snapshot);
+        under_dl.then(|| checked().or_else(|| PublicationBasis::proof(snapshot)))?
     }
 
     /// Whether a version's known OWL 2 DL `verdict` quarantines it: a clash. Never on a replica: it
@@ -1963,8 +2007,13 @@ impl StoreService {
                 _ => None,
             },
         };
+        let unread_import = (claim.consistency() == crate::ConsistencyStatus::Consistent)
+            .then(|| crate::dl::query::unread_import(&snapshot, None))
+            .flatten()
+            .map(|iri| iri.trim_matches(['<', '>']).to_owned());
         PublicationReport {
             claim,
+            unread_import,
             undecided,
             quarantined,
             violations,
@@ -2832,25 +2881,12 @@ impl StoreService {
         at: Revision<'_>,
         cache: &mut Option<&mut Vec<u8>>,
     ) -> Option<Claim> {
-        let snapshot = at.snapshot();
-        let basis = at.base();
-        let base_basis = PublicationBasis::of(basis)?;
-        if !base_basis.bare_unreasoned
-            || snapshot.shared_state().is_none()
-            || snapshot.len_in(ReadModel::Inferred) != 0
-        {
-            return None;
-        }
-        if !snapshot.same_version(basis)
-            && !PublicationBasis::of(snapshot).is_some_and(|b| b.bare_unreasoned)
-        {
-            return None;
-        }
+        let unreasoned = claim::Unreasoned::check(at)?;
         if let Some(cache) = cache.as_deref_mut() {
             cache.clear();
             cache.extend_from_slice(&[0u8, b'N', 0u8]);
         }
-        Some(Claim::bare_unreported())
+        Some(Claim::unreasoned(unreasoned))
     }
 
     fn status_outside_dl_full(
@@ -2860,16 +2896,11 @@ impl StoreService {
         at: Revision<'_>,
         cache: Option<&mut Vec<u8>>,
     ) -> Claim {
-        let route = || match ql {
-            Some(ql) => Some(ql.completeness.clone()),
-            None => self.status_without_dl_at(prepared, at),
-        };
         self.assess(
             at,
             Evidence::Query {
                 prepared,
-                route: &route,
-                rewritten: ql.is_some(),
+                rewriting: ql,
                 cache,
             },
         )
@@ -3003,13 +3034,7 @@ impl StoreService {
         let reasoned = !Certificate::bare(&snapshot, ever);
         let at = Revision::Committed(&snapshot);
         if reasoned && prepared.access().is_some_and(|a| a.inferred_by_support) {
-            return Some(self.assess(
-                at,
-                Evidence::Service {
-                    status: nrese_sparql::Completeness::not_certified(),
-                    verdict: None,
-                },
-            ));
+            return Some(self.assess(at, Evidence::Unviewed));
         }
         self.status_outside_dl(prepared, None, at, None)
             .into_report()
@@ -4191,13 +4216,12 @@ impl StoreService {
         regime: nrese_sparql::Regime,
         exhausted: impl fmt::Display,
     ) -> StoreError {
-        let mut status = nrese_sparql::Completeness::under(regime);
-        status.incomplete("rules", exhausted.to_string());
         let claim = self.assess(
             Revision::Committed(snapshot),
-            Evidence::Service {
-                status,
-                verdict: None,
+            Evidence::Unexplained {
+                regime,
+                source: "rules",
+                why: exhausted.to_string(),
             },
         );
         StoreError::Incomplete(Box::new(crate::IncompleteAnswer {
@@ -4252,13 +4276,14 @@ impl StoreService {
         let found = (found.transpose())
             .map_err(|exhausted| self.unexplained(snapshot, regime, exhausted))?;
         Ok(found.map(|answer| {
-            let mut status = nrese_sparql::Completeness::under(regime);
-            crate::dl::explain::limit_claim(&mut status, mode, !answer.complete, under_dl);
             let claim = self.assess(
                 Revision::Committed(snapshot),
-                Evidence::Service {
-                    status,
-                    verdict: None,
+                Evidence::Justified {
+                    regime,
+                    mode,
+                    cut: !answer.complete,
+                    under_dl,
+                    open: Vec::new(),
                 },
             );
             StatementJustification {
