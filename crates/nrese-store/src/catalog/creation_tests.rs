@@ -530,24 +530,3 @@ fn a_folder_of_repositories_locked_by_another_process_isnt_served() {
     assert!(status.success(), "the other process: {status}");
     assert_eq!(after_a_start(dir.path(), ID), Shown::Whole);
 }
-
-/// Not in the suite: 300 creations in a row, each of a new id, so that a rename refused while a
-/// scanner holds a file just written shows. Run once on Windows with `--ignored`.
-#[test]
-#[ignore = "run once by hand on Windows: 300 creations in a row"]
-fn three_hundred_creations_in_a_row() {
-    let dir = tempfile::tempdir().unwrap();
-    let catalog = on_disk(dir.path());
-    let failed: Vec<String> = (0..300)
-        .filter_map(|n| {
-            let id = format!("r{n}");
-            let created = catalog.create(&id, settings());
-            created.err().map(|error| format!("{id}: {error}"))
-        })
-        .collect();
-    assert!(
-        failed.is_empty(),
-        "{} of 300 failed: {failed:#?}",
-        failed.len()
-    );
-}
