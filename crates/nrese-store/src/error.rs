@@ -507,7 +507,9 @@ pub(crate) fn shacl_shapes_message(problems: &[String]) -> impl std::fmt::Displa
 pub(crate) fn shacl_shapes_logged(problems: &[String]) -> impl std::fmt::Display + '_ {
     const NAMED: usize = 10;
     let (named, more) = problems.split_at(problems.len().min(NAMED));
-    let named: Vec<String> = named.iter().map(|problem| on_a_log_line(problem)).collect();
+    let named: Vec<String> = (named.iter())
+        .map(|problem| on_a_log_line(problem, SHAPES_DIAGNOSTIC_BYTES))
+        .collect();
     std::fmt::from_fn(move |f| {
         write!(f, "{}", shacl_shapes_message(&named))?;
         match more.len() {
@@ -517,11 +519,11 @@ pub(crate) fn shacl_shapes_logged(problems: &[String]) -> impl std::fmt::Display
     })
 }
 
-/// A shape's `problem` as part of a log line: it holds what the shapes' author wrote, so its
-/// control characters (a line break) are escaped, and past [`SHAPES_DIAGNOSTIC_BYTES`] it is
-/// cut and marked with `…`.
-fn on_a_log_line(problem: &str) -> String {
-    let shown = &problem[..problem.floor_char_boundary(SHAPES_DIAGNOSTIC_BYTES)];
+/// `problem` as part of a log line: it holds what a user wrote (a shape, a literal), so its
+/// control characters (a line break) are escaped, and past `longest` bytes it is cut at a
+/// character's end and marked with `…`.
+pub(crate) fn on_a_log_line(problem: &str, longest: usize) -> String {
+    let shown = &problem[..problem.floor_char_boundary(longest)];
     let mut line = String::with_capacity(shown.len());
     for c in shown.chars() {
         match c.is_control() {

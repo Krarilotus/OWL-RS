@@ -101,6 +101,16 @@ public final class LimitsTest {
         return clock -> Runner.run(says, "konclude", task, file.toString(), null, dir, new AtomicReference<>(), clock);
     }
 
+    /** The outside check's question to HermiT: is an individual with this value one of the things? */
+    private static Task entailed(String value) {
+        return clock -> {
+            clock.go();
+            return new String[] {Entail.answer(new String[] {"hermit", "<e:p> a <http://www.w3.org/2002/07/owl#DatatypeProperty> . "
+                + "<e:i> a <http://www.w3.org/2002/07/owl#NamedIndividual> ; <e:p> " + value + " .",
+                "T http://www.w3.org/2002/07/owl#Thing e:i"}), ""};
+        };
+    }
+
     private static boolean endless() {
         return ProcessHandle.allProcesses().anyMatch(p -> p.info().arguments().map(a -> a[a.length - 1].equals(ENDLESS)).orElse(false));
     }
@@ -195,6 +205,10 @@ public final class LimitsTest {
             "Ontology(<e:o> DataPropertyAssertion(<e:p> <e:i> \"2020-01-01\"^^<http://www.w3.org/2001/XMLSchema#date>))");
         check("HermiT, a datatype it doesn't support", 60_000, OWN, clock ->
             Runner.run("date", "hermit", "consistency", date.toString(), null, dir, new AtomicReference<>(), clock), "unsupported", "UnsupportedDatatype", 0, 60_000);
+
+        check("HermiT in the outside check, the same datatype", 60_000, OWN, entailed("\"2020-01-01\"^^<http://www.w3.org/2001/XMLSchema#date>"),
+            "unsupported", "UnsupportedDatatype", 0, 60_000);
+        check("HermiT in the outside check, an integer", 60_000, OWN, entailed("1"), "c1", "", 0, 60_000);
 
         conversion("a conversion with the same axioms", "e:b", true);
         conversion("a conversion with another axiom beside a blank individual, as many as before", "e:c", false);

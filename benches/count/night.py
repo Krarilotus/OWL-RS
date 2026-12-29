@@ -70,7 +70,8 @@ def named(commit: str) -> str:
 def released(version: str) -> dict[str, str] | None:
     """The release that VERSION is: its name, or a commit with its tree."""
     tree = (git("rev-parse", f"{version}^{{tree}}") or "").strip()
-    return next((one for one in (release(), release("first")) if one and (one["tree"] == tree or one.get("name") == version)), None)
+    earlier = tomllib.loads((HERE / "night.toml").read_text(encoding="utf-8")).get("released", {}).values()
+    return next((one for one in (release(), release("first"), *earlier) if one and (one["tree"] == tree or one.get("name") == version)), None)
 
 
 def simulated() -> dict:
@@ -100,11 +101,15 @@ def listed(crates: str = "all") -> dict[str, dict]:
 
 def generate(rows: dict, work: Path) -> dict[str, Path]:
     """Every data set of the rows, written once: both sides read the same bytes."""
+    # Here and not above: who asks this file for a release's name needs no suite beside it.
+    sys.path.insert(1, str(HERE.parent / "suite"))
+    from suitekit.workloads import fast_data_name
+
     files = {}
     for spec in dict.fromkeys(x for row in rows.values() if "landing" not in row for x in (row["data"], row.get("twice")) if x):
         kind, *settings = spec.split()
         # One character each: a name's length is a part of what a process sees at its start.
-        files[spec] = work / f"data-{(string.digits + string.ascii_lowercase)[len(files)]}.{'ttl' if 'turtle' in kind else 'nt'}"
+        files[spec] = work / f"data-{(string.digits + string.ascii_lowercase)[len(files)]}{Path(fast_data_name(spec)).suffix}"
         subprocess.run([work / "bin/lab-after", "generate", kind, files[spec], *settings], check=True, timeout=900, stdout=subprocess.DEVNULL)
     return files
 

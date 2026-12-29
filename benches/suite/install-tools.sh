@@ -43,6 +43,7 @@ BUILT=(
   "nrese-bench/nemo=reasoning/nemo"
   "nrese-bench/lubm-uba=reasoning/lubm"
   "nrese-bench/owl2bench=reasoning/owl2bench"
+  "nrese-bench/spb-driver=reasoning/spb" # LDBC SPB's driver, its standard build
   "nrese-bench/jena-oracle=oracle/jena" # the second oracle (benches/oracle)
 )
 FUSEKI=$ROOT/.cache/tools/apache-jena-fuseki-$FUSEKI_VERSION

@@ -35,7 +35,7 @@ room. With a change between 1 and 2 % in a classification, count the pair once m
 
 The crate isn't listed in the root workspace: the product's Dockerfile copies `crates/` and the root
 manifests only, and a member elsewhere would break its build. `job-parts.sh` adds it on both sides alike. The
-price: a gate only checks that the runner compiles over the releases that `night.toml` names, where it changed
+price: a gate only checks that the runner compiles over `[release]` and `[first]` of `night.toml`, where it changed
 (scripts/lib/over-release.sh); none lints it or runs its tests. A store call that changed shows as "not comparable" or "no
 count" in the next count and is repaired then. Each job runs the runner's tests and clippy first.
 
@@ -134,8 +134,8 @@ which is counted once, at its tag, for all rows (`COUNT_BEFORE=<first> night.sh 
 - **The perf labs' features:** the lab is an example, so it is built with its side's dev-dependencies. What they
   turn on and a server doesn't have is counted too; the report names where the sides differ.
 - **The size of the store:** how a query is prepared depends on it, and the step for `exists-ql` lies between 75 statements,
-  its own, and some thousands. So it asks beside 200,000 that it doesn't touch, as in a user's store. The other small
-  questions under OWL 2 QL have 5,000 of their own.
+  its own, and some thousands. So it asks beside 200,000 that it doesn't touch, as in a user's store, and so does
+  `exists-tiny`, without reasoning. The other small questions under OWL 2 QL have 5,000 of their own.
 - **The result cache** keeps a part of a query only if it took 20 microseconds or more. Under the counter all
   takes longer, so the cached rows also count keeping what a server would let go. The row with another subject
   at each call holds the lab's own work for each query file too, about two fifths of it, so a change shows

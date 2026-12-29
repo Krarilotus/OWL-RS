@@ -11,6 +11,7 @@ import io
 import itertools
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,10 +21,11 @@ from pathlib import Path
 from unittest import mock
 
 READS = ("benches/count/", "benches/cases/", "benches/fast/queries/", "benches/fast/updates/after-load/", "benches/fast/rules/", "crates/**/Cargo.toml",
-         "benches/suite/tests/test_job_namespace.py", "scripts/lib/fleet-job.sh")
+         "benches/suite/tests/test_job_namespace.py", "benches/suite/suitekit/", "scripts/lib/fleet-job.sh")
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "benches/count"))
+import isolation  # noqa: E402
 import night  # noqa: E402
 import report  # noqa: E402
 from test_job_namespace import BASH  # noqa: E402
@@ -72,6 +74,13 @@ class List(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "the name is nrese-dl"):
             night.listed("dl")
 
+    def test_a_release_is_told_where_the_count_stands_alone(self):
+        # Scripts and small copies of the repository ask it only for a release's name (night.sh, release-diff/run.sh, kept/kept.sh).
+        with tempfile.TemporaryDirectory() as alone:
+            shutil.copytree(ROOT / "benches/count", Path(alone, "benches/count"), ignore=shutil.ignore_patterns("__pycache__"))
+            done = subprocess.run([sys.executable, "-B", "benches/count/night.py", "release"], cwd=alone, capture_output=True, text=True, timeout=60, env=isolation.inherit())
+        self.assertEqual((done.returncode, done.stdout.split()), (0, [night.release()["commit"], night.release()["tree"]]), done.stderr)
+
     def test_the_last_release_is_told_by_its_commit_first(self):
         # night.sh and the comparison of a candidate's answers (release-diff/run.sh) read the first word, night-job.sh both.
         named = tomllib.loads((ROOT / "benches/count/night.toml").read_text(encoding="utf-8"))["release"]
@@ -91,6 +100,15 @@ class List(unittest.TestCase):
         trees = {"tag^{tree}": "2" * 40 + "\n", "head^{tree}": "3" * 40 + "\n"}
         with mock.patch.object(night, "release", lambda which="release": listed[which]), mock.patch.object(night, "git", lambda _, what: trees.get(what)):
             self.assertEqual([night.named(x) for x in ("tag", "head", "unknown")], ["b" * 40, "head", "unknown"])
+
+    def test_a_release_that_stepped_down_is_still_known_and_not_counted(self):
+        """benches/kept/README.md: a program is kept over any release that night.toml names; the plan has its two."""
+        listed = tomllib.loads((ROOT / "benches/count/night.toml").read_text(encoding="utf-8"))
+        for name, one in listed["released"].items():
+            with self.subTest(name), mock.patch.object(night, "git", lambda _, what: one["tree"] if what == f"{one['commit']}^{{tree}}" else None):
+                self.assertEqual((one["name"], night.released(name), night.released(one["commit"])), (name, one, one))
+        self.assertIn("v1.5.1", listed["released"])
+        self.assertNotIn(listed["released"]["v1.5.1"]["commit"], json.dumps(night.plan("all")))
 
     def test_every_row_s_texts_and_the_catalogue_s_size_are_read_from_a_commit(self):
         files = night.texts("HEAD")
