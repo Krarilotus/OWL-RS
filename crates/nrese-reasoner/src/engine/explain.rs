@@ -396,9 +396,8 @@ pub struct JustificationAnswer {
     /// justification was checked step by step against the rules (the proof checker:
     /// always, so a `false` is an engine error to report). `None` for `core` and `union`.
     pub verified: Option<bool>,
-    /// Whether each justification that names an expression holds its whole definition, as
-    /// [`justify_fact_until`]'s `defined` has it: false too where they are too many to look at.
-    pub whole: bool,
+    /// Whether [`justify_fact_until`]'s `stands` holds of every justification.
+    pub stand: bool,
 }
 
 /// The justifications of the fact `[s, p, o]` in `snapshot` under `program`: minimal sets
@@ -416,27 +415,20 @@ pub fn justify_fact(
     justify_fact_until(program, snapshot, fact, mode, readable, None, NEVER)
 }
 
-/// Resolution steps the look at every justification for its expressions takes at most.
-const WHOLE_BUDGET: usize = 10_000;
+/// Resolution steps to enumerate every justification take at most, where `stands` is asked of
+/// each and the answer doesn't list them.
+const STAND_BUDGET: usize = 10_000;
 
-/// Whether `set`, sorted, holds the whole definition of each node it names, of `defined`.
-fn names_whole(set: &[Triple], defined: &[(u64, Vec<Triple>)]) -> bool {
-    let named = |node: u64| set.iter().any(|&[s, _, o]| s == node || o == node);
-    let holds = |triple: &Triple| set.binary_search(triple).is_ok();
-    (defined.iter()).all(|(node, definition)| !named(*node) || definition.iter().all(holds))
-}
-
-/// [`justify_fact`] under the caller's stop. `defined`: the statements that define the
-/// expression a node stands for (none: it stands for none), asked for
-/// [`JustificationAnswer::whole`]. The rules can do with a part of an expression that OWL 2
-/// reads only whole, and a `core` or a `union` doesn't show it.
+/// [`justify_fact`] under the caller's stop. `stands`: whether a justification says by itself
+/// what its caller takes it for, asked of each for [`JustificationAnswer::stand`], since a
+/// `core` or a `union` doesn't show them. More than can be enumerated: the search was cut.
 pub fn justify_fact_until(
     program: &Program,
     snapshot: &Snapshot,
     fact: Triple,
     mode: JustificationMode,
     readable: Option<&dyn Fn(Triple) -> bool>,
-    defined: Option<&dyn Fn(u64) -> Vec<Triple>>,
+    stands: Option<&dyn Fn(&[Triple]) -> bool>,
     stop: Stop<'_>,
 ) -> Option<Result<JustificationAnswer, Exhausted>> {
     let base = SnapshotBase {
@@ -456,7 +448,7 @@ pub fn justify_fact_until(
             branches: DERIVATIONS,
         }));
     }
-    let (sets, complete) = match mode {
+    let (sets, mut complete) = match mode {
         JustificationMode::One => (graph.one().into_iter().collect(), graph.complete),
         JustificationMode::Core => (vec![graph.core()], graph.complete),
         JustificationMode::Union => {
@@ -475,21 +467,15 @@ pub fn justify_fact_until(
             (found.found, complete)
         }
     };
-    let whole = defined.is_none_or(|defined| {
-        let nodes: std::collections::BTreeSet<u64> = (graph.axioms().iter())
-            .flat_map(|&[s, _, o]| [s, o])
-            .collect();
-        let defined: Vec<(u64, Vec<Triple>)> = (nodes.into_iter())
-            .map(|node| (node, defined(node)))
-            .filter(|(_, definition)| !definition.is_empty())
-            .collect();
-        let whole = |sets: &[Vec<Triple>]| sets.iter().all(|set| names_whole(set, &defined));
-        if defined.is_empty() || mode == JustificationMode::All {
-            return whole(&sets);
+    let stand = match stands {
+        None => true,
+        Some(stands) if mode == JustificationMode::All => sets.iter().all(|set| stands(set)),
+        Some(stands) => {
+            let every = graph.justifications(JUSTIFICATIONS_AT_MOST, STAND_BUDGET);
+            complete &= every.complete;
+            every.found.iter().all(|set| stands(set))
         }
-        let every = graph.justifications(JUSTIFICATIONS_AT_MOST, WHOLE_BUDGET);
-        every.complete && whole(&every.found)
-    });
+    };
     let verified = match mode {
         JustificationMode::Core | JustificationMode::Union => None,
         _ => Some(sets.iter().all(|set| {
@@ -531,7 +517,7 @@ pub fn justify_fact_until(
             .collect(),
         complete,
         verified,
-        whole,
+        stand,
     }))
 }
 
@@ -576,28 +562,5 @@ impl VisitsBase for SnapshotBase<'_> {
                 ReadModel::Asserted,
                 &pattern(fact.map(Some), GraphSelector::Any),
             ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A set that names an expression holds it whole with every statement of its definition and
-    /// not without any one of them; a set that names it nowhere needs none.
-    #[test]
-    fn an_expression_is_named_whole_or_not() {
-        let (membership, link, class) = ([1, 2, 10], [10, 3, 11], [20, 4, 21]);
-        let defined = [(10, vec![link]), (11, vec![[11, 5, 7], [11, 6, 8]])];
-        let whole = vec![membership, link, [11, 5, 7], [11, 6, 8], class];
-        let mut sorted = whole.clone();
-        sorted.sort_unstable();
-        assert!(names_whole(&sorted, &defined));
-        for left_out in [link, [11, 5, 7], [11, 6, 8]] {
-            let mut part = sorted.clone();
-            part.retain(|triple| *triple != left_out);
-            assert!(!names_whole(&part, &defined), "without {left_out:?}");
-        }
-        assert!(names_whole(&[class], &defined));
     }
 }

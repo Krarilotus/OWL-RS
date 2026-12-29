@@ -10,7 +10,8 @@ use std::sync::Arc;
 use nrese_engine::{QuadPattern, ReadModel, Snapshot, TermId};
 use nrese_owl::Statement;
 use nrese_rdf::{NamedNode, NamedNodeRef, Term};
-use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, UserRules};
+use nrese_reasoner::rulesets::Ruleset;
+use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, RuleProgram, UserRules};
 
 use super::cancellation_tests::{Draw, MARK_PREFIXES, nightly};
 use crate::dl::entailment::{Entailed, entails};
@@ -234,7 +235,7 @@ impl<'a> Asked<'a> {
         let core = every.iter().cloned().reduce(|a, b| &a & &b);
         let union = every.iter().cloned().reduce(|a, b| &a | &b);
         let one = |set: Option<Shown>| set.into_iter().collect::<BTreeSet<Shown>>();
-        let (all, _) = self.by_the_rules(JustificationMode::All)?;
+        let (all, _) = self.by_the_rules(JustificationMode::All).expect("held");
         let known = all.iter().cloned().collect::<BTreeSet<Shown>>() == every;
         let mut wrong = Vec::new();
         for (mode, wanted) in [
@@ -242,7 +243,7 @@ impl<'a> Asked<'a> {
             (JustificationMode::Core, one(core)),
             (JustificationMode::Union, one(union)),
         ] {
-            let (sets, answer) = self.by_the_rules(mode)?;
+            let (sets, answer) = self.by_the_rules(mode).expect("held");
             let sets: BTreeSet<Shown> = sets.into_iter().collect();
             let complete = answer.claim.complete;
             if complete != known || (complete && sets != wanted) {
@@ -623,55 +624,94 @@ fn says(answer: &StatementJustification, text: &str) -> bool {
         .any(|reason| reason.text.contains(text))
 }
 
-/// The rules can do with a part of a class expression, which OWL 2 DL reads only whole: their
-/// justification then entails nothing, so no answer about all of them is told complete. `core`
-/// and `union` don't show it, and a second justification may hold what the first leaves out. An
-/// expression used whole keeps the word. `one` is as before.
+/// The rules can do without a statement that OWL 2 DL needs to read the rest: one that defines a
+/// class expression, or that shows a property's kind. Their justification then says nothing by
+/// itself, so no answer about all of them is told complete. `core` and `union` don't show it, and
+/// a second justification may hold what the first leaves out. An expression used whole keeps the
+/// word, annotated too. `one` is as before.
 #[test]
-fn a_justification_that_names_an_expression_in_part_keeps_the_word_away() {
-    let nested = "[ a owl:Class ; owl:intersectionOf ( :D [ a owl:Restriction ; \
-         owl:onProperty :p ; owl:hasValue :t ] ) ]";
+fn a_justification_that_does_not_stand_alone_keeps_the_word_away() {
+    let restriction = "a owl:Restriction ; owl:onProperty :p ; owl:hasValue :t";
+    let nested = format!("[ a owl:Class ; owl:intersectionOf ( :D [ {restriction} ] ) ]");
+    let shared = format!(
+        ":s a _:r , [ a owl:Class ; owl:intersectionOf ( :D _:r ) ] . _:r {restriction} . \
+         :p rdfs:domain :D ."
+    );
+    let used = |more: &str| {
+        format!(
+            ":o a :A ; :p :s . :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; \
+             owl:allValuesFrom :D {more}] ."
+        )
+    };
+    let kind = ":u rdfs:subPropertyOf :v . :s :u \"one\" . :v rdfs:domain :D . :t :v \"two\" .";
     let cases = [
-        ("asserted", format!(":s a {nested} ."), false),
+        ("asserted", format!(":s a {nested} ."), 1, false),
         (
             "in a superclass",
             format!(":s a :A . :A rdfs:subClassOf {nested} ."),
+            1,
             false,
         ),
-        (
-            "held whole by a second",
-            format!(":s a {nested} . :p rdfs:domain :D ."),
-            false,
-        ),
+        ("held whole by a second", shared, 2, false),
         (
             "beside a whole one",
             format!(":s a :A , {nested} . :A rdfs:subClassOf :D ."),
+            2,
             false,
         ),
+        ("a property's kind", kind.to_owned(), 1, false),
+        ("used whole", used(""), 1, true),
         (
-            "used whole",
-            ":o a :A ; :p :s . :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; \
-             owl:allValuesFrom :D ] ."
-                .to_owned(),
+            "used whole, annotated",
+            used("; owl:versionInfo \"v1\" "),
+            1,
             true,
         ),
     ];
     let mut wrong = Vec::new();
-    for (what, data, told) in cases {
+    for (what, data, sets, told) in cases {
         let store = store(&format!("{DECLARED}{data}"), false).expect("consistent");
         ask_a_query(&store);
         assert!(on_the_route(&store), "{what}");
         let asked = Asked::of(&store, ":s", ":D");
-        for mode in OF_ALL {
-            let answer = asked.by_the_rules(mode).expect("held").1;
-            if answer.claim.complete != told || says(&answer, "leaves out part") == told {
+        for mode in OF_ALL.into_iter().chain([JustificationMode::Top(1)]) {
+            let (found, answer) = asked.by_the_rules(mode).expect("held");
+            if answer.claim.complete != told || says(&answer, "leaves out a statement") == told {
                 wrong.push(format!("{what}, {mode:?}: {:?}", answer.claim));
+            }
+            if mode == JustificationMode::All && found.len() != sets {
+                wrong.push(format!("{what}: {found:?}"));
             }
         }
         let one = asked.by_the_rules(JustificationMode::One).expect("held").1;
         assert!(one.claim.complete, "{what}: {:?}", one.claim);
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Each statement that defines an expression is needed: whole the set stands alone, and without
+/// any one of them it doesn't.
+#[test]
+fn a_set_stands_alone_with_every_statement_of_its_expressions() {
+    let data = ":o a :A ; :p :s . :A rdfs:subClassOf [ a owl:Class ; owl:intersectionOf ( :B \
+         [ a owl:Restriction ; owl:onProperty :p ; owl:allValuesFrom :D ] ) ] .";
+    let store = store(&format!("{DECLARED}{data}"), false).expect("consistent");
+    let asked = Asked::of(&store, ":s", ":D");
+    let stands = crate::dl::explain::stands_alone;
+    let whole: Vec<Triple> = asked.others.iter().copied().collect();
+    assert!(stands(&asked.snapshot, &whole));
+    let blank = |t: u64| TermId::from_raw(t).kind() == nrese_engine::TermKind::BlankNode;
+    let defining: Vec<Triple> = whole.iter().copied().filter(|t| blank(t[0])).collect();
+    assert_eq!(
+        defining.len(),
+        7,
+        "a link to the list, two cells, a restriction"
+    );
+    for left_out in defining {
+        let part: Vec<Triple> = whole.iter().copied().filter(|t| *t != left_out).collect();
+        let named = asked.shown(&BTreeSet::from([left_out]));
+        assert!(!stands(&asked.snapshot, &part), "without {named:?}");
+    }
 }
 
 /// Equal names copied into a list can be read in more ways than are compiled each; past those
@@ -686,11 +726,18 @@ fn a_list_of_many_equal_names_is_told_cut() {
         .collect();
     let data =
         format!("{DECLARED}[ a owl:Class ; owl:oneOf ( :s{names} ) ] rdfs:subClassOf :D . {equal}");
+    // One position with as many names: each is tried, so nothing is missed.
+    let firsts: String = (0..64).map(|i| format!(", :s{i} ")).collect();
+    let one = format!("{DECLARED}:D owl:oneOf _:c . _:c rdf:rest rdf:nil ; rdf:first :s {firsts}.");
     let mut wrong = Vec::new();
-    for mode in [ReasoningMode::Owl2Dl, ReasoningMode::Owl2Rl] {
+    for (mode, data, cut) in [
+        (ReasoningMode::Owl2Dl, &data, true),
+        (ReasoningMode::Owl2Rl, &data, true),
+        (ReasoningMode::Owl2Rl, &one, false),
+    ] {
         let config = ReasonerConfig::for_mode(mode);
         let program = config.materialised_program().expect("a program");
-        let store = store_with(config, &data, false).expect("consistent");
+        let store = store_with(config, data, false).expect("consistent");
         ask_a_query(&store);
         let [s, p, o] = [
             ":s".replacen(':', EX, 1),
@@ -699,11 +746,12 @@ fn a_list_of_many_equal_names_is_told_cut() {
         ]
         .map(NamedNode::new_unchecked);
         let statement = [s.as_ref().into(), p.as_ref().into(), o.as_ref().into()];
-        for asked in OF_ALL {
+        for asked in OF_ALL.into_iter().chain([JustificationMode::One]) {
             let answer = (store.justify_statement(&program, &ReadScope::All, statement, asked))
                 .expect("an answer")
                 .expect("held");
-            if answer.claim.complete || !says(&answer, "could not finish enumerating") {
+            let said = says(&answer, "could not finish enumerating");
+            if answer.claim.complete == cut || said != cut || says(&answer, "leaves out") {
                 wrong.push(format!("{mode:?}, {asked:?}: {:?}", answer.claim));
             }
         }
@@ -712,19 +760,32 @@ fn a_list_of_many_equal_names_is_told_cut() {
 }
 
 /// The word is about the version read: a program without user rules, asked with over a version
-/// that has some (they were put in meanwhile), gets no word of that version.
+/// that has some (they were put in meanwhile), gets no word of that version; nor does a program
+/// with some that names no mode, over a version without.
 #[test]
 fn a_program_of_before_the_user_rules_gets_no_word() {
     let rules = "@prefix : <urn:test:> . { ?x a :A } => { ?x a :D } .";
     let rules = Arc::new(UserRules::n3("own", rules).expect("rules"));
     let with_rules = owl2_dl()
-        .with_rules(Some(rules))
+        .with_rules(Some(Arc::clone(&rules)))
         .expect("rules beside a mode");
     let store = store_with(with_rules, &format!("{DECLARED}:s a :A , :D ."), false).expect("taken");
     ask_a_query(&store);
     let asked = Asked::of(&store, ":s", ":D");
     for mode in OF_ALL {
         let answer = asked.by_the_rules(mode).expect("held").1;
+        assert!(!answer.claim.complete, "{mode:?}: {:?}", answer.claim);
+    }
+    let program = RuleProgram::new(Some(Ruleset::Owl2Rl), Some(rules)).expect("a program");
+    let store = store_with(owl2_dl(), &format!("{DECLARED}:s a :A , :D ."), false).expect("taken");
+    ask_a_query(&store);
+    let [s, p, o] =
+        [format!("{EX}s"), RDF_TYPE.to_owned(), format!("{EX}D")].map(NamedNode::new_unchecked);
+    let statement = [s.as_ref().into(), p.as_ref().into(), o.as_ref().into()];
+    for mode in OF_ALL {
+        let answer = (store.justify_statement(&program, &ReadScope::All, statement, mode))
+            .expect("an answer")
+            .expect("held");
         assert!(!answer.claim.complete, "{mode:?}: {:?}", answer.claim);
     }
 }
@@ -744,27 +805,25 @@ fn with_the_consistency_unchecked_the_answer_says_so() {
         .expect("a store"),
     );
     assert!(commit(&store, owl2_dl(), DECLARED));
-    assert!(commit(
-        &store,
-        owl2_dl(),
-        ":s a :A . :A rdfs:subClassOf :D ."
-    ));
-    ask_a_query(&store);
-    let asked = Asked::of(&store, ":s", ":D");
-    for mode in OF_ALL {
-        let answer = asked.by_the_rules(mode).expect("held").1;
-        let said = says(&answer, "consistency under OWL 2 DL isn't known");
-        assert!(
-            !answer.claim.complete && said,
-            "{mode:?}: {:?}",
-            answer.claim
-        );
+    // Off the route too, where the word stays away for that as well.
+    let off = ":U rdfs:subClassOf [ a owl:Class ; owl:unionOf ( :B :C ) ] .";
+    for data in [":s a :A . :A rdfs:subClassOf :D .", off] {
+        assert!(commit(&store, owl2_dl(), data));
+        ask_a_query(&store);
+        let asked = Asked::of(&store, ":s", ":D");
+        for mode in OF_ALL {
+            let answer = asked.by_the_rules(mode).expect("held").1;
+            let said = says(&answer, "consistency under OWL 2 DL isn't known");
+            let complete = answer.claim.complete;
+            assert!(!complete && said, "{mode:?}: {:?}", answer.claim);
+        }
     }
 }
 
 /// Where a condition is missing the word stays away: OWL 2 DL may have a justification that the
-/// rules don't know, and the answer says that, not that nobody has looked yet. Off the route `all` is `sound-only`, also
-/// where, by chance, nothing is missing.
+/// rules don't know, and the answer says that, or that the consistency isn't known, not that
+/// nobody has looked yet. Off the route `all` is `sound-only`, also where, by chance, nothing is
+/// missing.
 #[test]
 fn without_one_of_its_conditions_the_word_stays_away() {
     let named = |name: &str| NamedNode::new_unchecked(name.replacen(':', EX, 1));
@@ -828,7 +887,11 @@ fn without_one_of_its_conditions_the_word_stays_away() {
                 .expect("an answer")
                 .expect("held");
             let listed = matches!(mode, JustificationMode::All | JustificationMode::Top(_));
-            let beyond = says(&answer, "beyond those given");
+            let why = match what {
+                "a literal of no value" => "ill-typed literal",
+                _ => "beyond those given",
+            };
+            let beyond = says(&answer, why);
             if answer.claim.complete || answer.claim.sound != listed || !beyond {
                 wrong.push(format!("{what}, {mode:?}: {:?}", answer.claim));
             }
@@ -939,7 +1002,7 @@ fn after_a_load_or_a_start_the_word_waits_for_a_query_or_a_commit() {
             for mode in OF_ALL {
                 let claim = asked.by_the_rules(mode).expect("held").1.claim;
                 let reasons: Vec<&str> = claim.reasons.iter().map(|r| r.text.as_str()).collect();
-                let said = matches!(reasons[..], [why] if why.starts_with("it isn't known yet"));
+                let said = reasons == [crate::dl::explain::NOT_YET];
                 if claim.complete || !said {
                     wrong.push(format!("{what}, {mode:?}, before: {claim:?}"));
                 }

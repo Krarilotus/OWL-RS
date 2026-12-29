@@ -812,8 +812,11 @@ pub(crate) fn compile(
                         premises.push(used.clone());
                     }
                 };
+                // Some position beside the member's, nil aside, of which not every way is tried.
                 let one_walk = |cells: &HashMap<u64, Cell>| {
-                    (cells.values()).any(|cell| cell.firsts.len() > 1 || cell.rests.len() > 1)
+                    cells.len() > 2
+                        && (cells.values())
+                            .any(|cell| cell.firsts.len() > 1 || cell.rests.len() > 1)
                 };
                 match list {
                     List::Walks(walks, extra_members) => {

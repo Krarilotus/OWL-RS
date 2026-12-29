@@ -105,10 +105,13 @@ impl Dl {
         (self.active(), self.user_rules())
     }
 
-    /// The mode `program`'s closure is read under: the one it names, else the store's now.
+    /// The mode `program`'s closure is read under: the one it names, else the store's now, with
+    /// the user rules it brings.
     pub(crate) fn mode_of(&self, program: &nrese_reasoner::RuleProgram) -> (bool, bool) {
-        let named = program.dl.map(|dl| (dl, dl && program.user().is_some()));
-        named.unwrap_or_else(|| self.mode())
+        let (now, rules) = self.mode();
+        let dl = program.dl.unwrap_or(now);
+        let rules = program.dl.is_none() && rules;
+        (dl, rules || dl && program.user().is_some())
     }
 
     pub(crate) fn set_replica(&self) {

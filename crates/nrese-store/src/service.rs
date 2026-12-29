@@ -4255,7 +4255,7 @@ impl StoreService {
         statement: [nrese_rdf::TermRef<'_>; 3],
         mode: crate::reasoning::JustificationMode,
     ) -> StoreResult<Option<StatementJustification>> {
-        use crate::dl::explain::{PART, definition, limit_claim, why_not_every_reason};
+        use crate::dl::explain::{PART, limit_claim, stands_alone, why_not_every_reason};
         let envelope = self.explanation_envelope();
         self.view_of(snapshot, None, || envelope.clone(), None)?;
         let regime = nrese_sparql::Regime::of_ruleset(&program.name());
@@ -4268,21 +4268,21 @@ impl StoreService {
         let beyond = of_all
             .then(|| why_not_every_reason(snapshot, user_rules, statement))
             .flatten();
-        let defined = |node| definition(snapshot, node);
-        let defined: Option<&dyn Fn(u64) -> Vec<[u64; 3]>> = match of_all && beyond.is_none() {
-            true => Some(&defined),
+        let stands = |set: &[[u64; 3]]| stands_alone(snapshot, set);
+        let stands: Option<&dyn Fn(&[[u64; 3]]) -> bool> = match of_all && beyond.is_none() {
+            true => Some(&stands),
             false => None,
         };
         let found = self.proof_within(|stop| {
             nrese_reasoner::engine::justify_fact_until(
-                &program, snapshot, fact, mode, None, defined, stop,
+                &program, snapshot, fact, mode, None, stands, stop,
             )
         })?;
         let found = (found.transpose())
             .map_err(|exhausted| self.unexplained(snapshot, regime, exhausted))?;
         Ok(found.map(|answer| {
             let mut status = nrese_sparql::Completeness::under(regime);
-            let beyond = beyond.or_else(|| (!answer.whole).then(|| PART.to_owned()));
+            let beyond = beyond.or_else(|| (!answer.stand).then(|| PART.to_owned()));
             limit_claim(&mut status, mode, !answer.complete, beyond);
             let claim = self.assess(
                 Revision::Committed(snapshot),
