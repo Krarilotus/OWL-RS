@@ -216,12 +216,18 @@ fn a_store_another_process_holds_isnt_moved() {
 
 /// Spec: the library doesn't open a store whose removal waits (its mark
 /// beside its folder): it would take writes that the next start deletes; nor
-/// by a link to it from another folder.
+/// by a link to it from another folder, nor is an image restored there. A
+/// folder whose name is too long for a mark opens.
 #[test]
 fn a_store_whose_removal_waits_isnt_opened() {
-    let dir = with_a_repository();
+    let (dir, backup) = (with_a_repository(), tempfile::tempdir().unwrap());
+    let store = std::sync::Arc::clone(on_disk(dir.path()).get(ID).unwrap().pipeline.read().store());
+    store.backup_image(backup.path()).unwrap();
+    drop(store);
     let root = dir.path().join("repositories");
     std::fs::File::create(crate::removal::mark_path(&root, ID)).unwrap();
+    let long = crate::StoreService::new(crate::StoreConfig::on_disk(root.join("a".repeat(250))));
+    assert!(long.is_ok(), "a name too long for a mark: {:?}", long.err());
     #[cfg(unix)]
     std::os::unix::fs::symlink(root.join(ID), dir.path().join("link")).unwrap();
     for path in [root.join(ID), dir.path().join("link")]
@@ -232,5 +238,10 @@ fn a_store_whose_removal_waits_isnt_opened() {
             Err(error) => assert!(error.to_string().contains("~deleted-made"), "{error}"),
             Ok(_) => panic!("opened beside its removal's mark by {}", path.display()),
         }
+        let restored = crate::restore_image(backup.path(), &path).map_err(|e| e.to_string());
+        assert!(
+            restored.is_err_and(|e| e.contains("~deleted-made")),
+            "{path:?}"
+        );
     }
 }

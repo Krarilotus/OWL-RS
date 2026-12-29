@@ -96,7 +96,7 @@ impl StoreLock {
 
     /// Whether this process has the store of `dir` open, also where the directory is gone: a
     /// store keeps its path until it is dropped. Asked by where it lies and by the path it was
-    /// opened by (a link), each without regard to case.
+    /// opened by (a link), each its name without regard to case, its parents exactly.
     pub fn held_here(dir: &Path) -> bool {
         let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
             return false;
@@ -104,7 +104,10 @@ impl StoreLock {
         let lies = parent.canonicalize().ok().map(|parent| parent.join(name));
         let by = std::path::absolute(dir).ok();
         let same = |a: &Path, b: Option<&PathBuf>| {
-            b.is_some_and(|b| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+            b.is_some_and(|b| {
+                let names = a.file_name().zip(b.file_name());
+                a.parent() == b.parent() && names.is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            })
         };
         let open = OPEN
             .lock()

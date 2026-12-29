@@ -63,9 +63,7 @@ pub(crate) fn claim(dir: &Path, role: StoreRole) -> StoreResult<(StoreLock, bool
     check_unfinished_restore(dir)?;
     // Not a store whose removal is decided, by the path given or where it lies: the next start
     // would delete what it takes. Other marks hold it, and a start deletes nothing there.
-    for dir in std::iter::once(dir.to_path_buf()).chain(dir.canonicalize()) {
-        crate::image_backup::check_marks(&dir, false)?;
-    }
+    crate::image_backup::check_marks(dir, false)?;
     // What a cut-off change renamed into the folder and this open shows (its settings, its
     // prefixes) is made durable before it is shown. The names above it wait, as before.
     if let Err(error) = crate::metadata::sync_dir(dir) {
