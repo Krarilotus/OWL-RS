@@ -26,11 +26,14 @@ build() { # SIDE COMMIT: that commit's release build, as bin/SIDE
 # The release's program: the one this host keeps where night.toml names the release (benches/kept), any other is built here.
 last() {
   local kept
-  [ -n "$(python3 benches/count/night.py released "$release")" ] || { build last "$release"; return; }
+  [ -n "$named" ] || { build last "$release"; return; }
   kept=$(timeout -k 15 2700 bash benches/kept/kept.sh "$release" nrese-server 2> "$out/logs/build-last.log") && cp "$kept" "$work/bin/last" \
     || no_verdict "no kept program of $release (logs/build-last.log)"
   built last "$release" " kept"
 }
+# The release's name in night.toml, empty for any other commit; an error is no answer.
+named=$(python3 benches/count/night.py released "$release" 2> "$out/logs/released.log" | cut -d' ' -f1)
+[ ! -s "$out/logs/released.log" ] || no_verdict "night.py can't say which release $release is (logs/released.log)"
 last && build candidate "$candidate"
 
 tests=native_differential_tests all=$work/all.rdf drawn='dump|service|replayed|shipped'
@@ -47,7 +50,7 @@ cp benches/release-diff/ontologies.rs crates/nrese-owl/examples/release_diff.rs
   && echo "$(sed -n 's/^OWL_TESTS_SHA256=//p' scripts/fetch-w3c-tests.sh)  $all" | sha256sum -c --quiet -; } \
   || no_verdict "the W3C OWL 2 test cases don't match their pin"
 
-python3 benches/release-diff/cases.py "$work/dump" "$all" "$work/ontologies" "$work" "$inputs" "$(python3 benches/count/night.py released "$release" | cut -d' ' -f1)" 2>&1 || no_verdict "no cases"
+python3 benches/release-diff/cases.py "$work/dump" "$all" "$work/ontologies" "$work" "$inputs" "$named" 2>&1 || no_verdict "no cases"
 cp "$work/asked.json" "$out/" && gzip -c "$work/cases.jsonl" > "$out/cases.jsonl.gz"
 timeout -k 60 7200 python3 benches/release-diff/ask.py "$work/cases.jsonl" "$work/bin/last" "$work/bin/candidate" "$work/run" \
   "$out/answers.jsonl.gz" 2>&1 | tee "$out/logs/ask.log"
