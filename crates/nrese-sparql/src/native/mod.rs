@@ -28,6 +28,7 @@ pub(crate) mod expr;
 mod fast;
 mod federation;
 mod geo;
+mod geo_distance;
 mod geo_formats;
 mod known_rows;
 mod late;

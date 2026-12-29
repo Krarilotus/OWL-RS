@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT ?s FROM e:graph510 FROM e:graph511 WHERE { ?s e:is e:all } LIMIT 10

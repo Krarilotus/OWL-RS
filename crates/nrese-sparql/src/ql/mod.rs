@@ -17,6 +17,7 @@ use nrese_owl::{DisjointReading, Ontology, Statement};
 use nrese_rdf::{NamedNodeRef, Term, vocab};
 
 use crate::GraphAccess;
+use crate::dataset::ReadableGraphs;
 
 pub use nrese_owl::ql::{Closure, Limits};
 
@@ -998,17 +999,16 @@ fn admit(state: &SharedState<'_>, cached: &mut Vec<Cached>, at: Option<usize>, e
 /// Whether the schema's readable graphs assert an equality of individuals (`owl:sameAs`).
 fn has_equality(snapshot: &Snapshot, access: Option<&GraphAccess>) -> bool {
     iri(snapshot, OWL, "sameAs").is_some_and(|same_as| {
-        snapshot
-            .quads_for_pattern_in(
-                ReadModel::Asserted,
-                &QuadPattern {
-                    subject: None,
-                    predicate: Some(same_as),
-                    object: None,
-                    graph: GraphSelector::Any,
-                },
-            )
-            .any(|quad| access.is_none_or(|a| a.patterns.allows_id(snapshot, quad.graph)))
+        let mut stated = QuadPattern::all();
+        stated.predicate = Some(same_as);
+        match access {
+            None => (snapshot.quads_for_pattern_in(ReadModel::Asserted, &stated))
+                .next()
+                .is_some(),
+            Some(access) => {
+                ReadableGraphs::new(snapshot, access, crate::Resources::default()).asserts(&stated)
+            }
+        }
     })
 }
 

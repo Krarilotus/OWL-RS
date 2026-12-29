@@ -89,27 +89,98 @@ impl Engine<'_> {
         None
     }
 
-    /// Whether `k` of `candidates` are pairwise unequal.
-    fn distinct(&self, candidates: &[u32], k: usize, chosen: &mut Vec<u32>, from: usize) -> bool {
-        if chosen.len() == k {
-            return true;
+    /// Whether `s` has the neighbours the at-least restriction `number` asks for.
+    fn met(&self, s: u32, number: &Number, clock: &mut Option<u32>) -> Step<bool> {
+        let role = number.role.role;
+        if number.role.inverse {
+            let edges = self.g.in_edges(s).filter(|(_, e)| e.role == role);
+            self.enough(s, number, edges.map(|(_, e)| e.from), clock)
+        } else {
+            let edges = self.g.out_edges(s).filter(|(_, e)| e.role == role);
+            self.enough(s, number, edges.map(|(_, e)| e.to), clock)
         }
-        for i in from..candidates.len() {
-            let c = candidates[i];
-            if chosen.iter().all(|&o| self.g.unequal(o, c).is_some()) {
-                chosen.push(c);
-                if self.distinct(candidates, k, chosen, i + 1) {
-                    return true;
-                }
-                chosen.pop();
+    }
+
+    /// Whether as many as `number` asks for of the nodes `along` its role from `s` are live,
+    /// in its filler, each a successor of `s` or not blocked, and pairwise unequal. The first
+    /// is enough for most restrictions, and none is listed then.
+    fn enough(
+        &self,
+        s: u32,
+        number: &Number,
+        mut along: impl Iterator<Item = u32>,
+        clock: &mut Option<u32>,
+    ) -> Step<bool> {
+        let fits = |&n: &u32| {
+            let filled = match number.filler {
+                Filler::Top => true,
+                Filler::Is(c) => self.g.concept(n, c).is_some(),
+                Filler::Not(c) => self.g.negative(n, c).is_some(),
+            };
+            filled && self.g.live(n) && (self.g.nodes[n as usize].parent == s || !self.blocked(n))
+        };
+        let k = number.n as usize;
+        if k <= 1 {
+            return Ok(k == 0 || along.any(|n| fits(&n)));
+        }
+        let mut candidates: Vec<u32> = along.filter(fits).collect();
+        candidates.sort_unstable();
+        Ok(k <= candidates.len() && self.distinct(&candidates, k, clock)?)
+    }
+
+    /// Whether `k` of `candidates` are pairwise unequal. The search keeps its place in a list.
+    fn distinct(&self, candidates: &[u32], k: usize, clock: &mut Option<u32>) -> Step<bool> {
+        let mut chosen: Vec<usize> = Vec::new();
+        let mut next = 0;
+        while chosen.len() < k {
+            let Some(&c) = candidates.get(next) else {
+                // None is left beside those chosen: the last of them gives way.
+                let Some(last) = chosen.pop() else {
+                    return Ok(false);
+                };
+                next = last + 1;
+                continue;
+            };
+            self.tick(clock)?;
+            let unequal = |&o: &usize| self.g.unequal(candidates[o], c).is_some();
+            if chosen.iter().all(unequal) {
+                chosen.push(next);
             }
+            next += 1;
         }
-        false
+        Ok(true)
+    }
+
+    /// One more unit of the look at a run's end, which asks for the time every 1,024. An
+    /// ordinary pass of the ≥-rule has no `clock`.
+    fn tick(&self, clock: &mut Option<u32>) -> Step<()> {
+        let Some(units) = clock else {
+            return Ok(());
+        };
+        *units = units.wrapping_add(1);
+        if units.is_multiple_of(1024) {
+            self.check_time()?;
+        }
+        Ok(())
+    }
+
+    /// The ≥-rule on every node that isn't blocked, whatever its list says; whether anything
+    /// was added. Where no other rule is left to apply, a graph is a model only if not. It
+    /// asks for the time as it goes: a look that a stop cut short decides nothing. One that
+    /// ran to its end does, whatever the clock says by then.
+    pub(super) fn look_at_every_node(&mut self) -> Step<bool> {
+        self.blocking.expand_from = 0;
+        self.expand_listed(&mut Some(0))
     }
 
     /// The ≥-rule on every node that isn't blocked; whether anything was added. It looks
-    /// at the nodes that changed since its last pass (the blocking pass collects them).
+    /// at the nodes that changed since its last pass (the blocking pass collects them). Over
+    /// met restrictions it doesn't ask for the time: a rule after it may refute the graph.
     pub fn expand_at_least(&mut self) -> Step<bool> {
+        self.expand_listed(&mut None)
+    }
+
+    fn expand_listed(&mut self, clock: &mut Option<u32>) -> Step<bool> {
         self.update_blocking();
         let len = self.g.nodes.len() as u32;
         let from = std::mem::replace(&mut self.blocking.expand_from, NONE).min(len);
@@ -119,7 +190,7 @@ impl Engine<'_> {
         nodes.dedup();
         nodes.extend(from..len);
         let started = Instant::now();
-        let out = self.expand_at_least_inner(&nodes);
+        let out = self.expand_at_least_inner(&nodes, clock);
         self.stats.expand += started.elapsed();
         if out.is_err() {
             // A stop leaves them unexpanded: they are looked at again after it.
@@ -128,10 +199,11 @@ impl Engine<'_> {
         out
     }
 
-    fn expand_at_least_inner(&mut self, nodes: &[u32]) -> Step<bool> {
+    fn expand_at_least_inner(&mut self, nodes: &[u32], clock: &mut Option<u32>) -> Step<bool> {
         let mut changed = false;
         let len = self.g.nodes.len() as u32;
         for &s in nodes.iter().filter(|&&s| s < len) {
+            self.tick(clock)?;
             let node = &self.g.nodes[s as usize];
             if node.numbers == NONE || !node.live() || self.blocked(s) {
                 continue;
@@ -144,16 +216,7 @@ impl Engine<'_> {
                 .collect();
             for (index, dep) in facts {
                 let number = self.p.at_least[index as usize];
-                let candidates: Vec<u32> = self
-                    .neighbours(s, &number)
-                    .into_iter()
-                    .map(|(n, _)| n)
-                    .filter(|&n| self.g.nodes[n as usize].parent == s || !self.blocked(n))
-                    .collect();
-                let met = number.n as usize <= candidates.len()
-                    && (number.n <= 1
-                        || self.distinct(&candidates, number.n as usize, &mut Vec::new(), 0));
-                if met {
+                if self.met(s, &number, clock)? {
                     continue;
                 }
                 self.check_time()?;
