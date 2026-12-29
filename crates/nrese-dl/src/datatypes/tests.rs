@@ -348,6 +348,35 @@ fn data_values_agree_with_brute_force_and_the_theorys_clashes_suffice() {
     );
 }
 
+/// The answer doesn't depend on the thread it runs on.
+#[test]
+fn a_large_component_is_checked() {
+    let mut f = Fixture::new();
+    let mut theory = DatatypeTheory::default();
+    let mut path: Vec<DataVar> = Vec::new();
+    for i in 0..2_000 {
+        let value = f.literal(&format!("n{i}"), "string");
+        let one = f.r(DataRange::OneOf(vec![value]));
+        path.push(theory.var());
+        theory.add_range(path[i], one, true, DepSetId::EMPTY);
+    }
+    for ends in path.windows(2) {
+        theory.add_not_equal(ends[0], ends[1], DepSetId::EMPTY);
+    }
+    let mut ranges = Ranges::from_parts(f.table.clone(), f.data.clone(), HashMap::new());
+    ranges.finish();
+    let verdict = std::thread::scope(|scope| {
+        let small = std::thread::Builder::new().stack_size(128 << 10);
+        let check = || theory.check_until(&path, &ranges, &mut DepSets::default(), &|| false);
+        small.spawn_scoped(scope, check).expect("starts").join()
+    });
+    let sat = Verdict::Sat {
+        approximate: None,
+        limited: None,
+    };
+    assert_eq!(verdict.expect("ends"), sat);
+}
+
 /// Unequal values in sets of texts that mention more patterns together than one set holds, by
 /// hand:
 /// - `x` in `a|…|g` and `y` in `h|…|m` take "a" and "h".
@@ -394,6 +423,40 @@ fn unequal_values_past_the_patterns_of_one_set_are_searched() {
         let verdict = theory.check_until(&path, &ranges, &mut deps, &|| false);
         assert_eq!(verdict, *want, "{of:?}");
     }
+}
+
+/// Spec (OWL 2 Structural Specification, 9.4 and 11.2): a defined datatype has the values of
+/// its range, however many definitions share one; of one defined through itself no value is
+/// certain and none that its range allows is ruled out.
+#[test]
+fn a_defined_datatype_has_the_values_of_its_range() {
+    let mut f = Fixture::new();
+    let integer = f.r(DataRange::Datatype(f.integer));
+    let top = f.r(DataRange::Datatype(1000));
+    let mut definitions = HashMap::new();
+    for i in 0..60 {
+        let below = [0, 1].map(|side| f.r(DataRange::Datatype(1002 + 2 * i + side)));
+        let both = f.r(DataRange::And(below.to_vec()));
+        definitions.extend([(1000 + 2 * i, both), (1001 + 2 * i, both)]);
+    }
+    definitions.extend([(1120, integer), (1121, integer)]);
+    let mut parts: Vec<_> = (2000..4000)
+        .map(|name| f.r(DataRange::Datatype(name)))
+        .collect();
+    let itself = parts[0];
+    parts.push(integer);
+    let within = f.r(DataRange::And(parts));
+    definitions.extend((2000..4000).map(|name| (name, within)));
+    let mut ranges = Ranges::from_parts(f.table.clone(), f.data.clone(), definitions);
+    ranges.finish();
+    let (one, text) = (
+        Value::Real(Rational::integer(1).unwrap()),
+        Value::String("a".into()),
+    );
+    let values = ranges.eval(top);
+    assert!(values.is_exact() && values.under.contains(&one) && !values.over.contains(&text));
+    let values = ranges.eval(itself);
+    assert!(!values.is_exact() && !values.under.contains(&one) && values.over.contains(&one));
 }
 
 /// Spec (OWL 2 Structural Specification §4.1): a variable takes only values its range holds. `x`
