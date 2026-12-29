@@ -97,10 +97,10 @@ fn a_where_reads_what_follows_from_the_operations_before_it() {
     let cases: [(&str, &str, Vec<String>, &str); 18] = [
         (
             "a path of no step, over a node that only an inference held",
-            ":wrote rdfs:domain :Doc . :a :wrote :w",
+            ":wrote rdfs:domain :Doc . :a :wrote :w . :s :p :s",
             vec![
                 "DELETE DATA { :a :wrote :w }".into(),
-                format!("{flag} {{ ?x :none* ?y FILTER(?x = :a) }}"),
+                format!("{flag} {{ ?x :p* ?y FILTER(?x = :a) }}"),
             ],
             "",
         ),
