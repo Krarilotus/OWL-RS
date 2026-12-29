@@ -367,7 +367,7 @@ class Builds(unittest.TestCase):
     def sides(self, *lines):
         """What the job's own functions print and leave, over a repository of two commits: `one` holds the first, HEAD is the other."""
         job = (ROOT / "benches/release-diff/job.sh").read_text(encoding="utf-8")
-        parts = [re.search(rf"^{name}\(\) \{{.*?(?:\}}|^\}})$", job, re.M | re.S)[0] for name in ("no_verdict", "built", "build", "last")]
+        parts = [re.search(rf"^{name}\(\) \{{(?:[^\n]*\}}|.*?^\}})$", job, re.M | re.S)[0] for name in ("no_verdict", "built", "build", "last")]
         with tempfile.TemporaryDirectory() as tmp:
             script = "\n".join([
                 "set -uo pipefail; cd repo; work=$PWD/../work out=$PWD/../out; mkdir -p $work/bin $out/logs crates/nrese-a crates/nrese-server",
