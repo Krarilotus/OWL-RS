@@ -129,7 +129,8 @@ pub(crate) fn name(dir: &Path) -> std::io::Result<()> {
     nrese_engine::place::name_existing(dir)
 }
 
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
+/// Makes what was renamed in `dir` durable, `dir`'s own path not named ([`sync`] does that).
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     if tests::FAIL_DIR_SYNC.get() {
         return Err(std::io::Error::other("directory sync failed (a test's)"));

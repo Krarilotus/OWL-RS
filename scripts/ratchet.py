@@ -5,7 +5,9 @@
                                                    line that TIP contains
     python scripts/ratchet.py TIP --landing BASE   a landing: every package merged on TIP's first-parent chain from
                                                    BASE is such a step, to its own head, so its place changes
-                                                   nothing; so are the plain commits between two merges
+                                                   nothing; so are the plain commits between two merges. A head that
+                                                   origin's main contains is published and can take no reason any
+                                                   more: merged alone, its step is what the merge changes on the line
 
 Growth is allowed, with its reason in a file of the package's own, scripts/ratchet/<package>.tsv:
 
@@ -32,7 +34,7 @@ from collections import Counter, defaultdict
 from functools import cache
 from types import SimpleNamespace
 
-LINE = "refs/remotes/origin/refactor/engine-v2"
+LINE, MAIN = "refs/remotes/origin/refactor/engine-v2", "refs/remotes/origin/main"
 SELF, REASONS = "scripts/ratchet.py", "scripts/ratchet/"
 STEP = 600  # a product file with more lines is large
 GUARDED = {
@@ -206,14 +208,21 @@ def left_at(line: str, head: str) -> str:
 
 
 def landing_steps(base: str, tip: str) -> list[tuple[str, str]] | None:
-    """The steps from BASE to TIP, a package's to its own head, or None where BASE isn't on TIP's first-parent chain."""
+    """The steps from BASE to TIP, a package's to its own head, a published head's over its merge, or None where BASE
+    isn't on TIP's first-parent chain."""
     rows = git("rev-list", "--first-parent", "--parents", "--reverse", f"{base}..{tip}").decode().splitlines()
     if (rows[0].split()[1:2] if rows else [tip]) != [base]:
         return None
     steps, start = [], base
     for commit, first, *others in map(str.split, rows):
         if others:
-            steps += [(start, first)] * (start != first) + [(left_at(base, head), head) for head in others]
+            steps += [(start, first)] * (start != first)
+            holds = git("for-each-ref", "--format=%(refname)", f"--contains={others[0]}", MAIN).decode().split()
+            if len(others) == 1 and holds == [MAIN]:  # of several heads, one could hide what another brings
+                print(f"ratchet: {named(others[0])} is published: judged by what its merge {named(commit)} changes")
+                steps.append((first, commit))
+            else:
+                steps += [(left_at(base, head), head) for head in others]
             start = commit
     return steps + [(start, tip)] * (start != tip)
 
