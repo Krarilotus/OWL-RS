@@ -230,15 +230,24 @@ impl DatatypeTheory {
     }
 
     /// A minimal subset of `constraints` whose values are still empty, by deletion: the
-    /// union of their dependencies.
+    /// union of their dependencies. Of a range asked both ways the subset asks so too: that
+    /// surely has no value, while one that only looks empty may have one outside the map.
     fn empty_core(constraints: &[Constraint], ranges: &Ranges, deps: &mut DepSets) -> DepSetId {
+        let both_ways = Self::asked_both_ways(constraints, ranges);
+        let empty = |some: &[Constraint]| {
+            if both_ways {
+                Self::asked_both_ways(some, ranges)
+            } else {
+                Self::values(some, ranges).over.is_empty()
+            }
+        };
         let mut kept: Vec<Constraint> = constraints.to_vec();
         if kept.len() <= 24 {
             let mut i = 0;
             while i < kept.len() {
                 let mut without = kept.clone();
                 without.remove(i);
-                if Self::values(&without, ranges).over.is_empty() {
+                if empty(&without) {
                     kept = without;
                 } else {
                     i += 1;
