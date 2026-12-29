@@ -335,6 +335,20 @@ impl Run {
         )
     }
 
+    /// A commit's run: [`Self::from_delta`], or, where it deletes nothing and is large enough
+    /// to build in parallel, [`Self::from_quads`], as a load builds: one sort, the other orders
+    /// derived from it, rather than one list of entries for each order at once.
+    pub(crate) fn from_commit(
+        layout: Layout,
+        inserts: &[EncodedQuad],
+        deletes: &[EncodedQuad],
+    ) -> Self {
+        match deletes.is_empty() && inserts.len() >= PARALLEL_BUILD_THRESHOLD {
+            true => Self::from_quads(layout, inserts.to_vec()),
+            false => Self::from_delta(layout, inserts, deletes),
+        }
+    }
+
     /// Whether [`super::IndexVersion::with_change_within`] builds a delta of `n` entries
     /// charged array by array ([`Self::from_delta_within_parallel`]: at or above the parallel
     /// threshold, where those charges are noise against the build and a bound's slack would

@@ -264,8 +264,8 @@ impl CommitRecord {
             triples.iter().map(|t| t.in_default_graph()).collect()
         };
         [
-            Run::from_delta(asserted, &self.inserts, &self.deletes),
-            Run::from_delta(
+            Run::from_commit(asserted, &self.inserts, &self.deletes),
+            Run::from_commit(
                 Layout::DefaultGraph,
                 &in_default_graph(&self.inferred_inserts),
                 &in_default_graph(&self.inferred_deletes),

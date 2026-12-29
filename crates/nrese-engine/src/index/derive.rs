@@ -363,4 +363,40 @@ mod tests {
             assert_eq!(builder.sorts(), sorts, "{case}");
         }
     }
+
+    /// Spec: a commit that deletes nothing, built as a load builds from the parallel
+    /// threshold on, holds in every permutation what its delta's own build holds: both
+    /// layouts, few and many predicates, at the threshold and above.
+    #[test]
+    fn a_commit_built_as_a_load_holds_what_its_delta_holds() {
+        use crate::index::Layout;
+        use crate::index::run::{PermutationRun, Run};
+        for (layout, graphs) in [(Layout::DefaultGraph, 1), (Layout::Quads, 5)] {
+            for predicates in [3, 5_000] {
+                for n in [16 * 1024, 100_000] {
+                    let inserts: Vec<EncodedQuad> = (0..n as u64)
+                        .map(|i| {
+                            let x = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                            EncodedQuad::from_components([i, x % predicates, x >> 40, i % graphs])
+                        })
+                        .collect();
+                    let (built, delta) = (
+                        Run::from_commit(layout, &inserts, &[]),
+                        Run::from_delta(layout, &inserts, &[]),
+                    );
+                    let case = format!("{layout:?}, {predicates} predicates, {n} statements");
+                    assert_eq!(built.inserts(), delta.inserts(), "{case}");
+                    for &permutation in layout.permutations() {
+                        let (a, b) = (
+                            built.permutation(permutation),
+                            delta.permutation(permutation),
+                        );
+                        let keys = |run: &PermutationRun| run.keys.iter().collect::<Vec<Key>>();
+                        assert_eq!(keys(a), keys(b), "{case}: {permutation:?}");
+                        assert!(a.tombstones.is_empty(), "{case}: {permutation:?}");
+                    }
+                }
+            }
+        }
+    }
 }
