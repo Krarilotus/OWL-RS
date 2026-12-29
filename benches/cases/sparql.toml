@@ -103,7 +103,7 @@ semantics = "none"
 data = "volume:watdiv-100m.nt"
 queries = "@watdiv-100m"
 metric = "sum_p50_ms"
-timed_only = "a run of NRESE alone compares its answers with nobody's; the suite's run checks every system's against the reference systems' before a time counts"
+timed_only = "its counts aren't worked out yet at this size (watdiv-10m has them); the suite's own run checks every system's answers before a time counts"
 expect = { answers = ["jena", "oxigraph", "virtuoso", "qlever"] }
 systems = ["jena:plain", "oxigraph:plain", "qlever:plain", "virtuoso:plain"]
 home_turf = "jena"

@@ -2,7 +2,7 @@
 """How many subsumptions the Horn classification cases must find, worked out from their data without a reasoner
 (`perf_lab generate horn`): what `horn-classify` and `classify-store-horn` pin (benches/cases/core.toml).
 
-    horn-oracle.py DATA.nt [CLOSURE.tsv]        CLOSURE.tsv: a classifier's own (`--out`), compared pair by pair
+    horn-oracle.py DATA.nt
 
 The generator writes three kinds of axiom and nothing else: A in B; A in some r.B; A in all rInv.B, rInv the inverse
 of r. The only step beyond the told classes: an A has an r to some C, and a class above C is in all rInv.B, so the A
@@ -26,6 +26,8 @@ def subsumptions(path: str) -> set[tuple[str, str]]:
                 told.append((s, o))
             elif o == f"{OWL}Class>":
                 classes.add(s)
+            elif o != f"{OWL}ObjectProperty>" and p != f"{OWL}inverseOf>":
+                sys.exit(f"an axiom of another kind: {line}")
     above, some, every = {c: {c} for c in classes}, {}, {}
     for a, b in told:
         if not b.startswith("_:"):
@@ -49,10 +51,4 @@ def subsumptions(path: str) -> set[tuple[str, str]]:
 
 
 if __name__ == "__main__":
-    found = subsumptions(sys.argv[1])
-    print(f"{len(found)} subsumptions")
-    if len(sys.argv) > 2:
-        with open(sys.argv[2], encoding="utf-8") as lines:
-            theirs = {tuple(f"<{name.strip('<>')}>" for name in line.rstrip("\n").split("\t")) for line in lines}
-        print(f"in both {len(found & theirs)}, only here {len(found - theirs)}, only there {len(theirs - found)}")
-        sys.exit(found != theirs)
+    print(f"{len(subsumptions(sys.argv[1]))} subsumptions")

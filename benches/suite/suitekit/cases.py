@@ -151,6 +151,15 @@ def judged(case: dict) -> bool:
     return bool(case.get("check"))
 
 
+def timed_only(case: dict, unread: str = "") -> str:
+    """The words beside a time whose answer no check judged, and why; `unread`: its checks couldn't be read in this run."""
+    return f"timed only, no check judges its answer: {unread or case.get('timed_only') or 'it gives no reason'}"
+
+
+# A number or a digest typed into a check, not the generator's answer (`expect.KEY`), a bound or a word.
+NUMBER = re.compile(r"-?\d+(\.\d+)?|[0-9a-f]{16}")
+
+
 def problems(cases: list[dict], systems: dict, workloads: dict | None = None,
              datasets: set[str] | None = None) -> list[str]:
     """One line per problem: unknown keys or values, a comparator that isn't a system, a
@@ -192,6 +201,8 @@ def problems(cases: list[dict], systems: dict, workloads: dict | None = None,
             out.append(f"{where}: timed_only: why no check judges its answer")
         elif why is not None and judged(c):
             out.append(f"{where}: timed_only beside a `check`: one or the other")
+        if any(NUMBER.fullmatch(str(w)) for w in (c.get("check") or {}).values()) and not str(c.get("pinned") or "").strip():
+            out.append(f"{where}: pinned: where the number in its `check` comes from (NRESE's own is said as that)")
         compared = set()
         for entry in c["systems"]:
             system, _, semantics = entry.partition(":")
