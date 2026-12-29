@@ -66,9 +66,10 @@ est_min = 20
 | `page_cache` | `["warm"]` (default), or with `"cold"` and/or `"store-cold"`: fresh processes alternate, the page cache emptied before each cold and store-cold one by the host's `cold_cache` command; store-cold then reads the binary and its libraries back in (store cold, code warm; native runtime only); a host without the command runs warm and says so |
 | `timeout_s`, `cap_gb` | the time limit of a DL tool; the memory cap without swap (required) |
 | `metric`, `counters` | the number the case is timed by (a path in the result: `sum_p50_ms`, `reason.p50_ms`, `load_s`, `cold_ms`, `whole_ms`, `clients.p99_ms`, ...); further work counters to compare exactly. `metric` is required |
-| `check`, `pinned` | known answers, checked before a time counts: `path = value` (`expect.KEY` is the generator's answer; a number or string is pinned, with `pinned` saying where it comes from), or `">= 0.9"`, `"has X"` |
+| `check`, `pinned` | known answers, checked before a time counts: `path = value` (`expect.KEY` is the generator's answer; a number or string is pinned, with `pinned` saying where it comes from, required for a bare number), or `">= 0.9"`, `"has X"` |
+| `timed_only` | in place of `check`: why no check judges the answer in a run of NRESE alone (fast.py). The run's record, its `--rows` and the gate's row say it |
 | `route` | the plan or engine path the case must take: `path = "OP VALUE"` (`==`, `<=`, `>=`, `has`, `lacks`) |
-| `expect` | `{ answers = [SYSTEM, ...] }`: the reference systems the comparators' captured answers are checked against, in order (the first with a complete, stable answer, confirmed by the next; never NRESE: [../suite/suitekit/answers.py](../suite/suitekit/answers.py)); default jena, oxigraph, virtuoso, qlever. Single answers the case checks (`q.NAME.value`, `q.NAME.rows`) are known answers to every system |
+| `expect` | `{ answers = [SYSTEM, ...] }`: the reference systems the comparators' captured answers are checked against, in order (the first with a complete, stable answer, confirmed by the next; never NRESE: [../suite/suitekit/answers.py](../suite/suitekit/answers.py)); default jena, oxigraph, virtuoso, qlever. Single answers the case checks (`q.NAME.value`, `q.NAME.rows`) are known answers to every system, but for one that runs its own rules of a name in `OWN_RULES` (below) |
 | `reference` | a reference taxonomy file for the classification cases |
 | `phases` | a classifier tool's case (`classify-el`, `classify-horn`): the phases it is compared by; default all the tool prints and `wall`, the process's whole run as the harness times it (below, "What the tool can resolve"). A case that leaves one out declares `wall` too. The others stay in each record and report. A server's case (`endpoint-classify`, `endpoint-consistency`) has its request alone and no `wall`: it declares `["request"]` |
 | `older` | `{ "v1.5.0" = { check = { "reason.inferred" = N }, why = "REASON" } }`: the count an earlier release gives where `check` pins another, a number and never a query's rows. A release gate checks that release's side against it, and no other side ([../PROTOCOL.md](../PROTOCOL.md) §5) |
@@ -116,7 +117,8 @@ Paths in a perf-lab result: `reason.inferred`, `reason.rounds`, `reason.p50_ms`,
 - `recall`, `recall_worst`: of a vector case, the share of the true nearest its five queries found, and
   the worst query's own. Read from the answers each side's perf lab writes.
 - `gate.proof`: with `--shacl-gate`, `held` where the SHACL commit gate did what the setting says:
-  every commit changed the store and was checked or, with it off, none was; the violating update of
+  every commit changed the store and was checked or, with it off, none was (with `--gate-passes`, one
+  that takes the last active shape away has the receipt that says so); the violating update of
   `--gate-probe` refused at its node or, with it off, let through, and that of `--gate-passes`,
   which the commits' changed shapes allow, let through; and a validation of the whole store finding
   the same before and after the commits (`shacl.results`: how many). Else it names the points that
@@ -156,8 +158,13 @@ compares the load proper.
 
 ## Rules every case keeps
 
-- **Answers before time.** A case checks what it can know (`check`, the generator's
-  answers); every comparator's full answers are captured and checked against the reference
+- **Answers before time.** Every case checks its answer (`check`): against the generator's count,
+  another free system's or a published one. A number that rests on a run of NRESE alone is a guard
+  against change, no proof, and `pinned` says so. A case that can't check its answer says that and why
+  (`timed_only`); it is refused in a family and clears nothing in a paired comparison. The validation
+  refuses a case with neither, unless it is declared to end without an answer (`outcome`), and a bare
+  number without `pinned`. What NRESE's own rules reach is no known answer for a system with rules of its
+  own (`OWN_RULES`, [../suite/suitekit/workloads.py](../suite/suitekit/workloads.py)). Every comparator's full answers are captured and checked against the reference
   systems ([../suite/suitekit/answers.py](../suite/suitekit/answers.py)) before its time
   counts. A wrong or incomplete answer is a verdict, never a time.
 - **Equal terms.** All systems of a comparison run on the same host and configuration

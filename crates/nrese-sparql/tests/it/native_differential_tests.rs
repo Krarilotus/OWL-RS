@@ -7331,26 +7331,37 @@ fn exists_pattern(rng: &mut Rng) -> String {
 }
 
 /// `EXISTS` over any pattern and anywhere an expression may stand (FILTER, inside `||`
-/// and `!`, BIND, an OPTIONAL's condition, under GRAPH), correlated with the outer
-/// solution in every way, on outer solutions with unbound variables: equal to the reference evaluator,
+/// and `!`, BIND, an OPTIONAL's condition, under GRAPH, a sort key, behind a cast), correlated with
+/// the outer solution in every way, on outer solutions with unbound variables: equal to the reference evaluator,
 /// and on the native executor wherever the correlation allows. MINUS of the same patterns
 /// too. Each query runs by the estimates, and with index joins forced and switched off, so
-/// that the pattern is looked up at the rows' values wherever it can be.
+/// that the pattern is looked up at the rows' values wherever it can be. A query sorted by an
+/// `EXISTS` selects its key too: its rows come in the key's order (SPARQL 1.1 §15.1), and a `LIMIT`
+/// keeps the keys that come first, whatever the order of rows with one key.
 #[test]
 fn seeded_exists_equal_the_reference() {
     let mut rng = Rng::seeded(20_260_937);
     let (mut checked, mut native_runs, mut with_solutions, mut looked) = (0, 0, 0, 0);
-    let covered = |checked: usize, native_runs: usize, with_solutions: usize| {
-        native_runs * 10 > checked * 7 && with_solutions * 2 > checked
+    let mut sorted_runs = [0, 0];
+    // Of the sorted runs about one in eight has both keys.
+    let covered = |checked: usize,
+                   native_runs: usize,
+                   with_solutions: usize,
+                   sorted: [usize; 2]| {
+        native_runs * 10 > checked * 7 && with_solutions * 2 > checked && sorted[1] * 16 > sorted[0]
     };
     for drawn in 0.. {
-        if !draws_on(drawn, 80, covered(checked, native_runs, with_solutions)) {
+        if !draws_on(
+            drawn,
+            80,
+            covered(checked, native_runs, with_solutions, sorted_runs),
+        ) {
             break;
         }
         let engine = Engine::new(EngineConfig::default()).unwrap();
         load_spread_over_graphs(&engine, &mut rng);
         let snapshot = engine.snapshot();
-        for query_case in 0..50 {
+        for query_case in 0..65 {
             let outer = match rng.below(8) {
                 // Rows given: a term no statement has, a literal, one unbound, one twice.
                 0 => format!(
@@ -7373,7 +7384,16 @@ fn seeded_exists_equal_the_reference() {
             // Outside an EXISTS, which puts the row's value in, a LIMIT may give any row.
             let whole = exists.replace(" LIMIT 1", "");
             let not = if rng.below(3) == 0 { "NOT " } else { "" };
-            let text = match rng.below(10) {
+            // Without a cast the key is sorted by other code.
+            let cast = rng.pick(&[
+                "",
+                "<http://www.w3.org/2001/XMLSchema#integer>",
+                "<http://www.w3.org/2001/XMLSchema#string>",
+                "<http://www.w3.org/2001/XMLSchema#boolean>",
+            ]);
+            let key = format!("{cast}({not}EXISTS {{ {exists} }})");
+            let mut sorted = None;
+            let text = match rng.below(13) {
                 0 | 1 => format!("SELECT * WHERE {{ {outer} FILTER {not}EXISTS {{ {exists} }} }}"),
                 2 => format!(
                     "SELECT * WHERE {{ {outer} FILTER(BOUND(?c) || {not}EXISTS {{ {exists} }}) }}"
@@ -7395,6 +7415,19 @@ fn seeded_exists_equal_the_reference() {
                     "SELECT * WHERE {{ GRAPH {} {{ {outer} MINUS {{ {whole} }} }} }}",
                     rng.pick(&["?g", "<http://example.com/g1>"])
                 ),
+                9 => format!("SELECT * WHERE {{ {outer} BIND({key} AS ?e) }}"),
+                form @ (10 | 11) => {
+                    let descending = rng.below(2) == 0;
+                    sorted = Some(descending);
+                    let direction = if descending { "DESC" } else { "ASC" };
+                    let (others, limit) = match form {
+                        10 => (" ?a ?b", String::new()),
+                        _ => ("", format!(" LIMIT {}", 1 + rng.below(4))),
+                    };
+                    format!(
+                        "SELECT ({key} AS ?e){others} WHERE {{ {outer} }} ORDER BY {direction}({key}){limit}"
+                    )
+                }
                 _ => format!(
                     "SELECT ?a (COUNT(*) AS ?n) WHERE {{ {outer} FILTER {not}EXISTS {{ {exists} }} }} GROUP BY ?a"
                 ),
@@ -7426,7 +7459,24 @@ fn seeded_exists_equal_the_reference() {
                     index_joins,
                     ..options.clone()
                 };
-                let native = rows(evaluate_query(&snapshot, &query, &options).unwrap(), false);
+                let mut native = rows(evaluate_query(&snapshot, &query, &options).unwrap(), true);
+                if let Some(descending) = sorted {
+                    // The values of one cast sort as their texts do.
+                    let mut keys: Vec<&str> = native
+                        .iter()
+                        .map(|row| row.split('\t').next().unwrap())
+                        .collect();
+                    if descending {
+                        keys.reverse();
+                    }
+                    assert!(
+                        keys.is_sorted(),
+                        "{context}, {index_joins:?}: out of order: {native:?}"
+                    );
+                    sorted_runs[0] += 1;
+                    sorted_runs[1] += usize::from(keys.first() != keys.last());
+                }
+                native.sort();
                 assert_same_rows(&native, &expected, &format!("{context}, {index_joins:?}"));
             }
             let forced = QueryOptions {
@@ -7444,8 +7494,8 @@ fn seeded_exists_equal_the_reference() {
         "{checked} checked, {looked} looked up at the rows' values"
     );
     assert!(
-        covered(checked, native_runs, with_solutions),
-        "{checked} checked, {native_runs} native (a quarter of the EXISTS patterns are correlated deeper than the native executor takes), {with_solutions} with solutions"
+        covered(checked, native_runs, with_solutions, sorted_runs),
+        "{checked} checked, {native_runs} native (a quarter of the EXISTS patterns are correlated deeper than the native executor takes), {with_solutions} with solutions, sorted runs and those with both keys {sorted_runs:?}"
     );
 }
 
@@ -8596,7 +8646,7 @@ fn order_by_an_exists_sorts_by_its_value_for_each_solution() {
     let tagged = "EXISTS { ?x <urn:marked> ?tag }";
     let all = "?s <urn:value> ?v";
     let tags = "?s <urn:value> ?v OPTIONAL { ?s <urn:tag> ?tag }";
-    let cases: [(&str, String, &[&str]); 9] = [
+    let cases: [(&str, String, &[&str]); 11] = [
         (all, format!("DESC({int}({marked})) ?s"), &["2", "1", "3"]),
         (all, format!("{int}({marked}) DESC(?s)"), &["3", "1", "2"]),
         (all, format!("DESC({int}({marked})) LIMIT 1"), &["2"]),
@@ -8608,7 +8658,11 @@ fn order_by_an_exists_sorts_by_its_value_for_each_solution() {
         (all, format!("{int}(NOT {marked}) ?s"), &["2", "1", "3"]),
         (all, format!("DESC({marked}) ?s"), &["2", "1", "3"]),
         (all, format!("DESC({marked}) LIMIT 1"), &["2"]),
+        // The second subject alone has no tag.
+        (all, "EXISTS { ?s <urn:tag> ?t } LIMIT 1".to_owned(), &["2"]),
         (tags, format!("DESC({tagged}) ?s"), &["2", "3", "1"]),
+        // Two keys, each its own: the second alone parts the first and the third subject.
+        (tags, format!("{marked} DESC({tagged})"), &["3", "1", "2"]),
         (all, format!("DESC({int}({noted})) ?s"), &["2", "1", "3"]),
     ];
     let as_written = QueryOptions {

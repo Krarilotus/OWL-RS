@@ -46,7 +46,7 @@ fn hub_record_matches_fresh_after_crossing() {
     let mut tx = engine.transaction();
     assert!(tx.insert(copy.as_ref()));
     let up = base
-        .maintain(&tx, tx.asserted_identity_after(), &|| false)
+        .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
         .unwrap()
         .unwrap();
     let fresh = stored::reference(&tx.pending_snapshot(), binding(), &config, None).unwrap();
@@ -61,7 +61,7 @@ fn hub_record_matches_fresh_after_crossing() {
     let mut tx = engine.transaction();
     assert!(tx.remove(edges[0].as_ref()));
     let inside = up
-        .maintain(&tx, tx.asserted_identity_after(), &|| false)
+        .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
         .unwrap()
         .unwrap();
     let at = tx.pending_snapshot();
@@ -80,7 +80,7 @@ fn hub_record_matches_fresh_after_crossing() {
         assert!(tx.remove(quad.as_ref()));
     }
     let down = inside
-        .maintain(&tx, tx.asserted_identity_after(), &|| false)
+        .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
         .unwrap()
         .unwrap();
     let fresh = stored::reference(&tx.pending_snapshot(), binding(), &config, None).unwrap();
@@ -127,7 +127,7 @@ fn a_hub_with_only_fixed_facts_matches_fresh_through_edits() {
             tx.remove(editable.as_ref())
         });
         let next = base
-            .maintain(&tx, tx.asserted_identity_after(), &|| false)
+            .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
             .unwrap()
             .unwrap();
         let at = tx.pending_snapshot();
@@ -168,7 +168,7 @@ fn deleting_a_fact_without_denials_skips_reading_an_ordinary_source() {
     assert!(tx.remove(fact.as_ref()));
     SOURCE_READS.with(|count| count.set(0));
     let next = base
-        .maintain(&tx, tx.asserted_identity_after(), &|| false)
+        .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
         .unwrap()
         .unwrap();
     let fresh = stored::reference(&tx.pending_snapshot(), binding(), &config, None).unwrap();
@@ -232,7 +232,7 @@ fn a_hub_loses_a_data_class_seed_only_with_its_last_value() {
         });
         CLOSURE_REBUILDS.with(|count| count.set(0));
         let next = base
-            .maintain(&tx, tx.asserted_identity_after(), &|| false)
+            .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
             .unwrap()
             .unwrap();
         assert_eq!(CLOSURE_REBUILDS.with(std::cell::Cell::get), rebuilds);
@@ -303,7 +303,7 @@ fn a_value_edit_shares_the_hub_and_checks_only_its_value_group() {
         NEW_ENTRIES.with(|count| count.set(0));
         let stopped = || NEW_ENTRIES.with(std::cell::Cell::get) > 0;
         assert!(matches!(
-            base.maintain(&tx, tx.asserted_identity_after(), &stopped),
+            base.maintain(&tx, tx.asserted_identity_after(), &stopped, None),
             Err(StoreError::MaterialisationCancelled)
         ));
         assert_eq!(group_size(&base), 1);
@@ -315,7 +315,7 @@ fn a_value_edit_shares_the_hub_and_checks_only_its_value_group() {
         NEW_NODES.with(|count| count.set(0));
         DATA_KEY_ATOMS.with(|count| count.set(0));
         let candidate = base
-            .maintain(&tx, tx.asserted_identity_after(), &|| false)
+            .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
             .unwrap()
             .unwrap();
         assert_eq!(candidate.verdict(), Verdict::Inconsistent);
@@ -389,7 +389,7 @@ fn a_stable_hub_keeps_self_loop_support_until_the_loop_is_deleted() {
             tx.remove(quad.as_ref())
         });
         let next = base
-            .maintain(&tx, tx.asserted_identity_after(), &|| false)
+            .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
             .unwrap()
             .unwrap();
         assert_eq!(next.verdict(), expected);
@@ -450,7 +450,7 @@ fn a_hubs_changed_value_groups_keep_the_other_clashes() {
                 });
             }
             let next = base
-                .maintain(&tx, tx.asserted_identity_after(), &|| false)
+                .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
                 .unwrap()
                 .unwrap();
             let at = tx.pending_snapshot();

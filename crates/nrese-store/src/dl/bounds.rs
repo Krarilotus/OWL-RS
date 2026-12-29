@@ -1535,7 +1535,7 @@ pub(crate) fn prepare_with_memory(
     #[cfg(test)]
     seam::at(&store.dl().bounds, seam::Point::Read);
     let treatments = &store.config().dl.treatments;
-    let Ok(read) = source::fold_pending(tx, treatments, None, &stop) else {
+    let Ok(read) = source::fold_pending(tx, treatments, &stop) else {
         return stopped_before_upper(base, &memory_hit);
     };
     let ontology = read.ontology;
@@ -2016,7 +2016,8 @@ pub(crate) fn holds_ill_typed(
 ) -> Option<bool> {
     let memory = store.memory_stop();
     let certificate = crate::service::Certificate::of(snapshot)?;
-    let found = certificate.ill_typed(snapshot, &|| stopped() || memory.exceeded())?;
+    let stop = || stopped() || memory.exceeded();
+    let found = certificate.ill_typed(snapshot, &stop, memory.watch())?;
     Some(found.is_some())
 }
 
@@ -2028,9 +2029,9 @@ pub(crate) fn find_ill_typed_after(
 ) -> crate::service::IllTyped {
     #[cfg(test)]
     crate::service::hooks::run(&crate::service::hooks::BEFORE_ILL_TYPED_SEARCH);
-    let stop = || stopped() || memory.exceeded();
-    let base = crate::service::Certificate::of(tx.base())?.ill_typed(tx.base(), &stop)?;
-    super::query::ill_typed_after(tx, base, &stop)
+    let (stop, room) = (|| stopped() || memory.exceeded(), memory.watch());
+    let base = crate::service::Certificate::of(tx.base())?.ill_typed(tx.base(), &stop, room)?;
+    super::query::ill_typed_after(tx, base, &stop, room).ok()
 }
 
 fn anonymous_report(ontology: &ReadView) -> Option<String> {
@@ -2084,8 +2085,7 @@ fn afresh(store: &StoreService, snapshot: &Snapshot) -> Rebuilt {
     // normalisation polled on the read's deadline and the memory watch, as U1's build is
     // ([`nrese_exec::POLL_UNITS`]'s rule): stopped, nothing is recorded.
     let early = || stops(&deadline);
-    let Ok(read) = source::fold_snapshot(snapshot, &store.config().dl.treatments, None, &early)
-    else {
+    let Ok(read) = source::fold_snapshot(snapshot, &store.config().dl.treatments, &early) else {
         let stopped = GaveUp::new("the upper bound's preparation was stopped");
         return (Err(stopped.by_memory(&memory_hit)), None, None, None);
     };
@@ -2576,7 +2576,7 @@ fn diagnostic_upper(store: &StoreService, afresh: bool) -> Option<UpperVersion> 
     let kept = store.dl().bounds.kept();
     let task = store.dl_stop(None);
     let stop = || task.reached();
-    let ontology = source::fold_snapshot(&snapshot, &store.config().dl.treatments, None, &stop)
+    let ontology = source::fold_snapshot(&snapshot, &store.config().dl.treatments, &stop)
         .ok()?
         .ontology;
     let mut poll = nrese_owl::Poll::new(&stop).ok()?;

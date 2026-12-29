@@ -744,6 +744,17 @@ class FastAnswers(unittest.TestCase):
         self.assertEqual(fast_answers({**case, "semantics": "owl2-rl"}, "plain", {}), {})
         self.assertIn("count", fast_answers({**case, "semantics": "owl2-rl"}, "closure", {}))
 
+    def test_what_nrese_s_rules_reach_is_no_known_answer_for_a_system_with_rules_of_its_own(self):
+        """OWL-Horst and OWL 2 QL are names under which systems read different axioms: LUBM's students are 99,566, NRESE's
+        rules of either name reach 75,547, and a system that finds more is right. W3C's tables fix OWL 2 RL's answers."""
+        from suitekit.workloads import fast_answers
+        case = {"check": {"q.q06.rows": 75547}}
+        for semantics, known in (("owl-horst", {}), ("owl2-ql", {}), ("owl2-rl", {"q06": {"rows": 75547}})):
+            with self.subTest(semantics):
+                self.assertEqual(fast_answers({**case, "semantics": semantics}, semantics, {}), known)
+                # NRESE's own closure holds what NRESE derived: there the counts are the answer.
+                self.assertEqual(fast_answers({**case, "semantics": semantics}, "closure", {}), {"q06": {"rows": 75547}})
+
 
 class Hosts(unittest.TestCase):
     REGISTRY = {

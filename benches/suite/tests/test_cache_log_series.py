@@ -61,12 +61,13 @@ class OneRecord(unittest.TestCase):
     series do not satisfy it")."""
 
     def record(self, samples: dict) -> dict:
-        # cache-replay-cached's record as a pass file of the huge-pages family holds it: its one
-        # invocation's checks passed (cache.hits), status ok.
-        hits = [{"path": "cache.hits", "expected": ">= 1", "got": "12", "ok": True}]
+        # cache-replay-cached's record as a pass file of the huge-pages family holds it: every
+        # check the catalogue gives it passed in its one invocation, status ok.
+        case = next(c for c in cases.load() if c["name"] == "cache-replay-cached")
+        passed = [{"path": path, "expected": want, "got": want, "ok": True} for path, want in case["check"].items()]
         return {"case": "cache-replay-cached", "status": "ok", "expected_outcome": "ok", "notes": [],
-                "checks": hits, "routes": [], "samples": samples,
-                "observations": [{"identity": {"sweep": 0, "repeat": 0, "cache": "warm"}, "checks": hits,
+                "checks": passed, "routes": [], "samples": samples,
+                "observations": [{"identity": {"sweep": 0, "repeat": 0, "cache": "warm"}, "checks": passed,
                                   "samples": samples}]}
 
     def test_a_replay_split_per_query_fails_and_its_one_series_passes(self):
@@ -91,7 +92,7 @@ class OneRecord(unittest.TestCase):
     def test_an_unproven_content_check_fails(self):
         import abba
         record = self.record({"_": [245.6]})
-        record["observations"][0]["checks"] = []
+        record["observations"][0]["checks"] = [c for c in record["checks"] if c["path"] != "cache.hits"]
         self.assertEqual(abba.record_check(cases.load(), record),
                          ["cache-replay-cached: no passing result for its content check cache.hits"])
 

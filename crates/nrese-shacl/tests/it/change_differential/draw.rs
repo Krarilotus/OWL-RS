@@ -2,13 +2,16 @@ use std::fmt::Write as _;
 
 use nrese_rdf::Quad;
 
-use super::case::{Case, Evaluation, Step, quads};
-use super::gaps::EntryPoint;
-use super::observe::{Count, Deviation};
+use super::case::{Case, Step, quads};
 use crate::incremental_tests::Rng;
 
 const SAME_AS: &str = "http://www.w3.org/2002/07/owl#sameAs";
 const OBJECTS: [&str; 5] = ["\"a\"", "\"a\"@en", "\"a\"@de", "1", "\"1\"^^xsd:decimal"];
+/// A check that fails once for each value of ex:p2 at its subjects: drawn into every third
+/// case's shapes, so the batch compares focus-node failures that edits bring and take away.
+/// One statement per line, as a shrink cuts the shapes.
+const FAILING: &str = "\nex:F sh:targetSubjectsOf ex:p2 ; sh:sparql ex:Fail .
+ex:Fail sh:select '''SELECT $this ?failure WHERE { $this <http://example.com/p2> ?v BIND(true AS ?failure) }''' .\n";
 const TEMPLATES: [&str; 2] = [
     "SELECT $this ?value WHERE { $this <http://example.com/p0> ?value FILTER(isLiteral(?value)) }",
     "SELECT $this ?value ('unexpected'@en AS ?message) WHERE { $this <http://example.com/p1> ?value }",
@@ -26,18 +29,22 @@ fn seed(index: u64) -> u64 {
 /// compared with each other, and nearly every free draw has some.
 pub(super) fn case(index: u64) -> Case {
     let (draw, equality) = (index / 2, index.is_multiple_of(2));
-    if !equality {
-        let rng = &mut Rng(seed(!draw));
-        if draw.is_multiple_of(4) {
-            return nested_case(rng);
-        }
-        return drawn_case(rng, false);
-    }
-    let rng = &mut Rng(seed(draw));
+    let rng = &mut Rng(seed(if equality { draw } else { !draw }));
     if draw.is_multiple_of(4) {
-        return equality_case(rng, draw / 4);
+        return match equality {
+            true => equality_case(rng, draw / 4),
+            false => nested_case(rng),
+        };
     }
-    drawn_case(rng, true)
+    let mut case = drawn_case(rng, equality);
+    if index % 3 == 1 {
+        let shapes =
+            (case.shapes.iter_mut()).chain(case.steps.iter_mut().flat_map(|s| &mut s.shapes));
+        for shapes in shapes {
+            shapes.push_str(FAILING);
+        }
+    }
+    case
 }
 
 /// Random data, shapes and changes; `owl:sameAs` among the statements only with `equality`.
@@ -203,27 +210,6 @@ fn equality_case(rng: &mut Rng, index: u64) -> Case {
         }
     }
     case
-}
-
-/// The known gap `shapes-change-repeats-shared-result`, removed with it: a shapes change reports
-/// a new result as often as full validation reaches it, not once. Takes exactly those counts
-/// out of the `deviation` of `evaluation`'s change report, and nothing else; whether it took any.
-pub(super) fn excuse_repeats(evaluation: &Evaluation, deviation: &mut Deviation) -> bool {
-    if evaluation.entry != EntryPoint::Shapes {
-        return false;
-    }
-    let deviating = deviation.results.len();
-    for (key, &reached) in &evaluation.after.results {
-        let key = format!("{key:?}");
-        let repeated = Count {
-            expected: 1,
-            actual: reached,
-        };
-        if reached > 1 && deviation.results.get(&key) == Some(&repeated) {
-            deviation.results.remove(&key);
-        }
-    }
-    deviation.results.len() < deviating
 }
 
 fn difference(left: &[Quad], right: &[Quad]) -> Vec<Quad> {

@@ -204,8 +204,8 @@ const COURSES: &str = ":Student rdfs:subClassOf [ a owl:Restriction ; \
      :ann a :Student ; :takesCourse :c1 . :bob a :Student . :c1 a :Course .";
 
 /// U1's facts beyond L all name a Skolem constant (LUBM's case): where the query has a
-/// term or an answer variable at their ends, they give no answer, and L's answers are
-/// complete in one evaluation.
+/// term or a variable whose value it reads at their ends, they give no answer, and L's
+/// answers are complete in one evaluation.
 #[test]
 fn a_gap_of_skolem_constants_only_costs_one_evaluation_where_no_answer_can_name_them() {
     let dl = pipeline();
@@ -219,6 +219,10 @@ fn a_gap_of_skolem_constants_only_costs_one_evaluation_where_no_answer_can_name_
             "SELECT DISTINCT ?x ?y { { ?x :takesCourse ?y } UNION { ?y a :Work . ?x :takesCourse ?y } }",
             vec!["ann"],
         ),
+        (
+            "SELECT ?x ?y ?s { ?x :takesCourse ?y BIND(STR(?y) AS ?s) }",
+            vec!["ann"],
+        ),
     ] {
         let (rows, status) = query(&dl, q);
         assert_eq!(rows, want, "{q}");
@@ -229,11 +233,6 @@ fn a_gap_of_skolem_constants_only_costs_one_evaluation_where_no_answer_can_name_
     for (q, want) in [
         // An existential variable: bob takes some course.
         ("SELECT ?x { ?x :takesCourse ?y }", vec!["ann", "bob"]),
-        // A value computed from a Skolem constant is no Skolem constant.
-        (
-            "SELECT ?x ?y ?s { ?x :takesCourse ?y BIND(STR(?y) AS ?s) }",
-            vec!["ann"],
-        ),
         // A path's inner nodes: bob takes some course, a Course and a Work.
         (
             "SELECT ?x ?w { ?x :takesCourse/rdf:type ?w }",

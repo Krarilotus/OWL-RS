@@ -344,8 +344,9 @@ impl Ranges {
     }
 
     /// `id`'s value, with a stack of its own (the nesting depth is no call depth): each range
-    /// from its operands' values in order, a defined datatype from its definition's. A value
-    /// found inside no definition is kept in `evals`.
+    /// from its operands' values in order, a defined datatype from its definition's. Every
+    /// value found is kept in `evals`, so each range is worked out once; one met inside itself,
+    /// by a cyclic definition, is unknown there.
     fn compute(
         &self,
         id: RangeId,
@@ -361,8 +362,8 @@ impl Ranges {
             Definition,
         }
         let mut waiting: Vec<(RangeId, Waiting)> = Vec::new();
-        // The datatypes whose definitions are being evaluated.
-        let mut definitions: Vec<Term> = Vec::new();
+        // The value of a range while it waits for another: what it has met inside itself.
+        let within = || Some(Eval::unknown("a cyclic datatype definition".into()));
         let mut next = id;
         'compute: loop {
             poll.tick(1)?;
@@ -372,11 +373,8 @@ impl Ranges {
                 let found = match self.get(next).clone() {
                     DataRange::Literal => Some(Eval::every_value()),
                     DataRange::Datatype(t) => match self.definitions.get(&t) {
-                        Some(_) if definitions.contains(&t) => {
-                            Some(Eval::unknown("a cyclic datatype definition".into()))
-                        }
                         Some(&def) => {
-                            definitions.push(t);
+                            evals[next.0 as usize] = within();
                             waiting.push((next, Waiting::Definition));
                             next = def;
                             continue 'compute;
@@ -389,15 +387,18 @@ impl Ranges {
                     },
                     DataRange::And(xs) => {
                         let all = Eval::every_value();
+                        evals[next.0 as usize] = within();
                         waiting.push((next, Waiting::And(all, xs.into_iter())));
                         None
                     }
                     DataRange::Or(xs) => {
                         let none = Eval::exact(ValueSet::empty());
+                        evals[next.0 as usize] = within();
                         waiting.push((next, Waiting::Or(none, xs.into_iter())));
                         None
                     }
                     DataRange::Not(x) => {
+                        evals[next.0 as usize] = within();
                         waiting.push((next, Waiting::Not));
                         next = x;
                         continue 'compute;
@@ -430,9 +431,7 @@ impl Ranges {
                     }
                     DataRange::Restriction(t, facets) => Some(self.restriction(t, &facets)),
                 };
-                if let Some(eval) = &found
-                    && definitions.is_empty()
-                {
+                if let Some(eval) = &found {
                     evals[next.0 as usize] = Some(eval.clone());
                 }
                 found
@@ -469,14 +468,9 @@ impl Ranges {
                 let eval = match waits {
                     Waiting::And(e, _) | Waiting::Or(e, _) => e,
                     Waiting::Not => found.take().expect("the operand's value").not(),
-                    Waiting::Definition => {
-                        definitions.pop();
-                        found.take().expect("the definition's value")
-                    }
+                    Waiting::Definition => found.take().expect("the definition's value"),
                 };
-                if definitions.is_empty() {
-                    evals[id.0 as usize] = Some(eval.clone());
-                }
+                evals[id.0 as usize] = Some(eval.clone());
                 found = Some(eval);
             }
         }

@@ -88,8 +88,8 @@ fn install_shape(pipeline: &MutationPipeline, shape: &str) {
     .expect("install shapes on conforming data");
 }
 
-/// Enforcing with refusal still admits a shapes edit that removes the last shape
-/// and marks the publication as unchecked.
+/// Enforcing with refusal still admits a shapes edit that removes the last shape where it
+/// has no target, so it checked nothing, and marks the publication as unchecked.
 #[test]
 fn shacl_receipt_removing_the_last_shape_is_admitted_under_refuse() {
     use nrese_store::{ReceiptKind, ShaclCause, UndecidedPolicy, WriteEffect};
@@ -821,6 +821,48 @@ fn a_pattern_past_the_stores_limit_is_refused_in_updates_and_shapes() {
             assert_eq!(named, !accepted, "{write}: {told}");
         }
     }
+}
+
+/// Spec: a store that holds a shape with a pattern past its limit refuses every write, and the refusal and what
+/// the store says of its shapes tell how to get out: which shape it is, also where it has no IRI, and which
+/// setting can be raised.
+#[test]
+fn a_stored_pattern_past_the_limit_is_told_with_its_shape_and_the_setting() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let config = |text: usize| StoreConfig {
+        shacl_gate: ShaclGate::Enforce(GateSeverity::Violation),
+        pattern_limits: PatternLimits {
+            text,
+            ..PatternLimits::DEFAULT
+        },
+        ..StoreConfig::on_disk(dir.path())
+    };
+    let before = pipeline_with(config(2));
+    let shapes = format!(
+        "INSERT DATA {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{
+            ex:S sh:targetNode ex:a ; sh:property [ sh:path ex:code ; sh:pattern \"ab\" ] }} }}"
+    );
+    update(&before, &shapes).expect("within the limit");
+    drop(before);
+    let after = pipeline_with(config(1));
+    let refused =
+        update(&after, "INSERT DATA { ex:x ex:y ex:z }").expect_err("the shapes don't compile");
+    let gate = after.store().shacl_gate_state();
+    let told = [
+        format!("{refused:?}"),
+        gate.not_counted.expect("the shapes don't compile"),
+    ];
+    for told in told {
+        for part in [
+            "(budgets.pattern_text, which the server's operator can raise)",
+            "(sh:path <http://example.com/code>, in shape <http://example.com/S>)",
+        ] {
+            assert!(told.contains(part), "{part}: {told}");
+        }
+    }
+    drop(after);
+    let raised = pipeline_with(config(2));
+    update(&raised, "INSERT DATA { ex:x ex:y ex:z }").expect("within the limit");
 }
 
 /// Spec (`budgets.pattern_work`): a shape whose pattern has very many large classes is refused by the

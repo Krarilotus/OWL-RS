@@ -567,6 +567,30 @@ fn push_range(ranges: &mut Vec<(u32, u32, u32)>, lo: u32, hi: u32, symbol: u32) 
     }
 }
 
+/// A part of an expression whose automaton is being built.
+struct Part<'a> {
+    ast: &'a Ast,
+    start: u32,
+    end: u32,
+    /// Where its next operand is joined on, and how many are.
+    at: u32,
+    built: usize,
+}
+
+impl<'a> Part<'a> {
+    /// The operand to build next: a repeated one once for each time.
+    fn operand(&self) -> Option<&'a Ast> {
+        match self.ast {
+            Ast::Class(_) => None,
+            Ast::Concat(parts) | Ast::Alt(parts) => parts.get(self.built),
+            Ast::Repeat(inner, min, max) => {
+                let more = max.map_or(self.built <= *min as usize, |max| self.built < max as usize);
+                more.then_some(&**inner)
+            }
+        }
+    }
+}
+
 /// Thompson's automaton: ε-moves and moves on a class of characters.
 #[derive(Default)]
 struct Nfa {
@@ -589,62 +613,73 @@ impl Nfa {
         Ok((self.eps.len() - 1) as u32)
     }
 
+    /// The automaton of `ast`. The parts around the one being built are in a list.
     fn build(&mut self, ast: &Ast) -> Result<(u32, u32), PatternError> {
+        let mut outer: Vec<Part> = Vec::new();
+        let mut part = self.part(ast)?;
+        loop {
+            if let Some(operand) = part.operand() {
+                let inner = self.part(operand)?;
+                outer.push(std::mem::replace(&mut part, inner));
+                continue;
+            }
+            match part.ast {
+                Ast::Class(set) => {
+                    let len = self.class_ids.len() as u32;
+                    let class = *self.class_ids.entry(set.clone()).or_insert_with(|| {
+                        self.classes.push(set.clone());
+                        len
+                    });
+                    self.moves[part.start as usize].push((class, part.end));
+                }
+                Ast::Concat(_) | Ast::Repeat(_, _, Some(_)) => {
+                    self.eps[part.at as usize].push(part.end);
+                }
+                Ast::Alt(_) | Ast::Repeat(_, _, None) => {}
+            }
+            let (s, e) = (part.start, part.end);
+            let Some(around) = outer.pop() else {
+                return Ok((s, e));
+            };
+            part = around;
+            self.join(&mut part, s, e);
+        }
+    }
+
+    fn part<'a>(&mut self, ast: &'a Ast) -> Result<Part<'a>, PatternError> {
         let start = self.state()?;
         let end = self.state()?;
-        match ast {
-            Ast::Class(set) => {
-                let len = self.class_ids.len() as u32;
-                let class = *self.class_ids.entry(set.clone()).or_insert_with(|| {
-                    self.classes.push(set.clone());
-                    len
-                });
-                self.moves[start as usize].push((class, end));
+        Ok(Part {
+            ast,
+            start,
+            end,
+            at: start,
+            built: 0,
+        })
+    }
+
+    /// Joins an operand's automaton, from `s` to `e`, to `part`'s.
+    fn join(&mut self, part: &mut Part, s: u32, e: u32) {
+        let (at, end) = (part.at as usize, part.end);
+        match part.ast {
+            Ast::Class(_) => {}
+            Ast::Concat(_) => self.eps[at].push(s),
+            Ast::Alt(_) => {
+                self.eps[part.start as usize].push(s);
+                self.eps[e as usize].push(end);
             }
-            Ast::Concat(parts) => {
-                let mut at = start;
-                for part in parts {
-                    let (s, e) = self.build(part)?;
-                    self.eps[at as usize].push(s);
-                    at = e;
-                }
-                self.eps[at as usize].push(end);
-            }
-            Ast::Alt(branches) => {
-                for branch in branches {
-                    let (s, e) = self.build(branch)?;
-                    self.eps[start as usize].push(s);
-                    self.eps[e as usize].push(end);
-                }
-            }
-            Ast::Repeat(inner, min, max) => {
-                let mut at = start;
-                for _ in 0..*min {
-                    let (s, e) = self.build(inner)?;
-                    self.eps[at as usize].push(s);
-                    at = e;
-                }
-                match max {
-                    None => {
-                        let (s, e) = self.build(inner)?;
-                        self.eps[at as usize].push(s);
-                        self.eps[e as usize].push(s);
-                        self.eps[e as usize].push(end);
-                        self.eps[at as usize].push(end);
+            Ast::Repeat(_, min, max) => {
+                self.eps[at].push(s);
+                if part.built >= *min as usize {
+                    if max.is_none() {
+                        self.eps[e as usize].extend([s, end]);
                     }
-                    Some(max) => {
-                        for _ in *min..*max {
-                            let (s, e) = self.build(inner)?;
-                            self.eps[at as usize].push(s);
-                            self.eps[at as usize].push(end);
-                            at = e;
-                        }
-                        self.eps[at as usize].push(end);
-                    }
+                    self.eps[at].push(end);
                 }
             }
         }
-        Ok((start, end))
+        part.at = e;
+        part.built += 1;
     }
 
     fn closure(&self, seeds: &[u32]) -> Vec<u32> {
