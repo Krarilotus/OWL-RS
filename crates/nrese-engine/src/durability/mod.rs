@@ -171,7 +171,7 @@ pub struct DurabilityConfig {
     pub forget_on_cut: Option<&'static str>,
 }
 
-/// Present while a point-in-time restore is placing and cutting a copy of a store.
+/// Present while a restore an operator started is placing (and cutting) a copy of a store.
 pub const RESTORE_PENDING: &str = "restore.pending";
 
 /// The last change of the store in `dir`, read from its files, the store not opened (no lock,
@@ -198,7 +198,7 @@ pub fn last_commit(dir: &Path) -> EngineResult<Option<(u64, Option<u64>)>> {
     Ok(newest.max_by_key(|c| (c.0, c.1.is_some())))
 }
 
-/// Refuses a directory marked as an unfinished point-in-time restore.
+/// Refuses a directory marked as an unfinished restore.
 pub fn check_unfinished_restore(root: &Path) -> EngineResult<()> {
     if root.join(RESTORE_PENDING).try_exists()? {
         return Err(EngineError::UnfinishedRestore);

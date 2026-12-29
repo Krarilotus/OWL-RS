@@ -29,6 +29,7 @@ mod fast;
 mod federation;
 mod geo;
 mod geo_formats;
+mod known_rows;
 mod late;
 mod lateral;
 mod numeric;
@@ -1610,11 +1611,22 @@ fn bound_variables(pattern: &GraphPattern, out: &mut Vec<Variable>) {
     });
 }
 
-/// No rows, with a column for each of `vars` but `private`.
+/// No rows, with a column for each of `vars` but `private`. Past 32 names they are looked up in a set:
+/// hashing fewer costs more than looking through them.
 fn none_over(vars: impl IntoIterator<Item = Variable>, private: &[Variable]) -> Solutions {
-    let mut out: Vec<Variable> = Vec::new();
+    let (mut out, mut seen) = (Vec::<Variable>::new(), HashSet::new());
     for v in vars {
-        if !out.contains(&v) && !private.contains(&v) {
+        let many = out.len() >= 32;
+        if many && seen.is_empty() {
+            seen.extend(out.iter().cloned());
+        }
+        let known = if many {
+            seen.contains(&v)
+        } else {
+            out.contains(&v)
+        };
+        if !known && !private.contains(&v) {
+            seen.extend(many.then(|| v.clone()));
             out.push(v);
         }
     }
@@ -6361,8 +6373,9 @@ impl<'a> Context<'a> {
     /// lacks.
     fn union(&self, left: Solutions, right: Solutions) -> NativeResult<Solutions> {
         let mut vars = left.vars.clone();
-        for v in &right.vars {
-            if !vars.contains(v) {
+        // Where both sides carry the same rows, a variable stands in one place in both.
+        for (i, v) in right.vars.iter().enumerate() {
+            if left.vars.get(i) != Some(v) && !vars.contains(v) {
                 vars.push(v.clone());
             }
         }
@@ -6373,17 +6386,18 @@ impl<'a> Context<'a> {
             let table = if vars.is_empty() {
                 IdTable::from_rows(0, std::iter::repeat_n(&[][..], rows))
             } else {
-                let column = |v: &Variable| {
+                let column = |(i, v): (usize, &Variable)| {
                     let mut column = Vec::with_capacity(rows);
                     for side in [&left, &right] {
-                        match side.column(v) {
+                        let there = (side.vars.get(i) == Some(v)).then_some(i);
+                        match there.or_else(|| side.column(v)) {
                             Some(c) => column.extend_from_slice(side.table.column(c)),
                             None => column.resize(column.len() + side.table.len(), UNDEF),
                         }
                     }
                     column
                 };
-                IdTable::from_columns(vars.iter().map(column).collect())
+                IdTable::from_columns(vars.iter().enumerate().map(column).collect())
             };
             Solutions {
                 vars,

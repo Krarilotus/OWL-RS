@@ -28,13 +28,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use nrese_engine::{BulkLoad, BulkMode, Engine, ReadModel, memory};
 use nrese_rdf::{BlankNode, GraphName, NamedOrBlankNode, Quad, Term};
-use nrese_rdf_io::{RdfFormat, RdfParseError, RdfParser};
+use nrese_rdf_io::{RdfFormat, RdfParseError, RdfParser, RdfSyntaxError};
 use rayon::prelude::*;
 
 use crate::error::{StoreError, StoreResult};
 use crate::graph_store::GraphTarget;
 use crate::quarantine::{
-    Collector, FileVersion, InvalidStatements, LoadFile, Quarantine, QuarantinedStatement,
+    Aside, Collector, FileVersion, InvalidStatements, LoadFile, Quarantine, QuarantinedStatement,
 };
 use crate::rdf_io::{file_base_iri, file_format};
 use crate::repairs::{Repaired, Repairs};
@@ -112,18 +112,27 @@ impl Skipping<'_, '_> {
         Self { version, ..self }
     }
 
-    /// `Ok` (quarantined) for a syntax error the parser reads on after, the error otherwise:
-    /// skipping one that ends its document would load its first part as the whole. A triple
-    /// term nested past the reader's limit is the bound's refusal, not a statement to skip.
+    /// Quarantines the statement of `error`, if it is one to skip ([`skipped`]).
     fn skip(&self, error: RdfParseError) -> StoreResult<()> {
-        match error {
-            error if error.ends_document() => Err(error.into()),
-            RdfParseError::Syntax(syntax) if syntax.term_too_deep().is_some() => {
-                Err(RdfParseError::Syntax(syntax).into())
-            }
-            RdfParseError::Syntax(syntax) => self.collector.add(self.file, self.version, &syntax),
-            error => Err(error.into()),
+        self.record(&skipped(error)?)
+    }
+
+    fn record(&self, error: &RdfSyntaxError) -> StoreResult<()> {
+        self.collector.add(self.file, self.version, error)
+    }
+}
+
+/// `Ok` for a syntax error the parser reads on after, the error otherwise: skipping one that ends
+/// its document would load its first part as the whole. A triple term nested past the reader's
+/// limit is the bound's refusal, not a statement to skip.
+fn skipped(error: RdfParseError) -> StoreResult<RdfSyntaxError> {
+    match error {
+        error if error.ends_document() => Err(error.into()),
+        RdfParseError::Syntax(syntax) if syntax.term_too_deep().is_some() => {
+            Err(RdfParseError::Syntax(syntax).into())
         }
+        RdfParseError::Syntax(syntax) => Ok(syntax),
+        error => Err(error.into()),
     }
 }
 
@@ -507,23 +516,29 @@ impl<'a> Source<'a> {
                 let file = File::open(self.path)?;
                 let version = FileVersion::of(file.metadata());
                 let skipping = skipping.map(|skipping| skipping.reading(version));
-                let quads = set(parser).for_reader(BufReader::new(file));
+                // RDF/XML's stays open until its last bad statement is recorded: no other file takes its
+                // number.
+                let mut quads = set(parser).for_reader(BufReader::new(file));
                 // Parse here, intern on the pool; one chunk, its batches in order.
                 let chunk = *next_chunk;
                 *next_chunk += 1;
                 let in_flight = &AtomicUsize::new(0);
-                rayon::scope(|scope| {
+                let aside = skipping.map(|skipping| {
+                    Aside::new(move |error: &RdfSyntaxError| skipping.record(error))
+                });
+                let aside = aside.as_ref();
+                let parsed = rayon::scope(|scope| {
                     let mut batch = Vec::with_capacity(BATCH);
                     let mut terms = TripleTerms::default();
                     let (mut parsed, mut number, mut bytes) = (0, 0, 0);
-                    for quad in quads {
-                        let quad = match (quad, &skipping) {
+                    for quad in quads.by_ref() {
+                        let quad = match (quad, aside) {
                             (Ok(quad), _) => quad,
                             // An earlier statement's refusal stops the load before this one
                             // counts.
-                            (Err(error), Some(skipping)) => {
+                            (Err(error), Some(aside)) => {
                                 terms.check(load, &batch)?;
-                                skipping.skip(error)?;
+                                aside.add(scope, skipped(error)?)?;
                                 continue;
                             }
                             (Err(error), None) => {
@@ -536,6 +551,7 @@ impl<'a> Source<'a> {
                         batch.push(quad);
                         if batch.len() == BATCH || bytes >= BATCH_BYTES {
                             terms.check(load, &batch)?;
+                            aside.map_or(Ok(()), Aside::failed)?;
                             parsed += batch.len() as u64;
                             let full = std::mem::replace(&mut batch, Vec::with_capacity(BATCH));
                             let (at, size) = (number, std::mem::take(&mut bytes));
@@ -557,7 +573,11 @@ impl<'a> Source<'a> {
                     terms.check(load, &batch)?;
                     load.add_checked_at(chunk, number, &batch);
                     Ok(parsed)
-                })
+                });
+                match aside {
+                    Some(aside) => aside.end(parsed),
+                    None => parsed,
+                }
             }
         }
         .map_err(|error: StoreError| match error {
