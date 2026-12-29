@@ -95,12 +95,17 @@ fn a_mark_of_another_spelling_deletes_no_folder() {
             std::fs::rename(root.join("other"), root.join("Made")).unwrap();
             let mark = crate::removal::mark_path(&root, "Made");
             std::fs::File::create(&mark).unwrap();
+            // `Made` held by another program: its removal waits, whichever folder is listed first.
+            let mut other = held_by_another_process(&root.join("Made"));
             let catalog = on_disk(dir.path());
             assert!(
                 catalog.get(ID).is_some(),
                 "beside a folder of the mark's own spelling, not served: {:?}",
                 catalog.unavailable(ID)
             );
+            drop((catalog, other.stdin.take()));
+            assert!(other.wait().unwrap().success(), "the other process");
+            drop(on_disk(dir.path()));
             let finished = !root.join("Made").exists() && !mark.exists();
             assert!(finished, "the removal of Made not finished");
         }
@@ -141,7 +146,7 @@ fn a_linked_repository_still_held_isnt_created_again() {
 /// makes once it holds the store's lock.
 const LOCK_CHILD: &str = "NRESE_STORE_LOCK_CHILD";
 
-/// In the child of [`a_store_another_process_holds_isnt_moved`]: holds the lock of the store it
+/// In the child of [`held_by_another_process`]: holds the lock of the store it
 /// is given, as another program with the store open would, says so by a file, and lets go when
 /// its input ends. In a test run (no variable) it does nothing.
 #[test]
@@ -157,13 +162,9 @@ fn a_store_held_elsewhere() {
     std::process::exit(0);
 }
 
-/// Spec: nothing is moved that another program is seen to have open. While
-/// another process holds a repository's store, a `DELETE` and the start after it leave its folder
-/// where it is and say why; once it lets go, the next start finishes the removal.
-#[test]
-fn a_store_another_process_holds_isnt_moved() {
-    let dir = with_a_repository();
-    let folder = dir.path().join("repositories").join(ID);
+/// Another process that holds the store in `folder` ([`a_store_held_elsewhere`]), once it does;
+/// it lets go when its input is closed.
+fn held_by_another_process(folder: &Path) -> std::process::Child {
     let signs = tempfile::tempdir().unwrap();
     let held = signs.path().join("held");
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -189,6 +190,17 @@ fn a_store_another_process_holds_isnt_moved() {
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    child
+}
+
+/// Spec: nothing is moved that another program is seen to have open. While
+/// another process holds a repository's store, a `DELETE` and the start after it leave its folder
+/// where it is and say why; once it lets go, the next start finishes the removal.
+#[test]
+fn a_store_another_process_holds_isnt_moved() {
+    let dir = with_a_repository();
+    let folder = dir.path().join("repositories").join(ID);
+    let mut child = held_by_another_process(&folder);
     let mut wrong = Vec::new();
     let settings = folder.join(crate::catalog::SETTINGS_FILE);
     for when in ["the DELETE", "the start after it"] {
