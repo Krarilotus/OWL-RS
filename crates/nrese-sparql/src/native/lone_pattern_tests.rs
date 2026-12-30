@@ -647,6 +647,39 @@ fn the_index_counts_a_pattern_once_for_a_query() {
     }
 }
 
+/// Spec: a count decides whether to look a pattern up for the values of the rows beside it. A pattern that
+/// has no name of theirs has no value to look up, so no count is asked for: in an `EXISTS` as a filter and
+/// in an expression, a `NOT EXISTS` and a `MINUS`.
+#[test]
+fn a_pattern_without_a_name_of_the_rows_is_not_counted() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut data = String::from("@prefix : <http://e/> . :a :p :b . ");
+    for i in 0..200 {
+        data.push_str(&format!(":b :q :o{i} . "));
+    }
+    let mut tx = engine.transaction();
+    for quad in RdfParser::from_format(RdfFormat::Turtle).for_reader(data.as_bytes()) {
+        tx.insert(quad.unwrap().as_ref());
+    }
+    tx.commit().unwrap();
+    for (query, counts, rows) in [
+        ("{ ?s :p :b FILTER EXISTS { :b :q ?z } }", 0, 1),
+        ("{ ?s :p :b FILTER NOT EXISTS { :b :q ?z } }", 0, 0),
+        ("(EXISTS { :b :q ?z } AS ?e) { ?s :p :b }", 0, 1),
+        ("{ ?s :p :b MINUS { :b :q ?z } }", 0, 1),
+        // A name of theirs: one row is few beside 200 statements.
+        ("{ ?s :p :b FILTER EXISTS { ?s :q ?z } }", 1, 0),
+        ("{ ?s :p :b MINUS { ?s :q ?z } }", 1, 1),
+    ] {
+        let text = format!("PREFIX : <http://e/> SELECT ?s {query}");
+        assert_eq!(
+            counted(&engine.snapshot(), &text),
+            (counts, rows),
+            "{query}: (counted, rows)"
+        );
+    }
+}
+
 /// Spec: a count kept is the index's, and a query keeps few: a pattern asked for again after many others is
 /// counted anew.
 #[test]

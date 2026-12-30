@@ -49,7 +49,7 @@ pub(super) enum Looked {
     /// The values it found a solution for.
     Found(Solutions),
     /// Nothing: the rows aren't few beside a triple's statements, so no start from them is shorter; or there is
-    /// nothing to read, with no triple or a constant nobody knows.
+    /// nothing to look for, with no triple, no name that the rows have or a constant nobody knows.
     Many,
     /// Nothing: the pattern or the rows can't be looked up so.
     Not,
@@ -664,6 +664,12 @@ impl Context<'_> {
         let all = self.snapshot.len_in(self.model);
         // An empty group binds nothing, so there is nothing to look for.
         if patterns.is_empty() || !few(all) || !sortable(rows.table.len()) {
+            return Ok(Looked::Many);
+        }
+        // Nor beside rows that have none of its names: no count is asked for that.
+        let mut named = false;
+        pattern.on_in_scope_variable(|v| named = named || rows.column(v).is_some());
+        if !named {
             return Ok(Looked::Many);
         }
         let start = std::time::Instant::now();
