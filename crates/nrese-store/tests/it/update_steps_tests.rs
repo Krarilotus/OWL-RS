@@ -104,7 +104,7 @@ fn both(
 #[test]
 fn a_where_reads_what_follows_from_the_operations_before_it() {
     let flag = "INSERT { :s :flag :yes } WHERE";
-    let cases: [(&str, &str, Vec<String>, &str); 22] = [
+    let cases: [(&str, &str, Vec<String>, &str); 25] = [
         (
             "a fact of an axiom that an earlier clause was told of",
             ":c :wrote :w",
@@ -315,6 +315,39 @@ fn a_where_reads_what_follows_from_the_operations_before_it() {
             vec![
                 "DELETE DATA { :a :wrote :w }".into(),
                 format!("{flag} {{ FILTER NOT EXISTS {{ :a a :Doc }} }}"),
+            ],
+            "RO",
+        ),
+        (
+            "in a named graph, where nothing is inferred",
+            ":wrote rdfs:domain :Doc . GRAPH :g { :a :age 3 }",
+            vec![
+                "INSERT DATA { :a :wrote :w }".into(),
+                format!("{flag} {{ GRAPH :g {{ :a a :Doc }} }}"),
+            ],
+            "",
+        ),
+        (
+            "in the default graph, under another store's name for it",
+            ":wrote rdfs:domain :Doc . GRAPH :g { :a :age 3 }",
+            vec![
+                "INSERT DATA { :a :wrote :w }".into(),
+                format!(
+                    "{flag} {{ GRAPH :g {{ :a :age 3 \
+                     GRAPH <urn:x-arq:DefaultGraph> {{ :a a :Doc }} }} }}"
+                ),
+            ],
+            "RO",
+        ),
+        (
+            "in the default graph, by a variable for that name",
+            ":wrote rdfs:domain :Doc",
+            vec![
+                "INSERT DATA { :a :wrote :w }".into(),
+                format!(
+                    "{flag} {{ VALUES ?g {{ <urn:x-arq:DefaultGraph> }} \
+                     LATERAL {{ GRAPH ?g {{ :a a :Doc }} }} }}"
+                ),
             ],
             "RO",
         ),
@@ -706,7 +739,7 @@ impl Draw {
     fn step(&mut self, n: usize, data_alone: bool) -> String {
         let (c, d, p) = (self.below(4), self.below(4), self.below(3));
         let (one, two) = (self.fact(data_alone), self.fact(data_alone));
-        match self.below(9) {
+        match self.below(11) {
             0..=2 => format!("INSERT DATA {{ {one} . {two} }}"),
             3 | 4 => format!("DELETE DATA {{ {one} . {two} }}"),
             5 => format!("INSERT {{ ?x :flag{n} :yes }} WHERE {{ ?x a :C{c} }}"),
@@ -715,6 +748,8 @@ impl Draw {
                  WHERE {{ ?x :p{p} ?y . ?y a :C{d} }}"
             ),
             7 => format!("INSERT {{ ?x :to{n} ?y }} WHERE {{ ?x :t{p} ?y }}"),
+            8 => format!("INSERT {{ ?x :in{n} ?y }} WHERE {{ GRAPH :g {{ ?x a ?y }} }}"),
+            9 => format!("INSERT {{ ?x :any{n} ?y }} WHERE {{ GRAPH ?g {{ ?x ?p ?y }} }}"),
             _ => format!(
                 "INSERT {{ ?x :to{n} ?y }} \
                  WHERE {{ ?x :p{p} ?y FILTER NOT EXISTS {{ ?y a :C{c} }} }}"
@@ -728,7 +763,7 @@ impl Draw {
 #[test]
 fn seeded_a_request_leaves_what_its_steps_leave_one_by_one() {
     let scripts = if nrese_seed::is_given() { 60 } else { 10 };
-    let (mut compared, base) = (0, nrese_seed::varied(0x51ab));
+    let (mut compared, base) = (0, nrese_seed::varied(2));
     for mode in MODES {
         for compact in [false, true] {
             for script in 1..=scripts {

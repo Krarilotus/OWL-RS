@@ -467,7 +467,8 @@ impl<'a> Node<'a> {
         }
     }
 
-    fn each_child(self, f: impl FnMut(Node<'a>)) {
+    /// Each node directly in this one given to `f`, in order, without allocating.
+    pub fn each_child(self, f: impl FnMut(Node<'a>)) {
         match self {
             Node::Pattern(pattern) => pattern.each_child(f),
             Node::Expression(expression) => expression.each_child(f),
