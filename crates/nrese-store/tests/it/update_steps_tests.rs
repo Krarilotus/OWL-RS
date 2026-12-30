@@ -104,7 +104,7 @@ fn both(
 #[test]
 fn a_where_reads_what_follows_from_the_operations_before_it() {
     let flag = "INSERT { :s :flag :yes } WHERE";
-    let cases: [(&str, &str, Vec<String>, &str); 21] = [
+    let cases: [(&str, &str, Vec<String>, &str); 22] = [
         (
             "a fact of an axiom that an earlier clause was told of",
             ":c :wrote :w",
@@ -260,6 +260,15 @@ fn a_where_reads_what_follows_from_the_operations_before_it() {
             ":a owl:sameAs :c",
             vec![
                 "INSERT DATA { :a :p :b }".into(),
+                format!("{flag} {{ :c :p :b }}"),
+            ],
+            "O",
+        ),
+        (
+            "the same among more facts than the store has equal names",
+            ":a owl:sameAs :c",
+            vec![
+                "INSERT DATA { :a :p :b . :d :r 1, 2, 3, 4, 5, 6, 7, 8, 9 }".into(),
                 format!("{flag} {{ :c :p :b }}"),
             ],
             "O",

@@ -190,14 +190,15 @@ impl Program {
             };
             before.quads_for_pattern_in(ReadModel::Materialised, &pattern)
         };
-        // The terms asked for, each once, and whether another is equal to it. Where fewer
-        // statements say so than were changed, these are read in place of asking.
+        // The terms asked for and whether another is equal to one, remembered up to a bound. Where
+        // fewer statements say so than there are changes to ask for, these are read instead.
+        const REMEMBERED: usize = 1 << 16;
+        let most = changes.size_hint().0.min(REMEMBERED / 2);
         let mut known = HashMap::new();
         let mut rest = false;
         if let Some(same_as) = self.same_as {
-            let (inserted, deleted) = tx.pending();
             let mut all = stated(None, same_as, None);
-            for quad in all.by_ref().take(inserted + deleted) {
+            for quad in all.by_ref().take(most) {
                 if quad.subject != quad.object {
                     known.extend([(quad.subject.raw(), true), (quad.object.raw(), true)]);
                 }
@@ -212,11 +213,16 @@ impl Program {
                 if !rest {
                     return known.contains_key(&term);
                 }
-                *known.entry(term).or_insert_with(|| {
-                    (stated(Some(term), same_as, None))
-                        .chain(stated(None, same_as, Some(term)))
-                        .any(|quad| quad.subject != quad.object)
-                })
+                if let Some(&equal) = known.get(&term) {
+                    return equal;
+                }
+                let equal = (stated(Some(term), same_as, None))
+                    .chain(stated(None, same_as, Some(term)))
+                    .any(|quad| quad.subject != quad.object);
+                if known.len() < REMEMBERED {
+                    known.insert(term, equal);
+                }
+                equal
             }
         });
         let around = Surroundings {
