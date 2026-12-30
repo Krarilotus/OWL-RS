@@ -760,11 +760,8 @@ fn seeded_a_matcher_answers_as_the_library() {
             }
         }
     }
-    let enough = with > 4_000
-        && missing > 1_000
-        && matched > 1_000
-        && told[0].min(told[1]) > 200
-        && told[2] > 0;
+    // Few draws are left open, some seeds' none: `a_pattern_is_shortened_once_it_is_worth_it` holds that answer.
+    let enough = with > 4_000 && missing > 1_000 && matched > 1_000 && told[0].min(told[1]) > 200;
     assert!(
         enough,
         "{with} with a fixed text, {missing} without it, {matched} match, told {told:?}"
