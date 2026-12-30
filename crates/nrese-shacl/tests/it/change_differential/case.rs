@@ -27,7 +27,7 @@ pub(super) fn ex(local: &str) -> NamedNode {
     NamedNode::new_unchecked(format!("http://example.com/{local}"))
 }
 
-pub(super) fn quads(turtle: &str) -> Vec<Quad> {
+pub(crate) fn quads(turtle: &str) -> Vec<Quad> {
     RdfParser::from_format(RdfFormat::TriG)
         .for_slice(format!("{PREFIXES}{turtle}").as_bytes())
         .map(|quad| quad.expect("case RDF"))

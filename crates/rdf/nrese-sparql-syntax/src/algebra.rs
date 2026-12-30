@@ -310,6 +310,15 @@ pub enum Function {
 }
 
 impl Function {
+    /// Whether a call can give another value when its query is evaluated again: the time, one
+    /// value for each evaluation of a query, and what draws a value or makes a blank node.
+    pub fn varies(&self) -> bool {
+        matches!(
+            self,
+            Self::Now | Self::Rand | Self::Uuid | Self::StrUuid | Self::BNode
+        )
+    }
+
     /// The keyword the function is called by; `None` for a custom function.
     pub fn keyword(&self) -> Option<&'static str> {
         Some(match self {

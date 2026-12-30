@@ -34,9 +34,7 @@ mod validate;
 pub use compile::nesting_parameters;
 pub use compile::{ShapeError, compile, compile_within};
 pub use graph::Selection;
-pub use incremental::{
-    validate_changes, validate_shapes_change, validate_shapes_change_with_outcome,
-};
+pub use incremental::{validate_changes, validate_shapes_change};
 pub use input::{
     SparqlFreeShapes, StoredRead, ValidationView, compile_change_shapes_beside,
     compile_change_shapes_within,
@@ -72,8 +70,9 @@ pub fn validate<V: ReadView + Sync>(
 ) -> Result<ValidationReport, QueryEvaluationError> {
     let purpose = validate::Purpose::Answer;
     let (raw, failures, held) = validate::validate_raw(view, shapes, data, resources, purpose)?;
+    let clean = raw.is_empty() && failures.list.is_empty();
     // The raw results are freed as they are decoded, then their charge returned.
-    let report = report::decode(view, shapes, raw, failures, resources);
+    let report = report::decode(view, shapes, raw, failures, clean, resources);
     drop(held);
     report
 }

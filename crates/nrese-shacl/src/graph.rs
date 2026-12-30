@@ -5,7 +5,9 @@
 
 use nrese_engine::{EncodedQuad, GraphSelector, QuadPattern, ReadModel, TermId};
 use nrese_rdf::{GraphName, NamedNodeRef, Term};
-use nrese_sparql::{CancellationToken, QueryDatasetSpecification, QueryOptions, ReadView};
+use nrese_sparql::{
+    CancellationToken, QueryDatasetSpecification, QueryEvaluationError, QueryOptions, ReadView,
+};
 
 /// Which statements a validation reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +123,11 @@ impl<'a, V: ReadView> GraphView<'a, V> {
     pub(crate) fn with_cancellation(mut self, cancellation: Option<&'a CancellationToken>) -> Self {
         self.cancellation = cancellation;
         self
+    }
+
+    /// Why a read of the view ended early, if one did ([`ReadView::cut_short`]).
+    pub(crate) fn cut_short(&self) -> Option<QueryEvaluationError> {
+        self.view.cut_short()
     }
 
     pub(crate) fn cancelled(&self) -> bool {
