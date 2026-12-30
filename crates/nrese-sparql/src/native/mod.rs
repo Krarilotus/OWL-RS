@@ -3991,28 +3991,21 @@ impl<'a> Context<'a> {
         // The order plans with what the filters leave of each pattern (W3b): a pattern
         // whose variables a selective filter reads counts as smaller. Ranged patterns
         // are already counted within their ranges; probing decisions keep exact counts.
-        let planned: Vec<u64> = scans
-            .iter()
-            .zip(&counts)
-            .zip(&ranged)
-            .map(|((scan, &count), ranged)| {
-                self.go_on()?;
-                if ranged.is_some() || self.as_written {
-                    return Ok(count);
-                }
-                let vars = scan.vars();
-                let factor: f64 = filters
-                    .iter()
-                    .filter(|(_, read)| !read.is_empty() && read.iter().all(|v| vars.contains(v)))
-                    .map(|(conjunct, _)| pushdown::selectivity(conjunct))
-                    .product();
-                Ok(if count == 0 {
-                    0
-                } else {
-                    ((count as f64 * factor).ceil() as u64).max(1)
-                })
-            })
-            .collect::<NativeResult<_>>()?;
+        let mut planned: Vec<u64> = Vec::with_capacity(scans.len());
+        for ((scan, &count), ranged) in scans.iter().zip(&counts).zip(&ranged) {
+            self.go_on()?;
+            if ranged.is_some() || self.as_written || count == 0 {
+                planned.push(count);
+                continue;
+            }
+            let vars = scan.vars();
+            let factor: f64 = filters
+                .iter()
+                .filter(|(_, read)| !read.is_empty() && read.iter().all(|v| vars.contains(v)))
+                .map(|(conjunct, _)| pushdown::selectivity(conjunct))
+                .product();
+            planned.push(((count as f64 * factor).ceil() as u64).max(1));
+        }
         let links = triple_joins::planned(filters);
         // What planning reads for the overlap counts is kept for the steps that read the same
         // data ([`reads`]). None under a LIMIT, whose morsels may probe where a whole pattern
@@ -4907,7 +4900,8 @@ impl<'a> Context<'a> {
         let mut index_of = |v: Variable| variable_index(vars, v);
         // Each pattern's variables, read once for the overlaps and its input.
         let own: Vec<Vec<Variable>> = scans.iter().map(ScanPattern::vars).collect();
-        let mut inputs: Vec<plan::Input> = scans
+        let mut inputs: Vec<plan::Input> = Vec::with_capacity(scans.len());
+        let each = scans
             .iter()
             .zip(counts)
             .zip(&own)
@@ -4949,8 +4943,8 @@ impl<'a> Context<'a> {
                     star,
                     overlaps: Vec::new(),
                 }
-            })
-            .collect();
+            });
+        inputs.extend(each);
         // The plain plan's cost: these inputs ordered on their counts alone, without the
         // characteristic sets (as `with_sets` first plans them). `None` if cancelled.
         let plain_cost = || {
@@ -5352,21 +5346,18 @@ impl<'a> Context<'a> {
                 }
             }
         }
-        let patterns: Option<Vec<[wcoj::Pos; 3]>> = scans
-            .iter()
-            .map(|scan| {
-                self.go_on().ok()?;
-                // Default-graph patterns only: the graph is constant.
-                Some([0, 1, 2].map(|c| match &scan.slots[c] {
-                    Slot::Const(id) => wcoj::Pos::Const(id.raw()),
-                    Slot::Var(v) => {
-                        wcoj::Pos::Var(vars.iter().position(|x| x == v).expect("collected above"))
-                    }
-                    Slot::Merged => unreachable!("only the graph position is merged"),
-                }))
-            })
-            .collect();
-        let patterns = patterns?;
+        let mut patterns = Vec::with_capacity(scans.len());
+        for scan in scans {
+            self.go_on().ok()?;
+            // Default-graph patterns only: the graph is constant.
+            patterns.push([0, 1, 2].map(|c| match &scan.slots[c] {
+                Slot::Const(id) => wcoj::Pos::Const(id.raw()),
+                Slot::Var(v) => {
+                    wcoj::Pos::Var(vars.iter().position(|x| x == v).expect("collected above"))
+                }
+                Slot::Merged => unreachable!("only the graph position is merged"),
+            }));
+        }
         wcoj::cyclic(&patterns, vars.len()).then_some((vars, patterns))
     }
 
