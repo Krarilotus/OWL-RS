@@ -31,7 +31,7 @@ Both read the configuration's `graphdb:ruleset` (`empty`, `rdfs`, `rdfsplus`, `o
 
 **Two rules for these calls:**
 - **Every change takes a `reason`** in its JSON body.
-- **Graphs are IRIs, or prefixes ending in `*`.** "Every graph" is `http:*`, `https:*` and `urn:*`; a bare `*` is refused.
+- **Graphs are IRIs, or prefixes ending in `*`.** "Every graph" is `*`: in `read` and `write` it gives every graph, the default graph and the inferred statements too, and the user then reads as an administrator does. A deny in any of the user's roles makes it every named graph but the denied ones. A role of prefixes (`http:*`, `https:*`, `urn:*`) is not every graph: it hides graphs of other schemes, and, unless the access settings say otherwise, the inferred statements.
 
 **How rights differ from GraphDB's.** Rights are per graph, not per repository: a role that may write every graph may write them in every repository of the server. A user that isn't an administrator writes only once access is enforced ([graph-level access control](../ops/config-reference.md#graph-level-access-control)); until then, its login reads.
 

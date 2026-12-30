@@ -734,6 +734,68 @@ fn a_saved_querys_check_holds_nothing_at_the_server_once_done() {
     }
 }
 
+/// Spec: a role's entry `*` is every graph. Where one of the requester's rules denies a
+/// graph, the view stays a limited one: `*` reads every named graph but the denied one, and
+/// the default graph only as the rule's `default_graph` says. `*` in `read` alone reads
+/// every graph, the inferred statements too, and writes nothing.
+#[test]
+fn every_graph_is_limited_by_a_deny_and_read_alone_writes_nothing() {
+    let mut state = enforced();
+    let mut every = rule("every", &["*"], &["*"], DefaultGraphRight::None);
+    every.deny = vec!["https://kg.example/hr".to_owned()];
+    state.apply(&admin(), Change::PutRole(every)).unwrap();
+    let denied = state.view(&roles(&["every"]), "nrese");
+    assert!(!denied.reads_everything());
+    assert!(denied.can_read(&named("https://kg.example/sales")));
+    assert!(denied.can_write(&named("urn:x:notes")));
+    assert!(!denied.can_read(&named("https://kg.example/hr")));
+    assert!(!denied.can_write(&named("https://kg.example/hr")));
+    assert!(!denied.can_read(&GraphName::DefaultGraph));
+
+    let reader = rule("reader", &["*"], &[], DefaultGraphRight::None);
+    state.apply(&admin(), Change::PutRole(reader)).unwrap();
+    let reader = state.view(&roles(&["reader"]), "nrese");
+    assert!(reader.reads_everything() && reader.sees_inferred());
+    assert!(!reader.can_write(&named("https://kg.example/sales")));
+    assert!(!reader.can_write(&GraphName::DefaultGraph));
+}
+
+/// Spec: `*` is a role's `read` and `write` entry only: a role's `deny` and a workspace's
+/// graphs refuse it, as before, and nothing of the state changes.
+#[test]
+fn a_deny_and_a_workspace_refuse_every_graph() {
+    let mut state = enforced();
+    let mut denying = rule("denying", &[], &[], DefaultGraphRight::None);
+    denying.deny = vec!["*".to_owned()];
+    let refused = state.apply(&admin(), Change::PutRole(denying.clone()));
+    assert!(
+        matches!(refused, Err(AccessError::Invalid(_))),
+        "{refused:?}"
+    );
+    let import = AccessPolicy {
+        roles: vec![denying],
+        ..AccessPolicy::default()
+    };
+    let refused = state.apply(&admin(), Change::Import(import));
+    assert!(
+        matches!(refused, Err(AccessError::Invalid(_))),
+        "{refused:?}"
+    );
+    let workspace = Change::PutWorkspace {
+        name: "project".to_owned(),
+        title: None,
+        repository: None,
+        graphs: Some(vec!["*".to_owned()]),
+    };
+    let refused = state.apply(&admin(), workspace);
+    assert!(
+        matches!(refused, Err(AccessError::Invalid(_))),
+        "{refused:?}"
+    );
+    assert_eq!(state.export(), enforced().export());
+    assert!(!state.workspaces.contains_key("project"));
+}
+
 /// A role may grant `SERVICE`; its users' views carry it, and the grant is kept.
 #[test]
 fn roles_grant_service_and_keep_it() {
