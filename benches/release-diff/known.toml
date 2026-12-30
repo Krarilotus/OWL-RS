@@ -96,3 +96,8 @@ ground = "https://www.w3.org/TR/owl2-profiles/#Reasoning_in_OWL_2_RL_and_RDF_Gra
 "owl2-dl/grid/rdf:langString/hierarchy#explain Agent all" = "sound-only, 1 rows 2a47c5b3, 2 statements"
 "owl2-dl/grid/:Undefined/hierarchy#explain Agent all" = "sound-only, 1 rows 2a47c5b3, 2 statements"
 "owl2-dl/grid/xsd:anySimpleType/hierarchy#explain Agent all" = "sound-only, 1 rows 2a47c5b3, 2 statements"
+
+[[entry]]
+says = "Under owl2-dl, a store that holds an impossible value of xsd:ENTITY, xsd:ENTITIES or xsd:NOTATION is no longer called consistent, nor a read of it complete."
+ground = "https://www.w3.org/TR/xmlschema11-2/#ENTITY"
+cases = { "owl2-dl/grid/xsd:NOTATION/stated-impossible#persons" = "sound-only, 1 rows 4fa6315f", "owl2-dl/grid/xsd:NOTATION/stated-impossible#ask-value" = "sound-only, 1 rows a314fedb", "owl2-dl/grid/xsd:NOTATION/stated-impossible#values" = "sound-only, 1 rows e7300122", "owl2-dl/grid/xsd:NOTATION/stated-impossible#consistency" = "unknown, 0 rows e3b0c442", "owl2-dl/grid/xsd:ENTITY/stated-impossible#persons" = "sound-only, 1 rows 4fa6315f", "owl2-dl/grid/xsd:ENTITY/stated-impossible#ask-value" = "sound-only, 1 rows a314fedb", "owl2-dl/grid/xsd:ENTITY/stated-impossible#values" = "sound-only, 1 rows dd056e35", "owl2-dl/grid/xsd:ENTITY/stated-impossible#consistency" = "unknown, 0 rows e3b0c442", "owl2-dl/grid/xsd:ENTITIES/stated-impossible#persons" = "sound-only, 1 rows 4fa6315f", "owl2-dl/grid/xsd:ENTITIES/stated-impossible#ask-value" = "sound-only, 1 rows a314fedb", "owl2-dl/grid/xsd:ENTITIES/stated-impossible#values" = "sound-only, 1 rows 75c8e86b", "owl2-dl/grid/xsd:ENTITIES/stated-impossible#consistency" = "unknown, 0 rows e3b0c442" }
