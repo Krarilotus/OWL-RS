@@ -423,17 +423,31 @@ arises, the same for every side:
   and gate. Each process also gets an environment pad of random size (its initial stack moves,
   on top of address randomisation). `probes/gate-power.py layout` splits each series' variance,
   per revision, into the layouts' and the rest's.
-- *A confirmation runs another layout.* A gate of one layout times round 1 on the plain build and
-  its confirmation rounds on every side's layout 2 (the timed tools and the server), which the
-  confirmation builds first: a row flagged in rounds 1 and 2 shows its loss on the plain builds
-  and again on builds whose code sits elsewhere, never on one build's placement alone (a
-  candidate's change moves its placement too). A third round reuses layout 2. A confirmation
-  round whose passes didn't verify every side's layout-2 build is refused by its report and
-  again by the verdict, before any round is combined (`release_gate.py
-  confirmation_layout_errors`); `release-gate.sh build` refuses a layout 2 whose perf lab or
-  server is byte-identical to layout 1's. With a confirmation of a few blocks, Holm
+- *Each confirmation runs a link order of its own.* A gate of one layout times round 1 on the plain build, the one that
+  ships, and each confirmation round on every side's build in one link order (the timed tools and the server), which
+  the round builds first: a row flagged in rounds 1 and 2 shows its loss on the plain builds and again on builds whose
+  code sits elsewhere, never on one build's placement alone (a candidate's change moves its placement too). The order
+  is drawn among the linker's 2^31 - 2 seeds, never one an earlier round ran. The earlier rounds' p-values are the draw's
+  seed: nobody knows it before they are in, and a job written again for the same rounds has the same. The
+  round's own report refuses passes that didn't verify every side's build in one order other than the plain build's
+  (`release_gate.py confirmation_layout_errors`). The verdict and the next round's plan compare the reports before any
+  round is combined: they refuse an order or a program of an earlier round's, and a report given twice
+  (`confirmation_round_errors`). The verdict prints the order; it doesn't draw it again. `release-gate.sh build`
+  refuses an order whose perf lab or server is byte-identical to the plain build's. With a confirmation of a few blocks, Holm
   over the whole family confirms little on its own: the rows flagged in both rounds, each
   round's interval wholly on the loss side, are what the gate's list shows.
+- *A row can move with the build.* One commit case took 2.5 to 2.7 ms in four builds of one source and 3.1 to 3.4 ms in
+  three others, at equal instructions (29 December 2026). The verdict names each round's build beside its ratio. An
+  undecided row slower on one build and faster on another, each interval wholly on its side of 1, *moves with the build*.
+  The verdict marks it *undecided* where its rounds lean to a loss together, since a real loss smaller than the swing
+  looks the same. Two rounds that agree don't settle such a row either: in that case two equal trees would differ alike
+  in two rounds running some 6 % of the time. So a confirmed loss stays one. For the rows so marked and the confirmed
+  losses no trade-off covers, the verdict prints one command for each timed part and baseline, of those a look can time:
+  the paired comparison (below) in eleven link orders at 3 %, some three hours of builds and one or more alone on the
+  host. The others are named with why. A row it clears can go to the approver of
+  [release-tradeoffs.toml](release-tradeoffs.toml) with that evidence. A gain has the same doubt: one above some 15 % is
+  published only after such a look. What none of this looks for: a loss that the plain build hides in round 1 asks for no
+  confirmation; only where another row does can rounds 2 and 3 confirm it.
 - *Builds are what they say* (`scripts/lib/gate-publish.sh`). The linker is the toolchain's own
   rust-lld (x86_64-unknown-linux-gnu's default since Rust 1.90; every side names 1.98.1),
   through `cc`, never a host's configured one (RUSTFLAGS replaces a config's, the linker

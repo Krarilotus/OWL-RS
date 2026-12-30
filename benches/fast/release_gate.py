@@ -32,8 +32,10 @@ import json
 import math
 import os
 import platform
+import random
 import re
 import secrets
+import shlex
 import statistics
 import subprocess
 import sys
@@ -1311,12 +1313,16 @@ def fmt(x) -> str:
 
 # --- the timed part ----------------------------------------------------------------------------
 
+def orders_of(verified_binaries: dict | None) -> set[str]:
+    """The link orders whose builds a round's passes verified, on any side ("1": the plain build)."""
+    return {order for by_order in (verified_binaries or {}).values() for order in by_order}
+
+
 def confirmation_layout_errors(context: dict, verified_binaries: dict) -> list[str]:
     """Why a confirmation round of a one-layout gate (context round 1 or later, layouts 1) is not
-    shown to have run every side's layout-2 build (CONFIRM_LAYOUT), decided by the builds the passes
-    verified (their recorded layout and hashes), not by when they ran. release-gate.sh refuses a
-    layout-2 build byte-identical to layout 1, so such a build is other code placement than round
-    1's. Round 1 (round 0) and a gate of several layouts, which rotates them, need nothing here."""
+    shown to have run every side's build in one link order, another than the plain build's, decided by
+    the builds the passes verified (their recorded layout and hashes), not by when they ran. Round 1
+    (round 0) and a gate of several layouts, which rotates them, need nothing here."""
     try:
         round_, layouts = int(context.get("round", 0) or 0), int(context.get("layouts", 1) or 1)
     except (TypeError, ValueError):
@@ -1324,12 +1330,12 @@ def confirmation_layout_errors(context: dict, verified_binaries: dict) -> list[s
                 f"{context.get('layouts')!r})"]
     if round_ < 1 or layouts > 1:
         return []
-    want = str(CONFIRM_LAYOUT)
-    if not verified_binaries:
-        return [f"confirmation round {round_}: no verified builds, so none shown to be layout {want}"]
-    return [f"confirmation round {round_}: {side} ran its builds of layout {', '.join(sorted(by_layout))}, "
-            f"not its layout-{want} build"
-            for side, by_layout in sorted(verified_binaries.items()) if set(by_layout) != {want}]
+    if not (orders := orders_of(verified_binaries)):
+        return [f"confirmation round {round_}: no verified builds, so none shown to be in a link order of its own"]
+    if "1" in orders:
+        return [f"confirmation round {round_}: {side} ran its plain build, not one in the round's link order"
+                for side, by_order in sorted(verified_binaries.items()) if "1" in by_order]
+    return [] if len(orders) == 1 else [f"confirmation round {round_}: its sides ran link orders {', '.join(sorted(orders))}, not one"]
 
 
 # The timed binaries a layout shuffles (release-gate.sh build, layouts 2..K), as release paths.
@@ -1341,10 +1347,10 @@ def confirmation_round_errors(parts: list[list[dict]]) -> list[str]:
     """For every confirmation report of a release gate, before any round is combined, decided from the
     builds the reports recorded, whatever harness or build script wrote them: confirmation_layout_errors();
     the same candidate and baselines as round 1, whose timed sides (the candidate, and each baseline that
-    isn't an earlier one's build) must all be present; and each side's timed binaries (PLACED_TOOLS) other
-    files than its round-1 build's. A report its own check refused, one from a harness that records no
-    builds, one that folded a side round 1 timed, or a layout 2 holding one of round 1's binaries (a build
-    script that copied it) confirms nothing. Landing rounds keep the plain build."""
+    isn't an earlier one's build) must all be present; a link order no earlier round ran; and each side's timed binaries (PLACED_TOOLS) other files than any earlier round's. A report its own check refused, one
+    from a harness that records no builds, one that folded a side round 1 timed, or a build holding one of an
+    earlier round's binaries (a build script that copied it) confirms nothing. Landing rounds keep the plain
+    build."""
     def sides_of(report: dict) -> tuple:
         return (report.get("candidate") or {}).get("revision"), report.get("baselines") or {}
 
@@ -1356,8 +1362,13 @@ def confirmation_round_errors(parts: list[list[dict]]) -> list[str]:
 
     errors = []
     for rounds in parts:
-        first = rounds[0].get("verified_binary_hashes") or {}
-        for report in rounds:
+        numbers = [(r.get("context") or {}).get("round") or 0 for r in rounds]
+        # One given twice would confirm itself, or push a later one out. A landing's one report is of its pair.
+        if len(set(numbers)) < len(numbers) or not rounds[0].get("landing") and numbers != list(range(len(numbers))):
+            errors.append(f"{(rounds[0].get('context') or {}).get('prefix') or 'a timed part'}: its reports are of rounds "
+                          f"{', '.join(map(str, numbers))}, not each one from 0 on once")
+            continue
+        for nth, report in enumerate(rounds):
             if report.get("landing"):
                 continue
             ctx = report.get("context") or {}
@@ -1384,14 +1395,19 @@ def confirmation_round_errors(parts: list[list[dict]]) -> list[str]:
                 if rev not in seen:
                     timed.append(side)
                     seen.add(rev)
+            (order,), earlier = orders_of(built), [r.get("verified_binary_hashes") or {} for r in rounds[:nth]]
+            if any(order in orders_of(hashes) for hashes in earlier):
+                errors.append(f"confirmation round {ctx['round']}: link order {order} is an earlier round's")
+                continue
             for side in timed:
-                now, before = (built.get(side) or {}).get(str(CONFIRM_LAYOUT)), (first.get(side) or {}).get("1")
-                if not now or not before:
+                now, plain = (built.get(side) or {}).get(order), (earlier[0].get(side) or {}).get("1") if earlier else None
+                if not now or not plain:
                     errors.append(f"confirmation round {ctx['round']}: {side} has no recorded "
-                                  f"{'layout-2' if not now else 'round-1'} build to compare")
+                                  f"{'build in its link order' if not now else 'round-1 build'} to compare")
                     continue
-                errors += [f"confirmation round {ctx['round']}: {side}'s {tool} is round 1's build, not one placed elsewhere"
-                           for tool in PLACED_TOOLS if tool in before and now.get(tool) in (None, before[tool])]
+                before = [tools for hashes in earlier for tools in (hashes.get(side) or {}).values()]
+                errors += [f"confirmation round {ctx['round']}: {side}'s {tool} is an earlier round's build, not one placed elsewhere"
+                           for tool in PLACED_TOOLS if tool in plain and now.get(tool) in (None, *(b.get(tool) for b in before))]
     return errors
 
 
@@ -1457,7 +1473,7 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
     at the candidate's commit. `floor`: the host's A-A' noise floor (read_floor()).
     `baseline_candidate`: an A-A' control's candidate is a baseline, with its own optimizer route.
     `confirm_layout`: a release gate's round (release-gate.sh report), whose confirmation rounds must
-    have run the layout-2 builds (confirmation_layout_errors()); a landing timing's (mode C) and an
+    have run builds in a link order of their own (confirmation_layout_errors()); a landing timing's (mode C) and an
     A-B-B-A's rounds run the plain build in every round, and don't ask it. `releases`: the release each baseline is
     (stated_releases()); one that only tells (cases.only_tell()) is timed, tested and shown as the others, and blocks nothing.
     `chosen_rows`: the family leaves out rows of its cases by choice (an A-B-B-A's `dimensions`)."""
@@ -3625,6 +3641,21 @@ def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_ro
 LAYOUT_MIN = 10  # one shuffled link order's build on both trees (9.7 min recorded, 21 Dec 2026)
 
 
+def no_look(name: str, by_name: dict[str, dict], policy: "Policy", reference: str, control: bool = True) -> str | None:
+    """Why a paired look can't time a case against REFERENCE; None where it can."""
+    case = by_name.get(name)
+    if case is None:
+        return f"no case {name} in the harness's benches/cases/: it goes there first, reviewed"
+    if case.get("tool", "").startswith("endpoint-"):
+        return f"{name} times the server, which prints no settings and no precision"
+    if str(case.get("queries", "")).startswith("@watdiv"):
+        return f"{name} reads WatDiv's query sets, a second git input, and the fleet takes one: another control"
+    if control and case.get("outcome", "ok") != "ok":
+        return f"{name} declares the outcome {case['outcome']}: checked, not timed"
+    why = declared_absent([case], policy, {"base": reference}).get((name, "base"))
+    return f"{name}: {why}" if why else None
+
+
 def paired_plan(declared: dict, catalog: list[dict]) -> dict:
     """The declaration with each control's required rows filled in, or paired.Refused with why it can't be timed."""
     by_name = {c["name"]: c for c in catalog}
@@ -3633,20 +3664,10 @@ def paired_plan(declared: dict, catalog: list[dict]) -> dict:
         raise paired.Refused("no control: a failing input's time has no baseline, so only a correct control can clear a fix")
     if twice := [n for n, k in Counter([*names, *declared["failing"]]).items() if k > 1]:
         raise paired.Refused(f"named twice: {', '.join(twice)}")
-    absent = declared_absent([by_name[n] for n in [*names, *declared["failing"]] if n in by_name], load_policy((ROOT / POLICY_FILE).read_text(encoding="utf-8")),
-                             {"base": declared["reference"]})
+    policy = load_policy((ROOT / POLICY_FILE).read_text(encoding="utf-8"))
     for name in [*names, *declared["failing"]]:
-        case = by_name.get(name)
-        if case is None:
-            raise paired.Refused(f"no case {name} in the harness's benches/cases/: it goes there first, reviewed")
-        if case.get("tool", "").startswith("endpoint-"):
-            raise paired.Refused(f"{name} times the server, which prints no settings and no precision")
-        if str(case.get("queries", "")).startswith("@watdiv"):
-            raise paired.Refused(f"{name} reads WatDiv's query sets, a second git input, and the fleet takes one: another control")
-        if name in names and case.get("outcome", "ok") != "ok":
-            raise paired.Refused(f"{name} declares the outcome {case['outcome']}: checked, not timed")
-        if why := absent.get((name, "base")):
-            raise paired.Refused(f"{name}: {why}")
+        if why := no_look(name, by_name, policy, declared["reference"], control=name in names):
+            raise paired.Refused(why)
     controls = []
     for control in declared["controls"]:
         case = by_name[control["case"]]
@@ -3925,6 +3946,71 @@ def dimension_in(report: dict, side: str, case: str, dimension: str) -> dict | N
     return x if isinstance(x, dict) else None
 
 
+def build_said(report: dict) -> str:
+    """The build a round timed, in words."""
+    orders = sorted(orders_of(report.get("verified_binary_hashes")), key=int)
+    return {"": "a build not recorded", "1": "the plain build"}.get(said := ", ".join(orders), f"link order {said}")
+
+
+def by_build(parts: list, side: str, case: str, dimension: str) -> list[tuple[str, dict]]:
+    """The row in each round that gave it an interval, with the build the round timed."""
+    return [(build_said(report), r) for rounds in parts for report in rounds
+            if (r := dimension_in(report, side, case, dimension)) is not None and r.get("ci")]
+
+
+def ratios_said(readings: list[tuple[str, dict]]) -> str:
+    return "; ".join(f"{build} x{r['ratio']:.3f} [{r['ci'][0]:.3f}, {r['ci'][1]:.3f}]" for build, r in readings)
+
+
+def moves(readings: list[tuple[str, dict]]) -> float | None:
+    """Of a row whose intervals lie wholly on both sides of 1, in rounds on different builds: the mean log ratio of its
+    rounds, above 0 where they lean to a loss together. None: it doesn't move with the build."""
+    if len({build for build, _ in readings}) < 2:
+        return None
+    ends = [(1 / r["ci"][1], 1 / r["ci"][0]) if r["higher_is_better"] else r["ci"] for _, r in readings]
+    if not (any(low > 1 for low, _ in ends) and any(high < 1 for _, high in ends)):
+        return None
+    return statistics.fmean(math.log(r["ratio"]) * (-1 if r["higher_is_better"] else 1) for _, r in readings)
+
+
+LOOK = {"--orders": "11", "--within": "3"}  # a look at listed rows: declared here, before anybody has seen one of its times
+
+
+def look_lines(parts: list, listed: list[str], policy: Policy) -> list[str]:
+    """One command a host and baseline for the paired look (`paired`) at the LISTED rows: more link orders than the
+    gate's rounds have, and a bound. A row no look can time is named with why, and the others go without it."""
+    if not listed:
+        return []
+    lines, by_name = [], {c["name"]: c for c in cases_registry.load()}
+    family = functools.cache(lambda case: [h.split("|", 2)[2] for h in family_of(list(by_name.values()), [case], {"base": ""})])
+    for rounds in parts:
+        first, mine = rounds[0], [h for h in listed if h in (rounds[0].get("family") or [])]
+        for side in dict.fromkeys(h.split("|", 1)[0] for h in mine):
+            rows, out = [], []
+            for case, d in (h.split("|", 2)[1:] for h in mine if h.split("|", 1)[0] == side):
+                if not (why := no_look(case, by_name, policy, first["baselines"][side])):
+                    try:
+                        paired.required(by_name[case], family(case), [d])
+                    except paired.Refused as refused:
+                        why = str(refused)
+                if why or len(rows) == paired.MAX_ROWS:
+                    out.append(f"{case}: {d} ({why or f'a look takes {paired.MAX_ROWS} rows'})")
+                else:
+                    rows.append((case, d))
+            lines += [f"- no such look at: {row}" for row in out]
+            if not rows:
+                continue
+            args = ["python", "benches/fast/release_gate.py", "paired", first["candidate"]["revision"], "--base", first["baselines"][side],
+                    "--harness", first["harness"], "--host", (first.get("context") or {}).get("host", "")]
+            for case in dict.fromkeys(case for case, _ in rows):
+                took = max((first.get("case_seconds") or {}).get(case, {}).values(), default=60)  # as this gate's passes of it
+                args += ["--control", case, "--skips", f"{case}=nothing: a row the gate listed, no failing input",
+                         "--seconds", f"{case}={max(took, 0.1):.1f}"]
+            args += [a for case, d in rows for a in ("--row", f"{case}={d}")] + [a for option in LOOK.items() for a in option]
+            lines.append(f"- the listed rows against {side} in more link orders, with a bound: `{shlex.join(args)}`")
+    return lines
+
+
 def latest(parts: list, side: str, case: str, dimension: str) -> dict | None:
     """The row's record in the last round that has it."""
     found = [r for rounds in parts for report in rounds if (r := dimension_in(report, side, case, dimension)) is not None]
@@ -3932,11 +4018,16 @@ def latest(parts: list, side: str, case: str, dimension: str) -> dict | None:
 
 
 CONFIRM_BLOCKS = (2, 30)  # blocks of a confirmation round: its cases' calibrated blocks, within these
-# A gate of one layout (GATE_LAYOUTS = 1) times round 1 on the plain build and its confirmation rounds on
-# every side's layout-2 build (release-gate.sh layout_flags: the timed tools linked in another order), so a
-# row is flagged twice only when its loss shows on both, never on one build's code placement alone
-# (benches/PROTOCOL.md §5).
-CONFIRM_LAYOUT = 2
+# A gate of one layout (GATE_LAYOUTS = 1) times round 1 on the plain build, and each confirmation round on every
+# side's build in one link order drawn for that round (release-gate.sh layout_flags): a row is flagged twice only
+# when its loss shows on both, never on one build's code placement alone (benches/PROTOCOL.md §5).
+
+
+def fresh_order(rounds: list[dict]) -> int:
+    """The link order of the round after ROUNDS, drawn from those no round of theirs ran. Their p-values are the
+    draw's seed: nobody knows it before they are in, and a job written once more for the same rounds has the same."""
+    seed = random.Random(json.dumps([r.get("pvalues") for r in rounds], sort_keys=True))
+    return paired.draw_orders(1, [int(o) for r in rounds for o in orders_of(r.get("verified_binary_hashes"))], seed.randrange)[0]
 
 
 def landing_screen_cases(report: dict) -> list[str]:
@@ -4020,13 +4111,17 @@ def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) 
                      for side in timed_sides))
     gate_ = ["bash", "scripts/release-gate.sh"]
     layouts = int(ctx.get("layouts", 1) or 1)
-    # One layout in round 1: this round builds each timed revision's layout 2 there (layout 1 is there from
-    # round 1, so only layout 2 is built) and times every block on it. Several layouts: they keep rotating.
+    # One layout in round 1: this round draws a link order, builds each timed revision in it there (the plain build is
+    # there from round 1) and times every block on it. Several layouts: they keep rotating.
     timed_revs = list(dict.fromkeys(revs.values()))
     rev = checkout_rev(checkout, revs["cand"], harness)
-    builds =([["bash", "-c", f'GATE_LAYOUTS={CONFIRM_LAYOUT} bash scripts/release-gate.sh build "$1"',
-                f"build-layout-{CONFIRM_LAYOUT}", rev] for rev in timed_revs] if layouts == 1 else [])
-    layout_of = (lambda b: CONFIRM_LAYOUT) if layouts == 1 else (lambda b: block_layout(b, layouts))
+    if layouts == 1 and "\nCONFIRM_LAYOUT = " in (git_line(checkout, "show", f"{harness}:benches/fast/release_gate.py") or ""):
+        raise SystemExit(f"{prefix}: its harness {harness[:12]} takes a confirmation in link order 2 alone: write the job with "
+                         "that harness's own release_gate.py")
+    order = fresh_order(rounds) if layouts == 1 else None
+    builds = ([["bash", "-c", f'GATE_ORDERS={order} bash scripts/release-gate.sh build "$1"',
+                f"build-order-{order}", rev] for rev in timed_revs] if order else [])
+    layout_of = (lambda b: order) if order else (lambda b: block_layout(b, layouts))
     env = {"GATE_NAME": ctx.get("gate_name") or f"gate-v2-{revs['cand'][:8]}", "GATE_HOST": ctx.get("host", ""),
            "GATE_ROUND": str(k), "GATE_PREFIX": prefix, "GATE_MIN_BLOCKS": str(n), "NRESE_QUIET_SLOT": "0",
            "GATE_PLAN": f"plan-confirm{k}.json", "GATE_MAX_GB": str(ctx.get("max_gb", 24)),
@@ -4119,7 +4214,7 @@ def second_base(timed: list[dict], policy: Policy) -> list[dict]:
                                         else accepted(policy.tradeoffs, names, side, case, d, r, report["comparisons"]))
                     seen = rows.setdefault((case, d), {"case": case, "what": what.get(case, ""), "dimension": d, "series": in_words(d),
                                                        "unit": r["unit"], "rounds": [], "covers": []})
-                    seen["rounds"].append({"round": k, "slower": slower, "base": r["base"], "new": r["new"],
+                    seen["rounds"].append({"round": k, "build": build_said(report), "slower": slower, "base": r["base"], "new": r["new"],
                                            "ratio": None if emerged else r["ratio"], "interval": None if emerged else ci})
                     seen["covers"] += [cover] if slower else []
         listed = [r for r in rows.values() if r["covers"]]
@@ -4141,7 +4236,7 @@ def second_base(timed: list[dict], policy: Policy) -> list[dict]:
 def slower_lines(found: dict) -> list[str]:
     """A second base's list (second_base()) as the verdict prints it."""
     def ratio(x: dict) -> str:
-        return (f"{fmt(x['base'])} -> {fmt(x['new'])}" + (f", x{x['ratio']:.3f} [{x['interval'][0]:.3f}, {x['interval'][1]:.3f}]"
+        return (f"{x['build']}: {fmt(x['base'])} -> {fmt(x['new'])}" + (f", x{x['ratio']:.3f} [{x['interval'][0]:.3f}, {x['interval'][1]:.3f}]"
                 if x["ratio"] is not None else ", from below the counter's step") + ("" if x["slower"] else " (not shown)"))
     lines = [f"## Slower than {found['release']}", ""]
     for r in found["rows"]:
@@ -4230,7 +4325,7 @@ def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLI
     errors = [e for rounds in parts for r in rounds for e in r["errors"]] + role_errors(timed)
     other = [b for rounds in parts for r in rounds for b in r.get("other_blocking", [])]
     diagnostic = any(r["diagnostic"] for rounds in parts for r in rounds)
-    blocking_losses = []
+    blocking_losses, listed = [], []
     for h in d["losses"]:
         side, case, dim = h.split("|")
         ps = d["rounds"].get(h, [])
@@ -4244,13 +4339,23 @@ def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLI
                  if (r := dimension_in(report, side, case, dim)) is not None and r.get("status") == "loss shown"]
         covers = [accepted(policy.tradeoffs, names[side], side, case, dim, r, report.get("comparisons", {})) for r, report in shown]
         accepted_ = covers[0] if covers and all(covers) else None
-        text = f"{case} against {side}: {dim}: p per round {ps}, combined {d['combined'][h]:.3g}"
+        text = (f"{case} against {side}: {dim}: p per round {ps}, combined {d['combined'][h]:.3g}: "
+                + ratios_said(by_build(parts, side, case, dim)))
         if accepted_:
             lines.append(f"- accepted trade-off: {text} (at most {accepted_['max_ratio']}, approved "
                          f"{accepted_['approved']} by {accepted_['by']}, {accepted_['source']})")
         else:
             blocking_losses.append(text + known_note(policy, names[side], case, dim, shown[-1][0] if shown else None))
+            listed.append(h)
     lines += [f"- **confirmed loss**: {t}" for t in blocking_losses]
+    # Slower on one build and faster on another: no confirmed loss, and no row shown to be none.
+    for h in d["undecided"]:
+        readings = by_build(parts, *h.split("|", 2))
+        if (lean := moves(readings)) is not None:
+            side, case, dim = h.split("|", 2)
+            lines.append(f"- {'**undecided**, ' if lean > 0 else ''}moves with the build: {case} against {side}: {dim}: {ratios_said(readings)}")
+            listed += [h] if lean > 0 else []
+    lines += look_lines(parts, listed, policy)
     # A cost appearing from below the counter's step, in any round: no statistics to wait for.
     blocking_emerged = []
     for e in (e for rounds in parts for r in rounds for e in r.get("emerged", [])):
