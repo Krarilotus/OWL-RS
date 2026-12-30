@@ -591,7 +591,8 @@ fn an_unchanged_ontology_adds_nothing_at_a_later_start() {
 }
 
 /// Spec (the same): Turtle and N3 number a list's nodes otherwise, so a file that two links give as
-/// the one and the other has nodes of its own in each: none has two first members.
+/// the one and the other has nodes of its own in each: no list's cell of one is a member in the
+/// other.
 #[cfg(unix)]
 #[test]
 fn an_ontology_read_in_another_format_joins_no_nodes() {

@@ -1437,24 +1437,26 @@ fn a_given_key_names_unlabelled_nodes_the_same_way_for_good() {
 /// Spec (`RdfParser::with_unnamed_key`, `with_preload_names`): the names stay "in every version",
 /// with several nodes too. Stores hold these numbers for their ontology file: counted otherwise, an
 /// unchanged file would put the statements of two nodes on one. Here a list's first cell, the node in
-/// it, its second cell and a node after the list, whose number shows that nothing else is counted.
+/// it, a node inside that one, the second cell and a node after the list, whose number shows that
+/// nothing else is counted.
 #[test]
 fn a_document_s_unlabelled_nodes_keep_their_numbers_for_good() {
     let turtle =
-        "<http://e/s> <http://e/l> ( [ <http://e/p> 1 ] <http://e/m> ) ; <http://e/q> [] .";
+        "<http://e/s> <http://e/l> ( [ <http://e/p> [] ] <http://e/m> ) ; <http://e/q> [] .";
     let xml = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="http://e/">
         <rdf:Description rdf:about="http://e/s">
           <e:l rdf:parseType="Collection">
-            <rdf:Description><e:p>1</e:p></rdf:Description><rdf:Description rdf:about="http://e/m"/>
+            <rdf:Description><e:p><rdf:Description/></e:p></rdf:Description>
+            <rdf:Description rdf:about="http://e/m"/>
           </e:l>
           <e:q rdf:parseType="Resource"/>
         </rdf:Description></rdf:RDF>"#;
     let mut wrong = Vec::new();
     for (format, text, letter, numbers) in [
-        (RdfFormat::Turtle, turtle, 'g', [1, 2, 3, 4]),
-        (RdfFormat::TriG, turtle, 'g', [1, 2, 3, 4]),
-        (RdfFormat::N3, turtle, 'g', [2, 1, 3, 4]),
-        (RdfFormat::RdfXml, xml, 'r', [2, 1, 3, 4]),
+        (RdfFormat::Turtle, turtle, 'g', [1, 2, 3, 4, 5]),
+        (RdfFormat::TriG, turtle, 'g', [1, 2, 3, 4, 5]),
+        (RdfFormat::N3, turtle, 'g', [3, 1, 2, 4, 5]),
+        (RdfFormat::RdfXml, xml, 'r', [3, 1, 2, 4, 5]),
     ] {
         for parser in [
             RdfParser::from_format(format).with_unnamed_key(7),
@@ -1470,9 +1472,11 @@ fn a_document_s_unlabelled_nodes_keep_their_numbers_for_good() {
                 quads.iter().find(of).unwrap().object.to_string()
             };
             let cell = after("<http://e/s>", "/l");
+            let member = after(&cell, "#first");
             let named = [
                 cell.clone(),
-                after(&cell, "#first"),
+                member.clone(),
+                after(&member, "/p"),
                 after(&cell, "#rest"),
                 after("<http://e/s>", "/q"),
             ];
