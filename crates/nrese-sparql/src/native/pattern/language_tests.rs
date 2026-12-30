@@ -32,6 +32,9 @@ fn a_pattern_means_what_the_standard_says() {
         (r"^\p{IsBasicLatin}+$", "", "a~ 1", "\u{E9}"),
         (r"^\p{Lu}\P{Lu}$", "", "Ab", "AB"),
         (r"^\i\c*$", "", "_a-1", "1a"),
+        // A blank is one of four characters: no-break space and form feed are none.
+        (r"^\s{4}$", "", " \t\n\r", " \t\n\u{A0}"),
+        (r"^\S[^\s]$", "", "\u{A0}\u{C}", "a "),
         (r"^[\i-[:]][\c-[:]]*$", "", "a.b", "a:b"),
         // `i` is of characters and ranges only.
         (r"^\p{Lu}+$", "i", "AB", "ab"),
@@ -73,8 +76,8 @@ fn a_pattern_means_what_the_standard_says() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Spec (`docs/limits.md`): what the standard doesn't have is read where others read it alike, `\w` and
-/// `\s` as Unicode has them, and refused by its name where they don't, or where no search here can do it.
+/// Spec (`docs/limits.md`): what the standard doesn't have is read where others read it alike, `\w` as
+/// Unicode has it, and refused by its name where they don't, or where no search here can do it.
 #[test]
 fn what_the_standard_does_not_have_is_read_or_refused_by_name() {
     for (pattern, yes, no) in [
@@ -91,9 +94,9 @@ fn what_the_standard_does_not_have_is_read_or_refused_by_name() {
         ("(?m)^b$", "a\nb", "ab"),
         (r"^(?P<x>a)(?<y>b)$", "ab", "a"),
         (r"^\pL\p{Alphabetic}$", "a\u{E9}", "a1"),
+        (r"^\p{White_Space}+$", " \u{A0}\u{C}\u{2003}", "_"),
         (r"^\x41\u0042\x{43}\f$", "ABC\u{C}", "ABC"),
         (r"^\w+$", "foo_b\u{E4}r1", "a+b"),
-        (r"^\s$", "\u{A0}", "_"),
     ] {
         assert!(matches(pattern, "", yes).unwrap(), "{pattern} on {yes:?}");
         assert!(!matches(pattern, "", no).unwrap(), "{pattern} on {no:?}");

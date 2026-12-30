@@ -809,9 +809,10 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
 - A regular expression (`REGEX`, `REPLACE`, `sh:pattern`) is read as XPath's `fn:matches` has it (Functions and
   Operators of 2007, 7.6.1, which SPARQL 1.1 names): `[a-z-[aeiou]]` leaves out the vowels, `[a&&b]` holds three
   characters, `\p{IsGreek}` is a block, and the flag `i` is of characters and ranges, not of `\p{Lu}`.
-  - **What differs:** `\w` is letters, marks, digits and `_`, and `\s` every space of Unicode. For another set write it
-    out, such as `[A-Za-z0-9_]`. An `xsd:pattern` in an ontology has XML Schema's: its `\w` holds signs such as `+`, but
-    not `_`, and its `\s` four characters.
+  - **What differs:** `\w` is letters, marks, digits and `_`. For another set write it out, such as `[A-Za-z0-9_]`. An
+    `xsd:pattern` in an ontology has XML Schema's `\w`, which holds signs such as `+`, but not `_`.
+  - **`\s` is four characters:** space, tab, line feed and carriage return. For every space of Unicode, a no-break space
+    among them, write `\p{White_Space}`.
   - **Read beside the standard:** `\b`, `\B`, `\A`, `\z`, `\a`, `\f`, `\xHH`, `\uHHHH`, `\pL`, properties that only Unicode
     names (`\p{Alphabetic}`), a sign of ASCII after `\`, `}` and `]` by themselves, `(?i)`, `(?m)` and `(?s)`, also for
     one group (`(?i:a)`), and named groups.
