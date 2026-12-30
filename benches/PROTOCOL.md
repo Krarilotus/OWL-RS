@@ -262,14 +262,13 @@ reading, still fails.
   family is an error of the round, a case with none of its rows too, so the verdict is NOT PASSED: a
   plan made for other baselines, or for another build under a name, would leave nothing to decide.
   Parts timed against different baselines pass nothing together either.
-- *What telling means.* The earlier release is timed, tested and shown in every table as the other.
-  Nothing against it blocks, and no confirmation runs for it; one that runs for the last release times
-  it too. Its rows are no part of the Holm family: rows that decide nothing would only lower
+- *What telling means.* The earlier release is timed, tested and shown in every table of round 1 as the other.
+  Nothing against it blocks, and no confirmation times it. Its rows are no part of the Holm family: rows that decide nothing would only lower
   alpha / m for those that do, and so hide losses against the last release.
 - *What it tells:* the list "Slower than <release>" in the verdict and in `verdict.json`, which the
   release notes' section is written from. It holds each row whose interval lies on the worse side
-  against it in any round, or whose cost emerged there: both times, the ratio and its interval, round
-  by round, and how many rounds showed it. A row is open until a trade-off naming that release (`against = "v1.5.0"`)
+  against it in any round that timed it, or whose cost emerged there: both times, the ratio and its interval, round
+  by round, and how many of them showed it. A row is open until a trade-off naming that release (`against = "v1.5.0"`)
   covers it in every round that showed it. A row that can't be compared, or that the plan left out,
   stands there with why. The list shows a row at 2.5 % one-sided (its 95 % interval), whatever the
   gate's own flag is (4.5 %). So one reading in forty shows by chance; the verdict's head gives the
@@ -283,7 +282,7 @@ reading, still fails.
   (`REPORTED_FROM`, [suite/suitekit/cases.py](suite/suitekit/cases.py)). On a release before it, by number, the value must be missing, its time is
   compared as any other, and the verdict says "not checked", with the path and the reason. A value that is missing
   without a declaration fails, on every side whose perf lab knows `--routes` (v1.5.0 and later).
-- *Its cost.* A third side adds its share of the timed minutes; `release_gate.py jobs` prints it.
+- *Its cost.* A third side adds its share of round 1's timed minutes; `release_gate.py jobs` prints it.
 
 The verdict also counts, over all parts, the catalogue's cases none of them planned ("Not planned"),
 and names them at its end. It blocks nothing: it keeps a selection from reading like the whole.
@@ -433,7 +432,8 @@ arises, the same for every side:
   (`release_gate.py confirmation_layout_errors`). The verdict and the next round's plan compare the reports before any
   round is combined: they refuse an order or a program of an earlier round's, and a report given twice
   (`confirmation_round_errors`). The verdict prints the order; it doesn't draw it again. `release-gate.sh build`
-  refuses an order whose perf lab or server is byte-identical to the plain build's. With a confirmation of a few blocks, Holm
+  refuses an order whose perf lab or server is byte-identical to the plain build's. The builds run beside other work;
+  the round has its host alone from its first block. With a confirmation of a few blocks, Holm
   over the whole family confirms little on its own: the rows flagged in both rounds, each
   round's interval wholly on the loss side, are what the gate's list shows.
 - *A row can move with the build.* One commit case took 2.5 to 2.7 ms in four builds of one source and 3.1 to 3.4 ms in

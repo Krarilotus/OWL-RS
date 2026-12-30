@@ -660,6 +660,11 @@ class Rounds(unittest.TestCase):
                         job = gate_module.confirm_job([summary], "C:/repo", measure=measure)
                     n = len([s for s in job["steps"] if s[2] == "block"])
                     self.assertEqual(n % sides, 0, (cand, main, calibrated, n))
+                    rotating = {**summary, "context": {**summary["context"], "layouts": 3}}
+                    with patch.object(gate_module, "checkout_rev", return_value="x"):
+                        steps = gate_module.confirm_job([rotating], "C:/repo", measure=measure)["steps"]
+                    run = [s[5] for s in steps if s[2] == "block"]
+                    self.assertEqual((set(run), len(run) % sides), ({"1", "2", "3"}, 0), "SPEC layouts: every one, whatever the sides")
                     self.assertGreaterEqual(n, calibrated or gate_module.CONFIRM_BLOCKS[0])
 
     def test_a_hypothesis_no_round_compared_is_never_a_pass(self):
@@ -774,6 +779,21 @@ class Rounds(unittest.TestCase):
         self.assertGreater(order, 1)
         self.assertEqual(planned([first]), order, "SPEC fresh-order: the same rounds, the same order: a job written again draws no second time")
         self.assertNotEqual(planned([self.round_(1.08, blocks=3)]), order, "SPEC fresh-order: another gate, another order")
+
+    def test_a_confirmation_has_its_host_alone_only_from_its_first_block(self):
+        """Spec (benches/PROTOCOL.md §5, confirmation rounds): "The builds run beside other work; the round has its host
+        alone from its first block." """
+        with patch.object(gate_module, "checkout_rev", lambda checkout, cand, harness: harness):
+            job = gate_module.confirm_job([self.round_(1.08)], "C:/repo")
+        alone = [s for k, s in enumerate(job["steps"]) if k not in job["untimed_steps"]]
+        self.assertEqual((job["class"], alone[0][2:4]), ("exclusive", ["block", "1"]))
+        self.assertEqual(alone, job["steps"][len(job["untimed_steps"]):], "SPEC alone: every step from there on")
+        self.assertEqual([s for s in alone if "release-gate.sh build" in s[2]], [])
+        self.assertEqual(len(job["step_needs"]), len(job["untimed_steps"]))
+        for needs in job["step_needs"]:
+            self.assertGreater(needs["ram_gb"], 4.2)  # what a build took (paired looks, 26 December 2026)
+            self.assertLess(needs["cores"], job["requires"]["cores"], "SPEC beside other work")
+            self.assertEqual(int(job["env"]["CARGO_BUILD_JOBS"]), needs["cores"], "it takes no more than it asks")
 
     def test_a_harness_that_knows_order_2_alone_gets_no_job_in_another(self):
         with tempfile.TemporaryDirectory(dir=isolation.SCRATCH, ignore_cleanup_errors=True) as tmp:

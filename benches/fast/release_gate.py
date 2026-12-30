@@ -836,14 +836,26 @@ def release_names(tree_of: Callable[[str], str | None], sides: dict[str, str]) -
 
 
 def telling(reports: list[dict]) -> set[str]:
-    """The baselines that only tell, in every one of REPORTS: a report from before the roles names none, so both decide."""
-    return set.intersection(*(set(r.get("tells") or []) for r in reports)) if reports else set()
+    """The baselines that only tell in every one of REPORTS that timed them: a confirmation times none of them
+    (confirm_job()), and a report from before the roles names none, so both decide."""
+    decides = {s for r in reports for s in r.get("baselines") or {} if s not in (r.get("tells") or [])}
+    return {s for r in reports for s in r.get("tells") or []} - decides
+
+
+def deciding(report: dict) -> dict:
+    """REPORT's baselines, releases and roles as a confirmation has them: without the baselines that only tell."""
+    tells = report.get("tells") or []
+    return {**report, "tells": [], **{key: {s: v for s, v in (report.get(key) or {}).items() if s not in tells}
+                                      for key in ("baselines", "releases")}}
 
 
 def role_errors(reports: list[dict]) -> list[str]:
     """Why the roles REPORTS were read with don't hold: two of them disagree, or RELEASES gives others now."""
-    seen = {json.dumps([{s: (r.get("baselines") or {}).get(s) for s in r.get("releases") or {}}, r.get("releases") or {},
-                        r.get("tells") or []], sort_keys=True) for r in reports}
+    def said(r: dict) -> list:
+        return [r.get("baselines") or {}, r.get("releases") or {}, r.get("tells") or []]
+    # A confirmation leaves out what only told in its part's round 1, its name with its build, and nothing else.
+    seen = {json.dumps(said(rounds[0] if said(r) == said(deciding(rounds[0])) else r), sort_keys=True)
+            for rounds in rounds_of(reports) for r in rounds}
     return ([f"the reports name different releases, or roles: {' | '.join(sorted(seen))}"] if len(seen) > 1 else []) + [
         f"{', '.join(r['tells'])} only told in a report, but decides by its release" for r in reports
         if r.get("tells") and not set(r["tells"]) <= set(cases_registry.only_tell(r.get("releases") or {}))]
@@ -871,7 +883,7 @@ def block_layout(block: int, layouts: int) -> int:
 
 def block_step(gate_: list[str], n: int, harness: str, layout: int, plan_: str | None, revs: dict) -> list[str]:
     return [*gate_, "block", str(n), harness, str(layout), plan_ or "-",
-            *(f"{side}={revs[side]}" for side in ("base", "main", "cand"))]
+            *(f"{side}={revs[side]}" for side in ("base", "main", "cand") if side in revs)]
 
 
 def decide(parts: list[list[dict]]) -> dict:
@@ -1346,8 +1358,8 @@ PLACED_TOOLS = tuple(f"release/examples/{t}" for t in ("perf_lab", "tableau_cons
 def confirmation_round_errors(parts: list[list[dict]]) -> list[str]:
     """For every confirmation report of a release gate, before any round is combined, decided from the
     builds the reports recorded, whatever harness or build script wrote them: confirmation_layout_errors();
-    the same candidate and baselines as round 1, whose timed sides (the candidate, and each baseline that
-    isn't an earlier one's build) must all be present; a link order no earlier round ran; and each side's timed binaries (PLACED_TOOLS) other files than any earlier round's. A report its own check refused, one
+    the same candidate and baselines as round 1 (those that only told there may be left out), whose timed sides (the
+    candidate, and each baseline that isn't an earlier one's build) must all be present; a link order no earlier round ran; and each side's timed binaries (PLACED_TOOLS) other files than any earlier round's. A report its own check refused, one
     from a harness that records no builds, one that folded a side round 1 timed, or a build holding one of an
     earlier round's binaries (a build script that copied it) confirms nothing. Landing rounds keep the plain
     build."""
@@ -1385,13 +1397,13 @@ def confirmation_round_errors(parts: list[list[dict]]) -> list[str]:
             if layouts_of(report) != mode:
                 errors.append(f"confirmation round {ctx['round']}: its layout count is not round 1's")
                 continue
-            if mode > 1:  # several layouts rotate; nothing is asked of a confirmation here
-                continue
-            if sides_of(report) != sides_of(rounds[0]):
+            if sides_of(report) not in (sides_of(rounds[0]), sides_of(deciding(rounds[0]))):
                 errors.append(f"confirmation round {ctx['round']}: its candidate and baselines are not round 1's")
                 continue
+            if mode > 1:  # several layouts rotate; nothing more is asked of a confirmation here
+                continue
             timed, seen = ["cand"], set()
-            for side, rev in (rounds[0].get("baselines") or {}).items():
+            for side, rev in (report.get("baselines") or {}).items():
                 if rev not in seen:
                     timed.append(side)
                     seen.add(rev)
@@ -1778,7 +1790,7 @@ def render(summary: dict, first: dict | None = None) -> str:
              f"host {', '.join(map(str, summary['host']))}; {len(blocks)} blocks, {len(summary['passes'])} side-runs."
              + "".join(f" {s} is {t}'s build (one revision): timed once, as {t}; its hypotheses are {t}'s."
                        for s, t in summary.get("aliases", {}).items())
-             + "".join(f" {s} ({summary['releases'][s]}) only tells: it blocks nothing and nothing is confirmed for it."
+             + "".join(f" {s} ({summary['releases'][s]}) only tells: it blocks nothing, and no confirmation times it."
                        for s in summary.get("tells") or []), "",
              f"**{verdict_}.** Each declared hypothesis (case x series or metric x baseline: {len(summary['family'])}) "
              "gets a one-sided p-value of a loss from its block contrasts (layouts the outer unit); a loss counts "
@@ -4076,8 +4088,9 @@ def landing_round_two(out: Path) -> None:
 
 def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) -> dict | None:
     """The next round's fleet job for one timed part: the cases of its pending hypotheses, each
-    for its calibrated blocks (measure.toml), layouts rotating; None when nothing is pending."""
-    if errors := round_input_errors([rounds]) + confirmation_round_errors([rounds]):
+    for its calibrated blocks (measure.toml), layouts rotating, against the baselines that decide; None when
+    nothing is pending."""
+    if errors := round_input_errors([rounds]) + confirmation_round_errors([rounds]) + role_errors(rounds):
         raise SystemExit("confirmation refused: " + ", ".join(errors))
     pending = decide([rounds])["pending"]
     if not pending:
@@ -4092,12 +4105,14 @@ def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) 
         raise SystemExit("confirmation refused: its overlay or floor differs from round 1")
     cases = sorted({h.split("|")[1] for h in pending})
     low, high = CONFIRM_BLOCKS
-    revs = {"cand": first["candidate"]["revision"], **first["baselines"]}
-    # In whole Latin squares of the timed sides: the candidate always, and each baseline that isn't
+    decides, layouts = deciding(first), int(ctx.get("layouts", 1) or 1)
+    baselines, releases = decides["baselines"], decides["releases"]
+    revs = {"cand": first["candidate"]["revision"], **baselines}
+    # Every layout, in whole Latin squares of the timed sides: the candidate always, and each baseline that isn't
     # an earlier one's build (gate()'s aliases; release-gate.sh skips only such a main).
     # Counting revisions dropped a candidate that shares base's, so three timed sides got 2.
-    timed = 1 + len(set(first["baselines"].values()))
-    n = whole_squares(min(high, max([low, *(int((measure or {}).get(c, {}).get("blocks", low)) for c in cases)])), timed)
+    timed = 1 + len(set(baselines.values()))
+    n = whole_squares(max(layouts, min(high, max([low, *(int((measure or {}).get(c, {}).get("blocks", low)) for c in cases)]))), timed)
     harness = first["harness"]
     k = len(rounds)
     prefix = ctx.get("prefix") or f"rg-{revs['cand'][:8]}"
@@ -4105,12 +4120,11 @@ def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) 
     named = [c for c in (ctx.get("reversed") or "").split(",") if c]
     # Each block: every side twice over the cases, and once more over the named ones on each timed side (fast.py
     # block's reversed runs; a main that is an earlier side's build runs nothing).
-    timed_sides = ["cand", *{r: s for s, r in reversed(list(first["baselines"].items()))}.values()]
+    timed_sides = ["cand", *{r: s for s, r in reversed(list(baselines.items()))}.values()]
     seconds = (sum(first.get("case_seconds", {}).get(c, {}).get(side, 60) for c in cases for side in revs) * 2
                + sum(first.get("case_seconds", {}).get(c, {}).get(side, 60) for c in cases if c in named
                      for side in timed_sides))
     gate_ = ["bash", "scripts/release-gate.sh"]
-    layouts = int(ctx.get("layouts", 1) or 1)
     # One layout in round 1: this round draws a link order, builds each timed revision in it there (the plain build is
     # there from round 1) and times every block on it. Several layouts: they keep rotating.
     timed_revs = list(dict.fromkeys(revs.values()))
@@ -4124,17 +4138,20 @@ def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) 
     layout_of = (lambda b: order) if order else (lambda b: block_layout(b, layouts))
     env = {"GATE_NAME": ctx.get("gate_name") or f"gate-v2-{revs['cand'][:8]}", "GATE_HOST": ctx.get("host", ""),
            "GATE_ROUND": str(k), "GATE_PREFIX": prefix, "GATE_MIN_BLOCKS": str(n), "NRESE_QUIET_SLOT": "0",
-           "GATE_PLAN": f"plan-confirm{k}.json", "GATE_MAX_GB": str(ctx.get("max_gb", 24)),
+           "GATE_PLAN": f"plan-confirm{k}.json", "GATE_MAX_GB": str(ctx.get("max_gb", 24)), "CARGO_BUILD_JOBS": "4",
            **({"GATE_LAYOUTS": str(layouts)} if layouts > 1 else {}),
            # Round 1's named cases (release-gate.sh report --context): reversed beside their rows in every round.
            **({"GATE_REVERSED": ctx["reversed"]} if ctx.get("reversed") else {}),
-           **({"GATE_RELEASES": ",".join(f"{s}={r}" for s, r in first["releases"].items())} if first.get("releases") else {})}
+           **({"GATE_RELEASES": ",".join(f"{s}={r}" for s, r in releases.items())} if releases else {})}
+    beside = [[*gate_, "plan-cases", ",".join(cases)], *builds]
     return overlay_job({"id": name, "group": "release", "kind": "owlrs.timed", "class": "exclusive",
             "priority_class": "merge-gate", "env": env,
             "est_min": round(n * (seconds / 60 + 2) + 5 + BUILD_MIN * len(builds)), "stall_after_min": 60,
-            "steps": [[*gate_, "plan-cases", ",".join(cases)]] + builds
+            # It names its host, so its builds leave that open to other work, as a paired look's do (paired_job()).
+            "untimed_steps": list(range(len(beside))), "step_needs": [{"cores": 4, "ram_gb": 8}] * len(beside),
+            "steps": beside
             + [block_step(gate_, b, harness, layout_of(b), None, revs) for b in range(1, n + 1)]
-            + [[*gate_, "report", harness, f"cand={revs['cand']}", *(f"{s}={r}" for s, r in first["baselines"].items())],
+            + [[*gate_, "report", harness, f"cand={revs['cand']}", *(f"{s}={r}" for s, r in baselines.items())],
                [*gate_, "clean"]],
             "requires": {"hosts": [ctx["host"]], "roles": TIMING_ROLES, "os": "linux", "cores": 16,
                          "ram_gb": ctx.get("ram_gb", 24)},
@@ -4184,10 +4201,11 @@ def second_base(timed: list[dict], policy: Policy) -> list[dict]:
     rounds showed before the others, then the larger ratio."""
     out = []
     for side in sorted(telling(timed)):
-        release, revision = timed[0]["releases"][side], timed[0]["baselines"][side]
+        release, revision = next((r["releases"][side], r["baselines"][side]) for r in timed if side in (r.get("tells") or []))
         names, rows, lost, readings = cases_registry.entry_names(revision, release), {}, {}, 0
         what = {c: w for r in timed for c, w in (r.get("catalogue") or {}).items()}
-        for k, report, family in ((k, r, set(rounds[0]["family"])) for rounds in rounds_of(timed) for k, r in enumerate(rounds, 1)):
+        for k, report, family in ((k, r, set(rounds[0]["family"])) for rounds in rounds_of(timed)
+                                  for k, r in enumerate(rounds, 1) if side in r["baselines"]):
             for h, why in report["not_compared"].items():
                 if h.split("|", 1)[0] == side:
                     lost.setdefault(tuple(h.split("|", 2)[1:]), why)
