@@ -514,7 +514,7 @@ impl Context<'_> {
                 // Where every name it hands out is known, all that is asked is which values hold.
                 let known = variables.iter().all(|v| seed.column(v).is_some());
                 let looked = match known {
-                    true => self.looked_up(&seed, projected)?,
+                    true => self.looked_up(&seed, projected, None)?,
                     false => Looked::Not,
                 };
                 let found = match looked {

@@ -3252,7 +3252,7 @@ impl<'a> Context<'a> {
             }
             GraphPattern::Minus { left, right } => {
                 let mut left = self.eval(left)?;
-                let right = match self.looked_up(&left, right)? {
+                let right = match self.looked_up(&left, right, None)? {
                     exists::Looked::Found(found) => found,
                     _ => self.eval(right)?,
                 };

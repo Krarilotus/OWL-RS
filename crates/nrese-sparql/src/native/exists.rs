@@ -594,7 +594,7 @@ impl Context<'_> {
             let each = self.snapshot.reads_canonically() && solutions.table.len() > ASKED_ROWS;
             let looked = match each {
                 true => Looked::Not,
-                false => self.looked_up(&solutions, pattern)?,
+                false => self.looked_up(&solutions, pattern, Some(&shared))?,
             };
             let (how, found) = match looked {
                 Looked::Found(found) => ("by index looks", Some(found)),
@@ -647,10 +647,13 @@ impl Context<'_> {
     /// A look ends at the first match, however many a value has. The values ascend, and a
     /// miss names the next one its triple pattern has ([`nrese_engine::ProbeCursor::seek`]):
     /// those before it are passed over, so a pattern with few distinct values takes few looks.
+    ///
+    /// `known`: the names they share, where the caller has them.
     pub(super) fn looked_up(
         &self,
         rows: &Solutions,
         pattern: &GraphPattern,
+        known: Option<&[Variable]>,
     ) -> NativeResult<Looked> {
         let triples = match pattern {
             GraphPattern::Project { inner, .. } => &**inner,
@@ -667,8 +670,10 @@ impl Context<'_> {
             return Ok(Looked::Many);
         }
         // Nor beside rows that have none of its names: no count is asked for that.
-        let mut named = false;
-        pattern.on_in_scope_variable(|v| named = named || rows.column(v).is_some());
+        let mut named = known.is_some_and(|names| !names.is_empty());
+        if known.is_none() {
+            pattern.on_in_scope_variable(|v| named = named || rows.column(v).is_some());
+        }
         if !named {
             return Ok(Looked::Many);
         }
@@ -689,7 +694,9 @@ impl Context<'_> {
             if !few(count) {
                 return Ok(Looked::Many);
             }
-            if scans.is_empty() {
+            if let Some(names) = known.filter(|_| scans.is_empty()) {
+                shared.extend_from_slice(names);
+            } else if scans.is_empty() {
                 bound_variables(pattern, &mut shared);
                 shared.retain(|v| rows.column(v).is_some());
             }
@@ -960,7 +967,7 @@ impl Context<'_> {
             .into_iter()
             .partition(|c| self.local(c, pattern) || !self.reads_outer(c, solutions));
         if correlated.is_empty() {
-            let found = match self.looked_up(solutions, pattern)? {
+            let found = match self.looked_up(solutions, pattern, None)? {
                 Looked::Found(found) => found,
                 _ => self.eval(pattern)?,
             };

@@ -678,6 +678,16 @@ fn a_pattern_without_a_name_of_the_rows_is_not_counted() {
             "{query}: (counted, rows)"
         );
     }
+    let text = "PREFIX : <http://e/> SELECT (EXISTS { :b :q ?z } AS ?e) { ?s :p :b }";
+    let query = Query::parse(text, None).unwrap();
+    let options = QueryOptions::default();
+    let snapshot = engine.snapshot();
+    let found = evaluate(Cow::Borrowed(&snapshot), &query, &options).unwrap();
+    let QueryResults::Solutions(mut found) = found else {
+        panic!("solutions")
+    };
+    let holds = found.next().unwrap().unwrap().get("e").cloned();
+    assert_eq!(holds, Some(nrese_rdf::Literal::from(true).into()), "{text}");
 }
 
 /// Spec: a count kept is the index's, and a query keeps few: a pattern asked for again after many others is
