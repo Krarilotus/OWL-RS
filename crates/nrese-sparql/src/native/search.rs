@@ -753,16 +753,10 @@ impl Context<'_> {
         }
         let full = |tables: &[Solutions]| tables.iter().all(|t| !t.table.is_empty());
         if !full(&tables) {
-            // No row comes of it, whatever the triples hold: they aren't read, nor is a condition asked.
             filters.clear();
-            if self.trace.is_some() {
-                let detail = format!("{} pattern(s): a table before them is empty", triples.len());
-                self.note("not read", detail, None, 0, std::time::Instant::now());
-            }
-            let mut vars: Vec<Variable> = tables.iter().flat_map(|t| t.vars.clone()).collect();
-            vars.extend(triples.iter().flat_map(super::triple_variables));
-            tables.into_iter().for_each(|table| self.consumed(table));
-            return Ok(super::none_over(vars, &private));
+            let vars = triples.iter().flat_map(super::triple_variables).collect();
+            let why = "a table before them is empty";
+            return Ok(self.unread(tables, triples.len(), vars, why, &private));
         }
         let named = names::one_name(&mut triples, &tables, filters);
         // One table meets no other: its triples are read as they stand.
@@ -780,6 +774,13 @@ impl Context<'_> {
             for (order, _, triple, scan) in &mut patterns {
                 *scan = self.scan_pattern(triple);
                 order.1 = scan.as_ref().map_or(0, |s| self.counted(s));
+            }
+            if patterns.iter().any(|((_, count), ..)| *count == 0) {
+                filters.clear();
+                let held = patterns.iter().flat_map(|(_, vars, ..)| vars.clone());
+                let vars = held.chain(named.into_iter().map(|(x, _)| x)).collect();
+                let why = "one matches no statement";
+                return Ok(self.unread(tables, patterns.len(), vars, why, &private));
             }
             // Beside them: at most one variable is a table's or another pattern's between them.
             // Each variable with how many hold it, a table as two, a pattern once; and the places
@@ -900,6 +901,25 @@ impl Context<'_> {
             .cloned()
             .collect();
         self.project(result, &named)
+    }
+
+    /// No row comes of `tables` and the `patterns` beside them over `vars`, whatever the others hold: they
+    /// aren't read, nor is a condition asked.
+    fn unread(
+        &self,
+        tables: Vec<Solutions>,
+        patterns: usize,
+        vars: Vec<Variable>,
+        why: &str,
+        private: &[Variable],
+    ) -> Solutions {
+        if self.trace.is_some() {
+            let detail = format!("{patterns} pattern(s): {why}");
+            self.note("not read", detail, None, 0, std::time::Instant::now());
+        }
+        let own: Vec<Variable> = tables.iter().flat_map(|t| t.vars.clone()).collect();
+        tables.into_iter().for_each(|table| self.consumed(table));
+        super::none_over(own.into_iter().chain(vars), private)
     }
 
     /// Joins the table at `b` to the one at `a`, before it, if that makes no more than `most`
