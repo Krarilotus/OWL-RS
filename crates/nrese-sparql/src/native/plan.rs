@@ -65,8 +65,9 @@ const GREEDY_EFFORT: usize = 1 << 19;
 
 /// The candidates all searches of one query estimate together, about, where the OWL 2 QL rewriting
 /// gathered its patterns: into longer ones than were written, and in each branch of a union. As
-/// many as two patterns of seven and six triples take searched exhaustively; one of up to four
-/// takes none of them.
+/// many as two patterns of seven and six triples take searched exhaustively once each: one can be
+/// searched up to three times (for what counting its overlaps may cost, then its plain order, then
+/// with the characteristic sets). One of up to four takes none of them.
 pub(super) const GATHERED_EFFORT: usize = 640;
 
 /// The characteristic-set work one planning may do, in entries: the sets its star estimates

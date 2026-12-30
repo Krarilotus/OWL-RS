@@ -97,6 +97,7 @@ impl super::Context<'_> {
         if child.tables_unbalanced.get() {
             self.tables_unbalanced.set(true);
         }
+        self.effort.set(child.effort.get());
         let solutions = result?;
         let decodes = child.decodes.load(std::sync::atomic::Ordering::Relaxed);
         self.decodes

@@ -205,7 +205,7 @@ const LIST_IRIS: [&str; LISTS.len()] = {
 pub struct QlReport<C = crate::Completeness> {
     /// Basic graph patterns rewritten.
     pub patterns: usize,
-    /// Whether patterns that share a blank node were gathered into one first
+    /// Whether triples of several patterns that share a blank node were gathered into one first
     /// ([`crate::QueryOptions::gathered`]).
     pub gathered: bool,
     /// Tree witnesses not folded: the data has their tree wherever they would fold, so

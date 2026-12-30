@@ -398,7 +398,8 @@ pub fn ql_report<V: ReadView>(
 }
 
 /// Prepares the semantic QL rewriting once, before planning or evaluating. Execute the
-/// returned query on the same view with `options.ql = None`; retain the original query
+/// returned query on the same view with `options.ql = None` and [`QueryOptions::gathered`] as
+/// this query's report has it (`false` without one); retain the original query
 /// and options for whole-output cache keys. The report describes these prepared answers.
 /// Borrows unchanged queries; work is bounded by the configured QL rewriting limits.
 pub fn prepare_ql_query<'q, V: ReadView>(
