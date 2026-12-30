@@ -26,8 +26,20 @@ concurrency:
   group: images-${{ inputs.tag }}
 
 jobs:
+  # The images below run arm64 under emulation: first, a native build of the same revision is checked.
+  arm64:
+    name: Server image on arm64 hardware
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build --build-arg NRESE_BUILD_REVISION="$GITHUB_SHA" -t nrese .
+      - run: scripts/check-image.sh nrese linux/arm64 "$GITHUB_SHA"
+
   image:
     name: Server image (linux/amd64, linux/arm64)
+    needs: arm64
     runs-on: ubuntu-latest
     services:
       registry:
