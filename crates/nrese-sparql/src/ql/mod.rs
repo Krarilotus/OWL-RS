@@ -205,6 +205,9 @@ const LIST_IRIS: [&str; LISTS.len()] = {
 pub struct QlReport<C = crate::Completeness> {
     /// Basic graph patterns rewritten.
     pub patterns: usize,
+    /// Whether triples of several patterns that share a blank node were gathered into one first
+    /// ([`crate::QueryOptions::gathered`]).
+    pub gathered: bool,
     /// Tree witnesses not folded: the data has their tree wherever they would fold, so
     /// they add no answer (design §3).
     pub realised: usize,
@@ -858,6 +861,7 @@ impl ProbeMode {
             cross_chunk_rows: _,
             stream_rows: _,
             index_joins: _,
+            gathered: _,
             // Nothing a probe's triple patterns read: federation, search, the result cache.
             services: _,
             search_scope: _,

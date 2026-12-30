@@ -442,7 +442,8 @@ pub(super) fn draw(node: Node<'_>) -> bool {
     matches!(node, Node::Expression(Expression::FunctionCall(function, _)) if draws(function))
 }
 
-/// Whether a call to `function` gives a new value at each evaluation.
+/// Whether a call to `function` gives a new value at each evaluation. One called by its IRI (a cast, a `geof:` function)
+/// gives the same value for the same arguments.
 pub(super) fn draws(function: &Function) -> bool {
     matches!(
         function,

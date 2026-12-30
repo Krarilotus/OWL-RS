@@ -133,7 +133,11 @@ pub fn print<V: ReadView>(
         reasons.push("a text search, which standard SPARQL 1.1 doesn't have".to_owned());
     }
     let reserved = needed.clone().unwrap_or_default();
-    let gathered = crate::native::ql::gathered(pattern, needed.as_deref(), None);
+    let (gathered, joined) = crate::native::ql::gathered(pattern, needed.as_deref(), None).unzip();
+    let joined = joined.unwrap_or_default();
+    let set = set
+        && !matches!(query, Query::Construct { template, .. }
+            if !crate::native::ql::counts_none(template, joined));
     let pattern = gathered.as_ref().unwrap_or(pattern);
     let (rewritten, report) =
         // Without the data check: the printed query holds for any data.
@@ -141,7 +145,7 @@ pub fn print<V: ReadView>(
             pattern,
             &tbox,
             snapshot,
-            &Limits::default(),
+            (&Limits::default(), joined),
             needed,
             set,
             None,

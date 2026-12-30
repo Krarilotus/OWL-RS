@@ -150,6 +150,10 @@ pub struct QueryOptions {
     /// the inferred statements, without a dataset, access restrictions or pre-bound
     /// variables.
     pub ql: Option<std::sync::Arc<crate::ql::QlRewriting>>,
+    /// Set only from the report of a query prepared by [`prepare_ql_query`]
+    /// ([`crate::ql::QlReport::gathered`]): its join orders are searched for within one effort. It
+    /// changes no answer.
+    pub gathered: bool,
     /// What search relevance and vector selection are computed over ([`SearchScope`]);
     /// subqueries, `EXISTS` and update `WHERE` clauses evaluate with their query's.
     pub search_scope: SearchScope,
@@ -394,7 +398,8 @@ pub fn ql_report<V: ReadView>(
 }
 
 /// Prepares the semantic QL rewriting once, before planning or evaluating. Execute the
-/// returned query on the same view with `options.ql = None`; retain the original query
+/// returned query on the same view with `options.ql = None` and [`QueryOptions::gathered`] as
+/// this query's report has it (`false` without one); retain the original query
 /// and options for whole-output cache keys. The report describes these prepared answers.
 /// Borrows unchanged queries; work is bounded by the configured QL rewriting limits.
 pub fn prepare_ql_query<'q, V: ReadView>(

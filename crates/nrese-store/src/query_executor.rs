@@ -794,6 +794,7 @@ pub(crate) fn run_query<T: FnOnce(crate::service::StatusHeader) -> Option<String
     // The key above uses the original query/options. Execution consumes their prepared
     // algebra and must not run the semantic QL stage a second time.
     options.ql = None;
+    options.gathered = ql.as_ref().is_some_and(|report| report.gathered);
     let Some(slot) = slot else {
         drop(header);
         serialize(view, prepared, &query, &options, cancellation, out)?;
@@ -1040,6 +1041,7 @@ fn query_options(
         result_cache: store.result_cache.clone(),
         pin: prepared.pin.clone(),
         ql: certificate.and_then(|c| c.ql.clone()),
+        gathered: false,
         search_scope: store.search_scope(),
     }
 }

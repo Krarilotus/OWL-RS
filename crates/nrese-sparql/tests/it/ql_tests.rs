@@ -366,6 +366,476 @@ fn rewritings_stay_within_their_bounds() {
     assert!(plan.rewrites.contains(&"ql-limit"));
 }
 
+/// `:a` has a `:p` only by its class, `:b` two stored ones, and `:c` both; each has one or two `:q`.
+const PARTNERS: &str =
+    ":C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom owl:Thing ] .
+    :a a :C ; :q :u , :v . :b :p :m , :n ; :q :u . :c a :C ; :p :n ; :q :w .";
+
+/// Spec (docs/design/ql-rewriting.md §3): beside a label on both sides of a path, a row comes once for each match of a
+/// variable that nobody reads.
+#[test]
+fn beside_a_shared_label_an_unread_variable_counts_its_matches() {
+    let e = engine(PARTNERS);
+    let body = "?x :p _:m . ?x :q ?z . ?x :e* ?k . ?k :p _:m";
+    assert_eq!(
+        rows(&e, &format!("SELECT ?x WHERE {{ {body} }}"), &on()),
+        ["?x=<a>", "?x=<a>", "?x=<b>", "?x=<b>", "?x=<c>"]
+    );
+    let count = format!("SELECT (COUNT(?x) AS ?n) WHERE {{ {body} }}");
+    let five = "?n=\"5\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    assert_eq!(rows(&e, &count, &on()), [five]);
+}
+
+/// Spec (docs/design/ql-rewriting.md §3): so it does for each match of another blank node, on one side of the path or
+/// on both.
+#[test]
+fn beside_a_shared_label_another_blank_node_counts_its_matches() {
+    let e = engine(PARTNERS);
+    for more in ["", " ; :q _:n"] {
+        let query =
+            format!("SELECT ?x WHERE {{ ?x :p _:m ; :q _:n . ?x :e* ?k . ?k :p _:m{more} }}");
+        assert_eq!(
+            rows(&e, &query, &on()),
+            ["?x=<a>", "?x=<a>", "?x=<b>", "?x=<b>", "?x=<c>"],
+            "{query}"
+        );
+    }
+}
+
+/// Spec (docs/design/ql-rewriting.md §3): an `OFFSET` over patterns that a label joins counts solutions, whoever asks
+/// for a set. `:c` is one, though its class and a statement both give it a `:p`.
+#[test]
+fn an_offset_over_a_shared_label_counts_solutions() {
+    let e = engine(PARTNERS);
+    let one = ":c :p _:m . ?x :e* :c . :c :p _:m . FILTER(?x = :c)";
+    for tail in ["OFFSET 1", "LIMIT 1 OFFSET 1"] {
+        let inner = format!("SELECT ?x WHERE {{ {one} }} {tail}");
+        for (query, right) in [
+            (format!("ASK {{ {one} }} {tail}"), "false"),
+            (
+                format!("ASK {{ :a :q :u FILTER EXISTS {{ {inner} }} }}"),
+                "false",
+            ),
+            (
+                format!("ASK {{ :a :q :u FILTER NOT EXISTS {{ {inner} }} }}"),
+                "true",
+            ),
+            (format!("ASK {{ ?x :q :w MINUS {{ {inner} }} }}"), "true"),
+        ] {
+            assert_eq!(rows(&e, &query, &on()), [right], "{query}");
+        }
+        let query = format!("SELECT DISTINCT ?x WHERE {{ {{ {inner} }} }}");
+        assert!(rows(&e, &query, &on()).is_empty(), "{query}");
+    }
+}
+
+/// Spec (docs/design/ql-rewriting.md §3, §5): both hold too where a triple term with a variable stands among the
+/// triples that a label joins: a row for each match, and as many blank nodes on each side as alone.
+#[test]
+fn a_triple_term_beside_a_shared_label_changes_no_count_and_no_bound() {
+    let e = engine(&format!(
+        "{PARTNERS} :a :id :i . :r :says <<( :a :is :o )>> ."
+    ));
+    let said = ":r :says <<( ?x :is :o )>> . ?x :e* ?k . ?k :p _:m";
+    let query = format!("SELECT ?x WHERE {{ ?x :p _:m . ?x :q ?z . {said} }}");
+    assert_eq!(rows(&e, &query, &on()), ["?x=<a>"; 2], "{query}");
+    let nodes = vec!["[]"; 14].join(" , ");
+    let query = format!("SELECT ?x WHERE {{ ?x :p _:m ; :id {nodes} . {said} ; :id {nodes} }}");
+    assert_eq!(rows(&e, &query, &on()), ["?x=<a>"], "{query}");
+}
+
+/// Spec (docs/design/ql-rewriting.md §3): in a query where no label joins patterns, a pattern has one row for each
+/// answer that only the rewriting finds; beside patterns that a label joins it counts solutions as they do, and so
+/// does an `OFFSET` over it.
+#[test]
+fn a_pattern_counts_solutions_where_a_label_joins_others() {
+    let e = engine(PARTNERS);
+    let alone = "?x :p _:n . ?x :q ?z";
+    let joined = "?y :p _:m . ?y :e* :a . ?y :p _:m";
+    assert_eq!(
+        rows(&e, &format!("SELECT ?x WHERE {{ {alone} }}"), &on()),
+        ["?x=<a>", "?x=<b>", "?x=<b>", "?x=<c>"]
+    );
+    let query = format!("SELECT ?x ?y WHERE {{ {{ {alone} }} UNION {{ {joined} }} }}");
+    assert_eq!(
+        rows(&e, &query, &on()),
+        ["?x=<a>", "?x=<a>", "?x=<b>", "?x=<b>", "?x=<c>", "?y=<a>"]
+    );
+    let query = format!(
+        "ASK {{ {{ {alone} FILTER(?x = :a) }} UNION {{ {joined} FILTER(?y = :u) }} }} OFFSET 1"
+    );
+    assert_eq!(rows(&e, &query, &on()), ["true"], "{query}");
+}
+
+/// Spec (docs/design/ql-rewriting.md §3): three nodes of a pattern that may each be unnamed leave a fourth's matches
+/// apart, whoever else is in the data. An answer that counts there says that a row may come too seldom, and under a
+/// negation that it may be wrong.
+#[test]
+fn beside_a_shared_label_several_unnamed_nodes_keep_the_counts() {
+    let some = |p: &str| {
+        format!(
+            ":C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :{p} ; owl:someValuesFrom owl:Thing ] . "
+        )
+    };
+    let axioms = |of: &[&str]| of.iter().map(|p| some(p)).collect::<String>();
+    let data = ":a a :C ; :r :u , :v . ";
+    for more in ["", ":b a :C ."] {
+        let e = engine(&format!("{}{data}{more}", axioms(&["p", "q", "r"])));
+        let query = "SELECT ?x WHERE { ?x :p _:m ; :q _:n ; :r _:o . ?x :e* ?y . ?y :r _:o }";
+        let a = rows(&e, query, &on()).into_iter().filter(|r| r == "?x=<a>");
+        assert_eq!(a.count(), 2, "{more}");
+    }
+    let e = engine(&format!(
+        "{}{data} :b a :C . owl:Thing rdfs:subClassOf :All .",
+        axioms(&["p", "q", "r", "s"])
+    ));
+    let body = "?x :p _:m ; :q _:n ; :s [] ; :r _:o . ?x :e* ?y . ?y :r _:o";
+    // The branch that leaves none of three unnamed asks whether `?x` is an individual: a kind of its own.
+    let query = "SELECT ?x WHERE { ?x a :All ; :p _:m ; :q [] ; :r [] . ?x :e* :a . ?x :p _:m }";
+    assert_eq!(rows(&e, query, &on()), ["?x=<a>"; 2]);
+    for (query, word) in [
+        (format!("SELECT ?x WHERE {{ {body} }}"), "sound-only"),
+        (
+            format!("ASK {{ FILTER NOT EXISTS {{ SELECT ?x WHERE {{ {body} }} OFFSET 2 }} }}"),
+            "unsound",
+        ),
+    ] {
+        let report = nrese_sparql::ql_report(&e.snapshot(), &parse(&query), &on()).unwrap();
+        assert_eq!(report.unwrap().completeness.as_str(), word, "{query}");
+    }
+}
+
+/// Spec (docs/design/ql-rewriting.md §3): a count doesn't hang on how a blank node is called.
+#[test]
+fn a_count_stays_where_a_blank_node_is_renamed() {
+    let e = engine(
+        ":C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :s ; owl:someValuesFrom owl:Thing ] .
+         :D rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom owl:Thing ] .
+         :s rdfs:subPropertyOf :p , [ owl:inverseOf :r ] .
+         :a a :C ; :p :m1 . :m1 a :D ; :r :n2 . :d a :D .",
+    );
+    for m in ["_:m", "_:z"] {
+        let query = format!("SELECT ?x WHERE {{ ?x :p {m} . {m} :r _:n . ?x :e* ?k . ?k :p {m} }}");
+        assert_eq!(rows(&e, &query, &on()), ["?x=<a>"; 2], "{query}");
+    }
+}
+
+/// Spec (docs/design/ql-rewriting.md §3): the branches whose names stand for the most different things come first: a
+/// name that a fold makes one with another tells no rows apart.
+#[test]
+fn the_branches_that_tell_most_rows_apart_come_first() {
+    let some = |c: &str, p: &str| {
+        format!(
+            ":{c} rdfs:subClassOf [ a owl:Restriction ; owl:onProperty {p} ; owl:someValuesFrom owl:Thing ] . "
+        )
+    };
+    let e = engine(&format!(
+        "{}{} :s rdfs:subPropertyOf :p , [ owl:inverseOf :r ] .
+         :a a :C ; :p :m1 , :m2 . :m1 a :D . :m2 a :D .",
+        some("C", ":s"),
+        some("D", ":r")
+    ));
+    for body in [
+        "?x :p _:m . _:m :r _:n . ?x :e* ?k . ?k :p _:m",
+        "?x :p _:z . _:z :r _:n . ?x :e* ?k . ?k :p _:z",
+        "?x :p _:m . _:m :r _:n , _:o . ?x :e* ?k . ?k :p _:m",
+    ] {
+        let query = format!("SELECT ?x WHERE {{ {body} }}");
+        assert_eq!(rows(&e, &query, &on()), ["?x=<a>"; 2], "{query}");
+    }
+}
+
+/// Spec (docs/design/ql-rewriting.md §3, §7): where a label joins patterns and the axioms add to one, an answer that
+/// counts solutions says that a row may come too seldom; one that counts none says `complete`, as one does to whose
+/// pattern nothing was added.
+#[test]
+fn an_answer_that_counts_beside_a_joined_label_says_so() {
+    let some = |c: &str, p: &str, f: &str| {
+        format!(
+            ":{c} rdfs:subClassOf [ a owl:Restriction ; owl:onProperty {p} ; owl:someValuesFrom {f} ] . "
+        )
+    };
+    let thing = "owl:Thing";
+    let back = ":s rdfs:subPropertyOf :p , [ owl:inverseOf :r ] . ";
+    let cases = [
+        // Three nodes that may each be unnamed.
+        (
+            [
+                some("C", ":p", thing),
+                some("C", ":q", thing),
+                some("C", ":r", thing),
+            ]
+            .concat()
+                + ":a a :C ; :r :u , :v . :b a :C .",
+            "?x :p _:m ; :q _:n ; :r _:o . ?x :e* ?y . ?y :r _:o",
+        ),
+        // A chain whose next node may be its start.
+        (
+            [some("C", ":s", thing), some("D", ":r", thing)].concat()
+                + back
+                + ":a a :C ; :p :m1 , :m2 . :m1 a :D . :m2 a :D .",
+            "?x :p _:m . _:m :r _:n , _:o . ?x :e* ?k . ?k :p _:m",
+        ),
+        (
+            [
+                some("C", ":s", ":E"),
+                some("D", ":r", ":F"),
+                some("F", ":q", thing),
+            ]
+            .concat()
+                + back
+                + ":a a :C ; :p :m1 ; :q :u , :v . :m1 a :D .",
+            "?x :p _:m . _:m :r _:n . _:n :q _:o . ?x :e* ?k . ?k :p _:m",
+        ),
+        // An edge that either end may be implied of.
+        (
+            [
+                some("C", ":p", thing),
+                some("D", "[ owl:inverseOf :p ]", thing),
+            ]
+            .concat()
+                + ":a a :C . :b a :C . :d a :D .",
+            "?x :id :one . _:m :p _:n . :a :e* :a . _:m :p _:n",
+        ),
+        // A class of the query states the edge that joins.
+        (
+            [some("C", ":p", thing), some("C", ":q", thing)].concat()
+                + ":q rdfs:domain :B . :a a :C ; :p :u , :v .",
+            "?x :p _:m . ?x :e* :a . ?x :p _:m . ?x a :C , :B",
+        ),
+        // A named subject, whose partners' next nodes may be itself.
+        (
+            [
+                some("C", ":s", ":E1"),
+                some("C", ":s2", ":E2"),
+                some("E1", ":t", thing),
+                some("E2", ":r", thing),
+            ]
+            .concat()
+                + back
+                + ":s2 rdfs:subPropertyOf :p , [ owl:inverseOf :t ] .
+                   :a a :C ; :p :m1 , :m2 . :m1 a :E1 ; :r :d .",
+            "?x :id :one . :a :p _:m . _:m :t _:w ; :r _:n . :a :e* :a . :a :p _:m",
+        ),
+    ];
+    for (data, body) in cases {
+        let e = engine(&format!("{data} :a :id :one ."));
+        for (query, told) in [
+            (format!("SELECT ?x WHERE {{ {body} }}"), "sound-only"),
+            (
+                format!("SELECT (COUNT(?x) AS ?n) WHERE {{ {body} }}"),
+                "sound-only",
+            ),
+            (format!("ASK {{ {body} }} OFFSET 1"), "sound-only"),
+            (
+                format!("ASK {{ FILTER NOT EXISTS {{ SELECT ?x WHERE {{ {body} }} OFFSET 1 }} }}"),
+                "unsound",
+            ),
+            (format!("SELECT DISTINCT ?x WHERE {{ {body} }}"), "complete"),
+            (
+                format!("SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE {{ {body} }}"),
+                "complete",
+            ),
+            (format!("ASK {{ {body} }}"), "complete"),
+            (
+                format!("ASK {{ FILTER NOT EXISTS {{ {body} }} }}"),
+                "complete",
+            ),
+            (
+                "SELECT ?x WHERE { ?x :id _:m . ?x :e* ?k . ?k :id _:m }".to_owned(),
+                "complete",
+            ),
+        ] {
+            let report = nrese_sparql::ql_report(&e.snapshot(), &parse(&query), &on()).unwrap();
+            assert_eq!(report.unwrap().completeness.as_str(), told, "{query}");
+        }
+    }
+}
+
+/// Spec (docs/design/ql-rewriting.md §3, §7; SPARQL 1.1 §17.4.2.9, §17.4.2.12): where a label joins patterns, a value
+/// drawn for each solution counts solutions, also under a `DISTINCT` or in a CONSTRUCT, and the answer says that a row
+/// may come too seldom. An expression that is the same for equal solutions counts none.
+#[test]
+fn a_value_drawn_for_each_solution_counts_solutions_beside_a_joined_label() {
+    let some = |p: &str| {
+        format!(
+            ":C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :{p} ; owl:someValuesFrom owl:Thing ] . "
+        )
+    };
+    let stated = "?x a :C ; :p _:m . ?x :e* ?k . ?x :p _:m";
+    let by_domain = "?x :p _:m . ?x :e* :a . ?x :p _:m . ?x a :C , :B";
+    let keys = format!("SELECT ?id WHERE {{ {by_domain} }} GROUP BY (BNODE() AS ?id)");
+    let one = "?n=\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    let own = engine(&format!("{} :a a :C ; :p :m1 , :m2 .", some("p")));
+    let domain = engine(&format!(
+        "{}{} :q rdfs:domain :B . :a a :C ; :p :u , :v .",
+        some("p"),
+        some("q")
+    ));
+    // Each with how many rows it has, and its first where that isn't drawn.
+    let drawn = [
+        (
+            &own,
+            format!("SELECT DISTINCT ?x ?u WHERE {{ {stated} BIND(UUID() AS ?u) }}"),
+            2,
+            "",
+            "sound-only",
+        ),
+        (
+            &own,
+            format!("CONSTRUCT {{ ?u :about ?x }} WHERE {{ {stated} BIND(UUID() AS ?u) }}"),
+            2,
+            "",
+            "sound-only",
+        ),
+        (
+            &own,
+            format!("SELECT DISTINCT ?x ?u WHERE {{ {stated} LATERAL {{ BIND(UUID() AS ?u) }} }}"),
+            2,
+            "",
+            "sound-only",
+        ),
+        (
+            &own,
+            format!("SELECT DISTINCT ?x WHERE {{ {stated} FILTER(RAND() < 2) }}"),
+            1,
+            "?x=<a>",
+            "sound-only",
+        ),
+        (
+            &own,
+            format!("SELECT DISTINCT ?x ?u WHERE {{ {stated} BIND(STR(?x) AS ?u) }}"),
+            1,
+            "",
+            "complete",
+        ),
+        (
+            &own,
+            format!("SELECT DISTINCT ?x WHERE {{ {stated} FILTER(STRLEN(STR(?x)) > 0) }}"),
+            1,
+            "?x=<a>",
+            "complete",
+        ),
+        (
+            &domain,
+            format!("SELECT (COUNT(*) AS ?n) WHERE {{ {{ {keys} }} }}"),
+            1,
+            one,
+            "sound-only",
+        ),
+        (
+            &domain,
+            format!("SELECT (COUNT(DISTINCT BNODE()) AS ?n) WHERE {{ {by_domain} }}"),
+            1,
+            one,
+            "sound-only",
+        ),
+        (
+            &domain,
+            format!("ASK {{ FILTER NOT EXISTS {{ {{ {keys} OFFSET 1 }} }} }}"),
+            1,
+            "true",
+            "unsound",
+        ),
+    ];
+    // An endpoint asked for each solution gives each an answer of its own; one that is joined is asked once.
+    for (call, told) in [
+        (
+            "LATERAL { SERVICE <urn:other> { ?b :about ?x } }",
+            "sound-only",
+        ),
+        ("SERVICE <urn:other> { ?b :about ?x }", "complete"),
+    ] {
+        let query = parse(&format!(
+            "SELECT DISTINCT ?x ?b WHERE {{ {stated} {call} }}"
+        ));
+        let report = nrese_sparql::ql_report(&own.snapshot(), &query, &on()).unwrap();
+        assert_eq!(report.unwrap().completeness.as_str(), told, "{call}");
+    }
+    for (e, query, count, first, told) in drawn {
+        let got = rows(e, &query, &on());
+        assert_eq!(got.len(), count, "{query}: {got:?}");
+        assert!(first.is_empty() || got[0] == first, "{query}: {got:?}");
+        let report = nrese_sparql::ql_report(&e.snapshot(), &parse(&query), &on()).unwrap();
+        assert_eq!(report.unwrap().completeness.as_str(), told, "{query}");
+    }
+}
+
+/// Spec (docs/design/ql-rewriting.md §3): whether a pattern counts its solutions hangs on that pattern: not on a search
+/// elsewhere in the query, nor on what an `OFFSET` elsewhere asks for.
+#[test]
+fn what_stands_elsewhere_changes_no_count() {
+    let e = engine(
+        ":C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom owl:Thing ] .
+         :any owl:equivalentProperty owl:topObjectProperty .
+         :a a :C ; :q :u , :v ; :r :o .",
+    );
+    let score = "<http://www.ontotext.com/owlim/lucene#score>";
+    let body = "?x :p _:m . ?x :q [] . ?x :e* :a . ?x :p _:m";
+    for query in [
+        format!("ASK {{ {body} }} OFFSET 1"),
+        format!("ASK {{ {{ {body} }} UNION {{ :s {score} [] }} }} OFFSET 1"),
+        "ASK { :a :r _:m . :a :e* :a . :a :r _:m . :a :any :o } LIMIT 1".to_owned(),
+    ] {
+        assert_eq!(rows(&e, &query, &on()), ["true"], "{query}");
+    }
+    // The pair counts once in a query without such a label too.
+    let query = "SELECT ?x WHERE { :a :r ?x . :a :any :o }";
+    assert_eq!(rows(&e, query, &on()), ["?x=<o>"]);
+}
+
+/// Spec (docs/design/ql-rewriting.md §2, §5): a blank node label on both sides of a property path is one node, also
+/// where each side has as many nodes without a name as one pattern may have, and along several paths.
+#[test]
+fn a_label_across_paths_keeps_its_rows_beside_many_nodes() {
+    let e = engine(
+        ":C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom owl:Thing ] .
+         :a a :C ; :id :i . :b :id :i .",
+    );
+    let side = |labels: &str, nodes: usize| {
+        let nodes = vec!["[]"; nodes].join(" , ");
+        format!("?x :p {labels} ; :id {nodes} .")
+    };
+    let (path, last) = ("?x :e* :a .", side("_:n", 15));
+    for body in [
+        format!("{} {path} {}", side("_:n", 15), last),
+        format!(
+            "{} {path} {} {path} {last}",
+            side("_:m", 15),
+            side("_:m , _:n", 14)
+        ),
+    ] {
+        let query = format!("SELECT ?x WHERE {{ {body} }}");
+        assert_eq!(rows(&e, &query, &on()), ["?x=<a>"], "{query}");
+    }
+    // One pattern with more than 16 runs as written, and the answer says so: alone, and where the path goes for it
+    // says nothing.
+    let many = side("_:n", 16);
+    for body in [many.clone(), format!("{many} _:n :e* _:n .")] {
+        let query = parse(&format!("SELECT ?x WHERE {{ {body} }}"));
+        let plan = plan_query(&e.snapshot(), &query, &on()).unwrap();
+        assert!(plan.rewrites.contains(&"ql-limit"), "{body}");
+    }
+    // Where a label joins patterns, one of them may have more: beside it, and as a side of the path.
+    for body in [
+        format!("{{ ?y :p _:m . ?y :e* :b . ?y :p _:m }} UNION {{ {many} }}"),
+        format!("{many} {path} ?x :p _:n ."),
+    ] {
+        let query = format!("SELECT ?x WHERE {{ {body} }}");
+        assert_eq!(rows(&e, &query, &on()), ["?x=<a>"], "{query}");
+    }
+    // An `OFFSET` over it counts solutions.
+    let star = vec!["[]"; 16].join(" , ");
+    let e = engine(
+        ":C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom owl:Thing ] .
+         :a a :C ; :p :u ; :r :o . :z a :C .",
+    );
+    let query = format!(
+        "ASK {{ :a :r _:m . :a :e* :a . :a :r _:m . FILTER NOT EXISTS {{ SELECT ?x WHERE {{ ?x :p [] ; :r {star} FILTER(?x = :a) }} OFFSET 1 }} }}"
+    );
+    assert_eq!(rows(&e, &query, &on()), ["true"], "{query}");
+}
+
 /// Spec (design §8: a printed query answers as the store with the rewriting does): the
 /// printed query carries the rewriting's own word. `complete` where the rewriting follows all
 /// that the query reads, over no data too; not where it reads what the rewriting doesn't follow.
