@@ -486,13 +486,18 @@ fn beside_a_shared_label_several_unnamed_nodes_keep_the_counts() {
         assert_eq!(a.count(), 2, "{more}");
     }
     let e = engine(&format!(
-        "{}{data} :b a :C .",
+        "{}{data} :b a :C . owl:Thing rdfs:subClassOf :All .",
         axioms(&["p", "q", "r", "s"])
     ));
     let body = "?x :p _:m ; :q _:n ; :s [] ; :r _:o . ?x :e* ?y . ?y :r _:o";
     let three = "?x :p _:m ; :q [] ; :r [] . ?x :e* :a . ?x :p _:m";
     for (query, word) in [
         (format!("SELECT ?x WHERE {{ {three} }}"), "complete"),
+        // The branch that leaves none of them unnamed asks whether `?x` is an individual: a kind of its own.
+        (
+            format!("SELECT ?x WHERE {{ ?x a :All . {three} }}"),
+            "complete",
+        ),
         (format!("SELECT ?x WHERE {{ {body} }}"), "sound-only"),
         (
             format!("ASK {{ FILTER NOT EXISTS {{ SELECT ?x WHERE {{ {body} }} OFFSET 2 }} }}"),
@@ -519,6 +524,63 @@ fn a_count_stays_where_a_blank_node_is_renamed() {
     }
 }
 
+/// Spec (docs/design/ql-rewriting.md §3): the branches whose names stand for the most different things come first: a
+/// name that a fold makes one with another tells no rows apart. Where triples connect what only one of two kinds leaves
+/// unnamed with what only the other does, the answer says that a row may come too seldom; where none do, it doesn't.
+#[test]
+fn the_branches_that_tell_most_rows_apart_come_first() {
+    let some = |c: &str, p: &str| {
+        format!(
+            ":{c} rdfs:subClassOf [ a owl:Restriction ; owl:onProperty {p} ; owl:someValuesFrom owl:Thing ] . "
+        )
+    };
+    let e = engine(&format!(
+        "{}{} :s rdfs:subPropertyOf :p , [ owl:inverseOf :r ] .
+         :a a :C ; :p :m1 , :m2 . :m1 a :D . :m2 a :D .",
+        some("C", ":s"),
+        some("D", ":r")
+    ));
+    for body in [
+        "?x :p _:m . _:m :r _:n . ?x :e* ?k . ?k :p _:m",
+        "?x :p _:z . _:z :r _:n . ?x :e* ?k . ?k :p _:z",
+        "?x :p _:m . _:m :r _:n , _:o . ?x :e* ?k . ?k :p _:m",
+    ] {
+        let query = format!("SELECT ?x WHERE {{ {body} }}");
+        assert_eq!(rows(&e, &query, &on()), ["?x=<a>"; 2], "{query}");
+    }
+    let word = |e: &Engine, query: &str| {
+        let report = nrese_sparql::ql_report(&e.snapshot(), &parse(query), &on()).unwrap();
+        report.unwrap().completeness.as_str().to_owned()
+    };
+    let star = "SELECT ?x WHERE { ?x :p _:m ; :r _:n . ?x :e* ?k . ?k :p _:m }";
+    let chain = "SELECT ?x WHERE { ?x :p _:m . _:m :r _:n . ?x :e* ?k . ?k :p _:m }";
+    assert_eq!(
+        [star, chain].map(|q| word(&e, q)),
+        ["complete", "sound-only"]
+    );
+    let through = engine(
+        &[
+            some("C", ":p").replace("owl:Thing", ":E"),
+            some("E", ":r"),
+            some("D", "[ owl:inverseOf :r ]").replace("owl:Thing", ":G"),
+            some("G", "[ owl:inverseOf :p ]"),
+            ":a a :C . :b a :C . :d a :D .".to_owned(),
+        ]
+        .concat(),
+    );
+    let query = "ASK { _:m :p _:k . _:k :r _:n . :a :e* :a . _:m :p _:k } OFFSET 1";
+    assert_eq!(word(&through, query), "sound-only");
+    let e = engine(&format!(
+        "{}{} :a a :C . :b a :C . :d a :D .",
+        some("C", ":p"),
+        some("D", "[ owl:inverseOf :p ]")
+    ));
+    for m in ["_:m", "_:z"] {
+        let query = format!("ASK {{ {m} :p _:n . :a :e* :a . {m} :p _:n }} OFFSET 1");
+        assert_eq!(word(&e, &query), "sound-only", "{m}");
+    }
+}
+
 /// Spec (docs/design/ql-rewriting.md §3): whether a pattern counts its solutions hangs on that pattern: not on a search
 /// elsewhere in the query, nor on what an `OFFSET` elsewhere asks for.
 #[test]
@@ -534,9 +596,13 @@ fn what_stands_elsewhere_changes_no_count() {
         format!("ASK {{ {body} }} OFFSET 1"),
         format!("ASK {{ {{ {body} }} UNION {{ :s {score} [] }} }} OFFSET 1"),
         "ASK { :a :r _:m . :a :e* :a . :a :r _:m . :a :any :o } LIMIT 1".to_owned(),
+        "ASK { :a :r _:m . :a :e* :a . :a :r _:m . :a :any ?z } LIMIT 1".to_owned(),
     ] {
         assert_eq!(rows(&e, &query, &on()), ["true"], "{query}");
     }
+    // The pair counts once in a query without such a label too.
+    let query = "SELECT ?x WHERE { :a :r ?x . :a :any :o }";
+    assert_eq!(rows(&e, query, &on()), ["?x=<o>"]);
 }
 
 /// Spec (docs/design/ql-rewriting.md §2, §5): a blank node label on both sides of a property path is one node, also

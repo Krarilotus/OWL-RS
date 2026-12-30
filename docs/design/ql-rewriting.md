@@ -229,14 +229,23 @@ So queries without witnesses keep their bags exactly, and no answer is counted t
 answer:** the joined one and those beside it, whose counts multiply. There `V` is the
 variables and blank nodes that a branch has a stored term for, whoever reads them. Two rows of one branch that differ
 in one of them are two solutions in every model. Rows of branches with other variables are compared in those that both
-have: with the same values there they may be one solution, so the later row is left out. Branches with more variables
-come first, and `P` before all (`native/ql/counts.rs`). For example, let `:A ⊑ ∃:p.⊤`, `:a a :A ; :q :u , :v`, and let
+have: with the same values there they may be one solution, so the later row is left out. `P` comes before all, then the
+branches whose variables stand for the most different things: one that a fold makes one with another, or with a constant,
+tells no rows apart (`native/ql/counts.rs`). For example, let `:A ⊑ ∃:p.⊤`, `:a a :A ; :q :u , :v`, and let
 `:p` stand on both sides of a path with one label: `:a` is a row for `:u` and one for `:v`, also if nobody reads
 `:q`'s object. If `:a :p :o` is stored too, the implied partner may be `:o`, and it isn't counted again. Three nodes of a
-pattern that may each be implied give seven kinds of branches. Past seven the last ones count by the variables they have
-in common: a pattern loses no answer, but a row can come less often, and an `OFFSET` can then lose one; the answer says
-so (§7). An `OFFSET` or a `LIMIT` in such a query counts solutions, also in an `ASK`, an `EXISTS` or under a
-`DISTINCT`; so do a `REDUCED`, a `DISTINCT` with a name that nobody reads and a CONSTRUCT that makes blank nodes. A blank
+pattern that may each be implied give seven kinds of branches, and one more with all of them. Past eight the last ones
+count by the variables they have in common: a pattern loses no answer, but a row can come less often, and an `OFFSET` can
+then lose one; the answer says so (§7).
+
+It says so too where triples connect a node that only one of two kinds leaves unnamed with one that only the other does,
+through nodes that both do. Let `_:m :p _:n` hold for `:a` and `:b` by their class, and for `:d`, turned round, by its
+own: neither kind has a row with both ends, one row of the first leaves out all of the other, and no fixed order of the
+kinds is right for all data. Elsewhere nothing is lost: of two rows that agree in the variables both have, each node can
+be taken from the kind that has it, which is a row of a kind with all of them, or one of `P`.
+
+An `OFFSET` or a `LIMIT` in such a query counts solutions, also in an `ASK`, an `EXISTS` or under a `DISTINCT`, unless
+it is a `LIMIT 1` alone, which asks there only whether there is one; so do a `REDUCED`, a `DISTINCT` with a name that nobody reads and a CONSTRUCT that makes blank nodes. A blank
 node that a text search of the same pattern takes tells no rows apart.
 
 **What the standard says of it:** a solution's multiplicity is the number of ways to put terms for the blank nodes with
@@ -308,8 +317,8 @@ Tree witnesses can be exponential in the query: k independent ones give 2^k bran
   `rewritings_stay_within_their_bounds`). In a query where a label joins
   patterns (§2), a pattern may have 16 variables for each pattern of the query that has a blank node; the other bounds
   hold as they are. They count what the rewriting makes, not what is written out: where a label joins patterns, each
-  kind of branches is held against the stored pattern and the kinds before it (§3), at seven kinds with 16 copies of
-  the stored pattern. Over a bound the pattern runs as written, and the answer says it may be incomplete (§7). On NPD the same arms without the class atom
+  kind of branches is held against the stored pattern and the kinds before it (§3), for three independent nodes with
+  16 copies of the stored pattern, for eight kinds with up to 36. Over a bound the pattern runs as written, and the answer says it may be incomplete (§7). On NPD the same arms without the class atom
   hit the size bound at k = 8, the branch bound at k = 9 and 12, the variable bound at
   k = 17 and 47, each within 0.7 ms.
 - **A budget for the time.** The bounds above limit the result, not the work: the

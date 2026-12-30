@@ -31,7 +31,7 @@ use nrese_sparql_syntax::internal;
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 use nrese_sparql_syntax::visit::Node;
 
-use self::counts::{beside, beyond, binds, kinds};
+use self::counts::{beside, beyond, kinds};
 use self::groups::{
     as_bound, as_variables, ends, entered, free, holds, is_written, opened, plain, shared_blanks,
 };
@@ -444,8 +444,9 @@ impl Rewriter<'_> {
                 start,
                 length,
             } => {
-                // Where a label joins patterns it counts solutions, whoever asks for a set.
-                let set = set && self.joined == 0;
+                // Where a label joins patterns it counts solutions, whoever asks for a set; but one, whichever it is.
+                let any = *start == 0 && *length == Some(1);
+                let set = set && (self.joined == 0 || any);
                 P::Slice {
                     inner: boxed(self.walk(inner, needed, set)),
                     start: *start,
@@ -740,29 +741,24 @@ impl Rewriter<'_> {
         // What the bag form adds comes from the branches other than the pattern as written: that one's rows are the
         // materialised ones, all taken already. Each by the names it has a value for, where each solution counts;
         // else all by those handed out.
-        let own = |b: Option<&Branch>| {
-            let own = terms.iter().zip(0u32..).filter_map(|(t, v)| match t {
-                TermPattern::Variable(t)
-                    if !cq.existential[v as usize] && needed.contains(t)
-                        || b.is_some_and(|b| binds(b, v)) =>
-                {
-                    Some(t.clone())
-                }
-                _ => None,
-            });
-            own.collect()
-        };
+        let read = |v: u32, t: &Variable| !cq.existential[v as usize] && needed.contains(t);
         let added = rewriting.branches.iter().filter(|b| !as_written(b, &cq));
-        let (added, many) = match counts {
-            true => kinds(added, terms.len(), |b| own(Some(b))),
-            false => (vec![(own(None), added.collect())], false),
+        let (added, seldom) = match counts {
+            true => kinds(added, &terms, &cq, read),
+            false => {
+                let own = terms.iter().zip(0u32..).filter_map(|(t, v)| match t {
+                    TermPattern::Variable(t) if read(v, t) => Some(t.clone()),
+                    _ => None,
+                });
+                (vec![(own.collect(), added.collect())], false)
+            }
         };
         let answers = |(own, branches): (_, Vec<&Branch>)| {
             Some((own, union(self, &mut branches.into_iter())?))
         };
         let added: Vec<_> = added.into_iter().filter_map(answers).collect();
         let mut rows = beside(&added, &there);
-        if many {
+        if seldom {
             self.report.completeness.incomplete(
                 "ql",
                 "a pattern has more nodes that may be unnamed than its rows are told apart by: a row may come too seldom"
