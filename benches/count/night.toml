@@ -168,20 +168,21 @@ room-search-joined = { case = "room", crates = "query", query = "room/search-joi
 room-lateral-after-group = { case = "room", crates = "query", query = "room/lateral-after-group", data = "room rows=2000", fits = 225000, compare = "bag", rows = 1, value = "2000", route = ["lateral", "group"] }
 room-constructed = { case = "room", crates = "query", query = "room/constructed", data = "room rows=1100 long=20000", fits = 770000, compare = "bag", rows = 1100, route = ["union", "bind"] }
 room-grouped = { case = "room", crates = "query", query = "room/grouped", data = "room rows=12000 long=60000", fits = 1462000, compare = "bag", rows = 5, route = ["union", "group"] }
-# Whole answers of thousands of rows, without reasoning and under OWL 2 QL. No thing has what the pair asks for: both its halves are read, and "rows 0" is an
-# answer, where a query that fails has no count.
-classed-pair = { case = "classed", crates = "query", query = "classed/class-and-property", data = "classed things=4000", calls = 800, compare = "bag", rows = 0 }
-classed-exists = { case = "classed", crates = "query", query = "classed/exists", data = "classed things=4000", calls = 100, compare = "bag", rows = 2000 }
-classed-paths = { case = "classed", crates = "query", query = "classed/classes", data = "classed things=4000", calls = 8, compare = "bag", rows = 22139 }
-classed-path-to = { case = "classed", crates = "query", query = "classed/of-a-class", data = "classed things=4000", calls = 60, compare = "bag", rows = 4000 }
-classed-pair-ql = { case = "classed-ql", crates = "query", query = "classed/class-and-property", data = "classed things=4000", args = ["--reason", "owl2-ql"], calls = 800, compare = "bag", rows = 0 }
-classed-exists-ql = { case = "classed-ql", crates = "query", query = "classed/exists", data = "classed things=4000", args = ["--reason", "owl2-ql"], calls = 100, compare = "bag", rows = 2000 }
-classed-paths-ql = { case = "classed-ql", crates = "query", query = "classed/classes", data = "classed things=4000", args = ["--reason", "owl2-ql"], calls = 8, compare = "bag", rows = 22139 }
-classed-path-to-ql = { case = "classed-ql", crates = "query", query = "classed/of-a-class", data = "classed things=4000", args = ["--reason", "owl2-ql"], calls = 60, compare = "bag", rows = 4000 }
+# Whole answers of thousands of rows, without reasoning and under OWL 2 QL, where a store also infers the classes above each thing's own. No thing
+# has what the pair asks for: both its halves are read, and "rows 0" is an answer, where a query that fails has no count. The answers with every
+# class hold the axiom's blank node, whose name each load makes anew: they are compared by their number.
+classed-pair = { case = "classed", crates = "query", query = "classed/class-and-property", data = "classed things=4000", calls = 800, compare = "bag", rows = 0, route = ["scan", "join"] }
+classed-exists = { case = "classed", crates = "query", query = "classed/exists", data = "classed things=4000", calls = 100, compare = "bag", rows = 2000, route = ["semi join"] }
+classed-paths = { case = "classed", crates = "query", query = "classed/classes", data = "classed things=4000", calls = 8, compare = "rows", rows = 22139, route = ["closure", "path"] }
+classed-path-to = { case = "classed", crates = "query", query = "classed/of-a-class", data = "classed things=4000", calls = 60, compare = "bag", rows = 4000, route = ["path", "index join"] }
+classed-pair-ql = { case = "classed-ql", crates = "query", query = "classed/class-and-property", data = "classed things=4000", args = ["--reason", "owl2-ql"], calls = 800, compare = "bag", rows = 0, route = ["scan", "join"] }
+classed-exists-ql = { case = "classed-ql", crates = "query", query = "classed/exists", data = "classed things=4000", args = ["--reason", "owl2-ql"], calls = 100, compare = "bag", rows = 2000, route = ["semi join"] }
+classed-paths-ql = { case = "classed-ql", crates = "query", query = "classed/classes", data = "classed things=4000", args = ["--reason", "owl2-ql"], calls = 8, compare = "rows", rows = 59155, route = ["closure", "path"] }
+classed-path-to-ql = { case = "classed-ql", crates = "query", query = "classed/of-a-class", data = "classed things=4000", args = ["--reason", "owl2-ql"], calls = 60, compare = "bag", rows = 18138, route = ["path", "index join"] }
 # The class is stated of half the things; an axiom puts the others in it.
 classed-members-ql = { case = "classed-ql", crates = "query", query = "classed/members", data = "classed things=4000 reached=1", args = ["--reason", "owl2-ql"], calls = 200, compare = "bag", rows = 4000 }
 classed-optional-ql = { case = "classed-ql", crates = "query", query = "classed/optional", data = "classed things=4000", args = ["--reason", "owl2-ql"], calls = 100, compare = "bag", rows = 4000 }
-classed-per-class-ql = { case = "classed-ql", crates = "query", query = "classed/per-class", data = "classed things=4000", args = ["--reason", "owl2-ql"], calls = 200, compare = "bag", rows = 41 }
+classed-per-class-ql = { case = "classed-ql", crates = "query", query = "classed/per-class", data = "classed things=4000", args = ["--reason", "owl2-ql"], calls = 200, compare = "rows", rows = 42 }
 rules-commit = { crates = "reason", landing = "commit" }
 request = { crates = "request", landing = "request" }
 lookup = { crates = "request", landing = "lookup" }

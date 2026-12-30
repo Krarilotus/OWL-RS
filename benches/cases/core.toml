@@ -3093,8 +3093,8 @@ data = "classed things=4000"
 args = ["--runs", "20", "--threads", "1", "--reason", "owl2-ql"]
 queries = "classed"
 metric = "sum_p50_ms"
-check = { "q.class-and-property.rows" = 0, "q.exists.rows" = 2000, "q.classes.rows" = 22139, "q.of-a-class.rows" = 4000, "q.members.rows" = 2000, "q.optional.rows" = 4000, "q.per-class.rows" = 41 }
-pinned = "no thing is in C and has a p; every second one has a p; every class above each thing's own, C with its axiom, and the axiom's own node; every class is below K1; every second one is in C; 39 classes, C and the axiom's own"
+check = { "q.class-and-property.rows" = 0, "q.exists.rows" = 2000, "q.classes.rows" = 59155, "q.of-a-class.rows" = 18138, "q.members.rows" = 2000, "q.optional.rows" = 4000, "q.per-class.rows" = 42 }
+pinned = "as classed, but each thing is in every class above its own too, C's axiom among them: counted off the generator's tree"
 route = {}
 cap_gb = 4
 systems = []
