@@ -223,6 +223,33 @@ class Roles(Bases):
         self.assertIs(word, False)
         self.assertIn("main only told in a report, but decides by its release", text)
 
+    def test_a_confirmation_without_the_release_that_only_tells_confirms_as_one_with_it(self):
+        # Spec: "Nothing against it blocks, and no confirmation times it"; the list shows how many of the rounds that timed it.
+        slow = against({"base": 1.2, "main": 1.2})
+        first, second = self.rounds(slow)
+        alone = self.rounds(slow, {"base": NEW}, sides=("base",))[1]
+        self.assertEqual((alone["errors"], alone["tells"]), ([], []), "SPEC roles: planned for both, timed against one")
+        for later, shown in ((second, "2 of 2"), (alone, "1 of 1")):
+            for given in ([first, later], [later, first]):
+                word, text = self.verdict(given)
+                self.assertIs(word, False)
+                self.assertIn("**confirmed loss**: lab-olympics against base: time/q06", text)
+                self.assertNotIn("against main: time/q06", text, "SPEC roles: it still only tells")
+                self.assertIn(f"Decided against: base {LAST[:12]} ({NEW}). Only told: main {EARLIER[:12]} ({OLD}).", text)
+                self.assertRegex(text, rf"lab-olympics \(the olympics lab\): time of q06 \(ms\), shown in {shown} rounds")
+                self.assertNotIn("the reports name different", text)
+
+    def test_a_confirmation_may_leave_out_nothing_else(self):
+        slow = against({"base": 1.2})
+        first = self.rounds(slow, n=1)[0]
+        for left_out, releases, sides, said in (
+                ("the one that decides", {"main": OLD}, ("main",), "its candidate and baselines are not round 1's"),
+                ("the release's name", {}, ("base",), "the reports name different releases, or roles")):
+            with self.subTest(left_out=left_out):
+                word, text = self.verdict([first, self.rounds(slow, releases, sides=sides)[1]])
+                self.assertIs(word, False)
+                self.assertIn(said, text)
+
     def test_a_release_is_named_by_its_tree_and_a_false_name_is_refused(self):
         # Spec: "The planner names a baseline's release by its commit's tree, and the verdict checks it."
         trees = {LAST: cases.RELEASES[NEW], EARLIER: cases.RELEASES[OLD], "c" * 40: "t"}
@@ -238,16 +265,23 @@ class Roles(Bases):
         self.assertEqual(len(said({"c" * 40: "t"}.get)), 2)  # not to be checked here: not taken
 
     def test_a_gate_s_jobs_time_their_releases_in_the_right_roles(self):
-        # Spec: "The planner names a baseline's release by its commit's tree"; a confirmation keeps the names, the
-        # candidate has none, and the plan prints what the second base costs.
+        # Spec: "The planner names a baseline's release by its commit's tree"; a confirmation keeps the name of the
+        # one that decides, the candidate has none, and the plan prints what the second base costs.
         trees = {LAST: cases.RELEASES[NEW], EARLIER: cases.RELEASES[OLD]}
         with patch.object(rg, "tree_at", lambda checkout, rev: trees.get(rev)), \
                 patch.object(rg, "harness_tables", fixtures.LOCAL_TABLES), \
                 patch.object(rg, "checkout_rev", lambda checkout, cand, harness: harness):  # a fake harness: this tree's metadata
             job = rg.jobs("c" * 40, "c" * 40, "C:/repo", "rg-test", 2, None, LAST, EARLIER)
             confirm = rg.confirm_job(self.rounds(against({"base": 1.2}), n=1), "C:/repo")
-        for env in (job["rg-test-timed"]["env"], confirm["env"]):
-            self.assertEqual(rg.stated_releases(env), BOTH)
+        self.assertEqual(rg.stated_releases(job["rg-test-timed"]["env"]), BOTH)
+        # Spec: "no confirmation times it": the one that only tells is neither built, nor timed, nor asked of the report.
+        self.assertEqual(rg.stated_releases(confirm["env"]), {"base": NEW})
+        steps = confirm["steps"]
+        self.assertEqual([s for s in steps if EARLIER in " ".join(s)], [])
+        self.assertEqual({s[-1] for s in steps if "release-gate.sh build" in s[2]}, {LAST, "c" * 40})
+        for step in (s for s in steps if s[2] in ("block", "report")):
+            self.assertEqual({w for w in step if re.match(r"(base|main|cand)=", w)}, {f"base={LAST}", f"cand={'c' * 40}"})
+        self.assertEqual(sum(s[2] == "block" for s in steps) % 2, 0, "SPEC whole squares: of the two sides it times")
         self.assertRegex(rg.set_plan(job, "rg-test", "c" * 40, "c" * 40, LAST, EARLIER, None),
                          rf"the second base costs about \d+ of the \d+ timed min, .* main \({re.escape(OLD)}\) only tells")
         for wrong in (f"cand={NEW}", "base=v9"):

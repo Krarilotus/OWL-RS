@@ -775,6 +775,20 @@ class Rounds(unittest.TestCase):
         self.assertEqual(planned([first]), order, "SPEC fresh-order: the same rounds, the same order: a job written again draws no second time")
         self.assertNotEqual(planned([self.round_(1.08, blocks=3)]), order, "SPEC fresh-order: another gate, another order")
 
+    def test_a_confirmation_has_its_host_alone_only_from_its_first_block(self):
+        """Spec (benches/PROTOCOL.md §5, confirmation rounds): "The builds run beside other work; the round has its host
+        alone from its first block." """
+        with patch.object(gate_module, "checkout_rev", lambda checkout, cand, harness: harness):
+            job = gate_module.confirm_job([self.round_(1.08)], "C:/repo")
+        alone = [s for k, s in enumerate(job["steps"]) if k not in job["untimed_steps"]]
+        self.assertEqual((job["class"], alone[0][2:4]), ("exclusive", ["block", "1"]))
+        self.assertEqual([s for s in alone if "release-gate.sh build" in s[2]], [])
+        self.assertEqual(len(job["step_needs"]), len(job["untimed_steps"]))
+        for needs in job["step_needs"]:
+            self.assertGreater(needs["ram_gb"], 4.2)  # what a build took (paired looks, 26 December 2026)
+            self.assertLess(needs["cores"], job["requires"]["cores"], "SPEC beside other work")
+            self.assertEqual(int(job["env"]["CARGO_BUILD_JOBS"]), needs["cores"], "it takes no more than it asks")
+
     def test_a_harness_that_knows_order_2_alone_gets_no_job_in_another(self):
         with tempfile.TemporaryDirectory(dir=isolation.SCRATCH, ignore_cleanup_errors=True) as tmp:
             gate_file = Path(tmp, "benches/fast/release_gate.py")
