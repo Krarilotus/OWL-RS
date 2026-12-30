@@ -10,6 +10,7 @@ use nrese_reasoner::ReasonerService;
 use super::attribution::attribute_reject_delta;
 use super::command::{MutationCommand, MutationCommitReport};
 use super::disposition::Route;
+use super::early::{EarlyRuns, Step, Stopped};
 use super::error::{MutationError, RejectKind};
 use super::evidence;
 use super::prepare::{Preparation, cached, ground_key};
@@ -31,6 +32,8 @@ mod prepare_tests;
 /// 1. Open an engine transaction. Its writer slot serialises writers; readers never wait.
 /// 2. Apply the command to the transaction. Nothing is visible yet, and the transaction's
 ///    exact delta *is* the preview: no copy of the dataset is made.
+///    Under rules, a `WHERE` that reads what an earlier operation may have moved reads it as the
+///    rules have it then.
 /// 3. Reason: with reasoner v2, the delta executor updates the inferred stack in the same
 ///    transaction; a consistency violation rejects the mutation.
 /// 4. Claim the commit through the [`MutationTicket`]; abort if the caller cancelled.
@@ -389,9 +392,51 @@ impl MutationPipeline {
         let context = self
             .store
             .update_context(envelope.clone(), ticket.evaluation_token());
-        let report = command
-            .apply(&mut tx, requester, &context)
-            .map_err(store_error)?;
+        let memory = self.store.memory_stop();
+        let caller = || write_stop.stopped();
+        let stop = || caller() || memory.exceeded();
+        let room = || memory.room();
+        let operation = nrese_reasoner::eval::OperationStop::new(&stop)
+            .within(&room)
+            .counting_groundings(&preparation.commit_groundings);
+        // A rebuild's own report judges only over a base its record assessed consistent.
+        let replica = self.store.config().replica;
+        let base_consistent = rules.is_some()
+            && matches!(
+                crate::service::Certificate::assessment(tx.base(), replica).rules,
+                crate::ConsistencyStatus::Consistent
+            );
+        let refused = |stopped| match stopped {
+            Stopped::Reasoning(why) => write_stop.interrupted(&memory, why, store_error),
+            Stopped::Refused(error) => store_error(error.into()),
+        };
+        let ground = entry
+            .as_ref()
+            .and_then(|entry| cached(entry, ground_key(tx.base())).cloned());
+        let mut early = EarlyRuns::new(ground);
+        let mut early_error = None;
+        let applied = command.apply(&mut tx, requester, &context, &mut |tx, budget, pattern| {
+            let Some(rules) = &rules else { return Ok(()) };
+            let brought = (preparation.compiled(&self.store, rules, tx))
+                .map_err(store_error)
+                .and_then(|program| {
+                    let step = Step {
+                        program,
+                        operation: &operation,
+                        memory: &Arc::new(envelope.part()),
+                        base_consistent,
+                    };
+                    early.before(&step, tx, budget, pattern).map_err(refused)
+                });
+            brought.map_err(|error| {
+                early_error = Some(error);
+                nrese_sparql::UpdateError::Cancelled
+            })
+        });
+        if let Some(error) = early_error {
+            return Err(error);
+        }
+        let report = applied.map_err(store_error)?;
 
         if let Some(rules) = rules {
             // Reasoner v2: the closure goes into the inferred stack, in this transaction.
@@ -408,34 +453,23 @@ impl MutationPipeline {
             // A cancelled request stops the reasoning; dropping `tx` then discards both
             // the asserted and the inferred changes, and releases the writer.
             // So does the process's memory limit: the commit is refused, not the machine.
-            let memory = self.store.memory_stop();
-            let caller = || write_stop.stopped();
-            let stop = || caller() || memory.exceeded();
-            let room = || memory.room();
-            let operation = nrese_reasoner::eval::OperationStop::new(&stop)
-                .within(&room)
-                .counting_groundings(&preparation.commit_groundings);
             // The violations' list draws on the request's envelope: past it, the list stops
             // and the commit is still rejected (the change is inconsistent either way).
             let report_memory = Arc::new(envelope.part());
-            // A rebuild's own report judges only over a base its record assessed consistent.
-            let replica = self.store.config().replica;
-            let base_consistent = matches!(
-                crate::service::Certificate::assessment(tx.base(), replica).rules,
-                crate::ConsistencyStatus::Consistent
-            );
             #[cfg(any(test, feature = "fault-points"))]
             self.wait_hold(HoldPoint::DeltaReasoning);
-            let (violations, mut materialisation, changed, literal_equality) =
-                crate::reasoning::apply_delta(
-                    program,
+            let (violations, mut materialisation, changed, literal_equality) = early
+                .finish(
+                    &Step {
+                        program,
+                        operation: &operation,
+                        memory: &report_memory,
+                        base_consistent,
+                    },
                     ground_before,
                     &mut tx,
-                    &operation,
-                    &report_memory,
-                    base_consistent,
                 )
-                .map_err(|interrupted| write_stop.interrupted(&memory, interrupted, store_error))?;
+                .map_err(refused)?;
             let rule_violation = !violations.consistent();
             write_stop.check_after_work()?;
             let memory_exceeded = || memory.exceeded();
@@ -504,7 +538,7 @@ impl MutationPipeline {
             // whole list diagnostics (the report's are only the new ones). With no program at
             // hand (an update with no reasoning delta, on a pipeline that caches none: a
             // fresh one, a reopened store's), asked of its base and of the pending version.
-            let lists_left_out = match changed.as_ref().or(ground_before) {
+            let lists_left_out = match changed.as_deref().or(ground_before) {
                 Some(p) => !p.list_diagnostics.is_empty(),
                 None => {
                     self.store.lists_left_out(tx.base())
@@ -544,7 +578,7 @@ impl MutationPipeline {
                             &violation,
                             &tx,
                             None,
-                            changed.as_ref().or(ground_before),
+                            changed.as_deref().or(ground_before),
                             &|| operation.fired(),
                         )
                     })
@@ -846,7 +880,7 @@ impl MutationPipeline {
             if next_key.1 != base_key.1 {
                 *ground = None;
             } else if let Some(program) = changed {
-                *ground = Some((next_key, Arc::new(program)));
+                *ground = Some((next_key, program));
             } else if let Some((at, _)) = ground.as_mut().filter(|(at, _)| *at == base_key) {
                 *at = next_key;
             }

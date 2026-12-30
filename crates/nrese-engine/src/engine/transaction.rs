@@ -741,6 +741,45 @@ impl<'e> Transaction<'e> {
         self.pending.remove_inferred(triple.in_default_graph())
     }
 
+    /// Keeps the asserted changes from here on in a list and says how long it is, a mark for
+    /// [`Self::changes_since`]. Charged as the changes are ([`Self::charge_pending_to`]).
+    pub fn follow_changes(&mut self) -> usize {
+        self.pending.follow()
+    }
+
+    /// The asserted changes since `mark`, in order, each with whether it added the quad.
+    pub fn changes_since(&self, mark: usize) -> &[(EncodedQuad, bool)] {
+        self.pending.changes_since(mark)
+    }
+
+    /// Takes the pending inferred changes back, and the list of asserted ones
+    /// ([`Self::follow_changes`]): the inferred stack is the base's again. For the reasoner's
+    /// caller, before it maintains the stack anew.
+    pub fn forget_inferred(&mut self) {
+        self.pending.forget_inferred();
+    }
+
+    /// [`Self::take_over_inferred`] for the quads asserted since `mark` alone.
+    pub fn settle_inferred_since(&mut self, mark: usize) {
+        self.pending.settle_inferred_since(mark);
+    }
+
+    /// A transaction over `state`, a pending state of this one, for the reasoner to work out what
+    /// changes after it move. Never committed: it holds no writer slot.
+    pub fn uncommitted_over(&self, state: &Snapshot) -> Transaction<'e> {
+        Transaction {
+            pending: Pending::over(state.clone()),
+            engine: self.engine,
+            _slot: None,
+            after: OnceLock::new(),
+            note: None,
+            told: None,
+            reading: self.reading,
+            vouched: None,
+            watched_value: None,
+        }
+    }
+
     /// Pending inferred inserts.
     pub fn inferred_inserted(&self) -> impl Iterator<Item = EncodedTriple> + '_ {
         self.pending
@@ -759,8 +798,9 @@ impl<'e> Transaction<'e> {
             .map(|&quad| quad.into())
     }
 
-    /// Enforces disjointness: inferred quads that end up asserted leave the inferred stack.
-    fn take_over_inferred(&mut self) {
+    /// Enforces disjointness: inferred quads that end up asserted leave the inferred stack. The
+    /// commit does; before it, a quad retracted later would show its old copy again.
+    pub fn take_over_inferred(&mut self) {
         self.pending.take_over_inferred();
     }
 

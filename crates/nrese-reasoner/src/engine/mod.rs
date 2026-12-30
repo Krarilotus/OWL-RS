@@ -26,17 +26,19 @@ mod explain;
 mod maintain;
 mod materialise;
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use nrese_engine::{
     EncodedQuad, EncodedTriple, GraphSelector, QuadPattern, ReadModel, Snapshot, TermId, TermKind,
+    Transaction,
 };
 use nrese_rdf::{DatatypeRef, LiteralRef, NamedNodeRef, TermRef};
 
 use crate::RuleProgram;
 use crate::batch::Schema;
 use crate::delta;
-use crate::eval::GroundProgram;
+use crate::eval::{GroundProgram, Reach, Surroundings};
 use crate::ir::{Rule, Triple, Vocabulary};
 use crate::lists::ListVocabulary;
 use crate::unnamed::UnnamedVocabulary;
@@ -154,6 +156,103 @@ impl Program {
             schema: &self.schema,
             equality: self.same_as,
         }
+    }
+
+    /// Adds to `reach` what `changes` of `tx` may move of its inferred statements, by `ground`,
+    /// the rules of the state `before` them, whose own inferences are right but for `reach`.
+    /// Another state takes a new `reach`.
+    pub fn moved_by(
+        &self,
+        ground: &GroundProgram,
+        before: &Snapshot,
+        tx: &Transaction<'_>,
+        changes: impl IntoIterator<Item = (EncodedQuad, bool)>,
+        reach: &mut Reach,
+    ) {
+        let mut changes = changes.into_iter().peekable();
+        if changes.peek().is_none() {
+            return;
+        }
+        if self.hide_unnamed_classes {
+            // Which classes are left out is asked of the whole state.
+            return reach.give_up();
+        }
+        // Which terms are equal is asked of the state before, whose indexes find it: a change that
+        // could make or part two moves everything. (`tx` is searched change by change, for each.)
+        // As stored, each term with an equal one stands at an end of such a statement.
+        let before = before.stored();
+        let stated = |subject: Option<u64>, predicate: u64, object: Option<u64>| {
+            let pattern = QuadPattern {
+                subject: subject.map(TermId::from_raw),
+                predicate: Some(TermId::from_raw(predicate)),
+                object: object.map(TermId::from_raw),
+                ..QuadPattern::all()
+            };
+            before.quads_for_pattern_in(ReadModel::Materialised, &pattern)
+        };
+        // The terms asked for and whether another is equal to one, remembered up to a bound, also for
+        // the next changes of the same state. Where fewer statements say so than there are changes to
+        // ask for, these are read instead.
+        const REMEMBERED: usize = 1 << 16;
+        let most = changes.size_hint().0.min(REMEMBERED / 2);
+        let mut names = std::mem::take(&mut reach.names);
+        if let Some(same_as) = self.same_as
+            && !names.whole
+            && names.read < most
+        {
+            names.known.clear();
+            let mut all = stated(None, same_as, None);
+            for quad in all.by_ref().take(most) {
+                if quad.subject != quad.object {
+                    let both = [(quad.subject.raw(), true), (quad.object.raw(), true)];
+                    names.known.extend(both);
+                }
+            }
+            names.read = most;
+            names.whole = all.next().is_none();
+        }
+        let whole = names.whole;
+        let some_equal = !whole || !names.known.is_empty();
+        let names = RefCell::new(names);
+        let equal = self.same_as.map(|same_as| {
+            let names = &names;
+            move |term: u64| {
+                let mut names = names.borrow_mut();
+                let known = &mut names.known;
+                if let Some(&equal) = known.get(&term) {
+                    return equal;
+                }
+                if whole {
+                    return false;
+                }
+                let equal = (stated(Some(term), same_as, None))
+                    .chain(stated(None, same_as, Some(term)))
+                    .any(|quad| quad.subject != quad.object);
+                if known.len() < REMEMBERED {
+                    known.insert(term, equal);
+                }
+                equal
+            }
+        });
+        let around = Surroundings {
+            feeds_rules: &|fact| self.rules().is_program_fact(fact),
+            axiom: &|fact| self.axioms.binary_search(fact).is_ok(),
+            rdf_type: self.rdf_type,
+            same_as: self.same_as,
+            equal: (equal.as_ref().filter(|_| some_equal))
+                .map(|equal| equal as &dyn Fn(u64) -> bool),
+        };
+        let changes = changes.map(|(quad, added)| {
+            let fact = triple(quad);
+            // Stated in any graph, a fact has no inferred copy in the default graph: one goes when
+            // it is stated in a named graph, and may come when it is taken back.
+            let copy = || encode(fact).in_default_graph();
+            let goes =
+                !quad.graph.is_default_graph() && tx.contains_in(ReadModel::Inferred, &copy());
+            (fact, !added || goes)
+        });
+        ground.reached_by(&around, changes, reach);
+        reach.names = names.into_inner();
     }
 
     /// Compiles `program` against the engine dictionary; `intern` gives ids to the

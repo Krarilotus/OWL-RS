@@ -19,7 +19,11 @@ use super::ir::Triple;
 use super::ir::{Atom, Guard, Head, OWL, RDF, RDFS, Rule, Term, Vocabulary};
 use super::lists::{Facts, ListVocabulary};
 
+mod reach;
 mod witness_index;
+
+pub use reach::Reach;
+pub(crate) use reach::Surroundings;
 pub(crate) use witness_index::WitnessIndex;
 
 /// Driver matches per parallel work unit.

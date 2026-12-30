@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use nrese_engine::Transaction;
-use nrese_sparql::{CancellationToken, UpdateOptions, apply_update_with_writes};
+use nrese_sparql::{BeforeWhere, CancellationToken, UpdateOptions, apply_update_with_writes};
 
 use crate::backup::{DatasetRestoreReport, DatasetRestoreRequest, apply_restore};
 use crate::error::StoreError;
@@ -100,11 +100,14 @@ impl MutationCommand {
     /// (for the clearest error); then every graph `tx` changes is checked against the
     /// requester's write scope, so no command, present or future, changes a graph its
     /// requester may not write.
-    pub(crate) fn apply(
+    ///
+    /// `before_where` is called before each `WHERE` that reads inferred statements.
+    pub(crate) fn apply<'t>(
         &self,
-        tx: &mut Transaction<'_>,
+        tx: &mut Transaction<'t>,
         requester: &crate::Requester,
         context: &UpdateContext<'_>,
+        before_where: &mut BeforeWhere<'_, Transaction<'t>>,
     ) -> Result<MutationCommitReport, StoreError> {
         match self {
             Self::Restore(_) => requester.write.require_all("a restore")?,
@@ -117,21 +120,22 @@ impl MutationCommand {
             Self::GraphDelete(target) => require_writable(requester, target)?,
             Self::Update(_) | Self::Statements(_) | Self::Delta(_) => {}
         }
-        let report = self.apply_unchecked(tx, requester, context)?;
+        let report = self.apply_unchecked(tx, requester, context, before_where)?;
         if let Some(writable) = requester.write.access() {
             check_writable(tx, writable)?;
         }
         Ok(report)
     }
 
-    fn apply_unchecked(
+    fn apply_unchecked<'t>(
         &self,
-        tx: &mut Transaction<'_>,
+        tx: &mut Transaction<'t>,
         requester: &crate::Requester,
         context: &UpdateContext<'_>,
+        before_where: &mut BeforeWhere<'_, Transaction<'t>>,
     ) -> Result<MutationCommitReport, StoreError> {
-        let mut update = |tx: &mut Transaction<'_>, request: &SparqlUpdateRequest| {
-            apply_sparql_update(tx, request, requester, context)
+        let mut update = |tx: &mut Transaction<'t>, request: &SparqlUpdateRequest| {
+            apply_sparql_update_after(tx, request, requester, context, before_where)
         };
         match self {
             Self::Update(request) => {
@@ -266,6 +270,18 @@ pub(crate) fn apply_sparql_update<T: nrese_sparql::UpdateTarget>(
     requester: &crate::Requester,
     context: &UpdateContext<'_>,
 ) -> Result<(), StoreError> {
+    apply_sparql_update_after(tx, request, requester, context, &mut |_, _, _| Ok(()))
+}
+
+/// [`apply_sparql_update`], `before_where` called before each `WHERE` that reads inferred
+/// statements.
+fn apply_sparql_update_after<T: nrese_sparql::UpdateTarget>(
+    tx: &mut T,
+    request: &SparqlUpdateRequest,
+    requester: &crate::Requester,
+    context: &UpdateContext<'_>,
+    before_where: &mut BeforeWhere<'_, T>,
+) -> Result<(), StoreError> {
     use crate::query_executor::{ParseCharge, parse_error};
     use nrese_sparql::compat::parse_update_charged as parse;
     // Parse and the WHERE's evaluation are charged to one envelope, as a query's parse and
@@ -320,7 +336,7 @@ pub(crate) fn apply_sparql_update<T: nrese_sparql::UpdateTarget>(
     requester.read.told(
         crate::EntryPoint::UpdateWhere,
         || memory.clone(),
-        apply_update_with_writes(tx, &update, &options, &context.memory).map_err(
+        apply_update_with_writes(tx, &update, &options, &context.memory, before_where).map_err(
             |error| match error {
                 nrese_sparql::UpdateError::Forbidden(graph) => crate::Refusal::Write(graph).into(),
                 error => StoreError::from(error),

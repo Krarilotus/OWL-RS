@@ -225,7 +225,13 @@ fn a_missing_right_is_told_before_the_memory() {
             writable: all_but(&["d", "e"]),
             ..UpdateOptions::default()
         };
-        let result = apply_update_with_writes(&mut tx, &update(&text), &options, &writes);
+        let result = apply_update_with_writes(
+            &mut tx,
+            &update(&text),
+            &options,
+            &writes,
+            &mut |_, _, _| Ok(()),
+        );
         let told = match &result {
             Ok(()) => "nothing".to_owned(),
             Err(UpdateError::Forbidden(graph)) => (graph.to_string())

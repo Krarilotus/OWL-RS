@@ -33,7 +33,7 @@
 use std::sync::Arc;
 
 use hashbrown::HashSet;
-use nrese_exec::{Budget, Reservation};
+use nrese_exec::{Budget, ChargedVec, Reservation};
 
 use crate::engine::{ReadModel, Snapshot, Stack};
 use crate::error::{EngineError, EngineResult};
@@ -201,6 +201,8 @@ pub(in crate::engine) struct Pending {
     base: Snapshot,
     asserted: Delta,
     inferred: Delta,
+    /// The asserted changes in order, each with whether it added, from [`Self::follow`] on.
+    trail: Option<ChargedVec<(EncodedQuad, bool)>>,
     /// Bumped by every write (whether it changed anything or not): a pending snapshot made at
     /// one generation is the pending snapshot until the next (the transaction's memo, DUR-6).
     generation: u64,
@@ -235,6 +237,7 @@ impl Pending {
             base,
             asserted: Delta::default(),
             inferred: Delta::default(),
+            trail: None,
             generation: 0,
             memo: parking_lot::Mutex::new(None),
             charge: None,
@@ -306,15 +309,17 @@ impl Pending {
     ) -> EngineResult<bool> {
         // A write, refused or not: the kept pending snapshot goes (DUR-6).
         self.changed();
+        self.reserve_trail()?;
         let Some(charge) = &mut self.charge else {
             return Ok(self.insert_asserted(quad));
         };
         let base = &self.base;
-        self.asserted.try_insert(
+        let changed = self.asserted.try_insert(
             quad,
             || base.stack_contains(Stack::Asserted, &quad),
             &mut charge.held,
-        )
+        )?;
+        Ok(self.trailed(quad, true, changed))
     }
 
     /// [`Self::remove_asserted`], its growth charged as [`Self::try_insert_asserted`]'s is.
@@ -323,23 +328,25 @@ impl Pending {
         quad: EncodedQuad,
     ) -> EngineResult<bool> {
         self.changed();
+        self.reserve_trail()?;
         let Some(charge) = &mut self.charge else {
             return Ok(self.remove_asserted(quad));
         };
         let base = &self.base;
-        self.asserted.try_remove(
+        let changed = self.asserted.try_remove(
             quad,
             || base.stack_contains(Stack::Asserted, &quad),
             &mut charge.held,
-        )
+        )?;
+        Ok(self.trailed(quad, false, changed))
     }
 
     /// Retracts every asserted quad matching `pattern` (SPARQL `CLEAR`/`DROP`, GSP `PUT`/
     /// `DELETE`): the base's, into the deletes, and the pending inserts'. Returns how many were
     /// visible, and so removed. The deletes' growth is charged to the attached budget before it
-    /// happens, as [`Self::try_remove_asserted`]'s; nothing else is allocated, whatever the
-    /// number of matches. Refused ([`EngineError::MemoryLimit`]) part way, the quads before the
-    /// refusal stay removed: the caller drops the transaction.
+    /// happens, as [`Self::try_remove_asserted`]'s; beside it only the list of changes grows, where
+    /// one is kept ([`Self::follow`]). Refused ([`EngineError::MemoryLimit`]) part way, the quads
+    /// before the refusal stay removed: the caller drops the transaction.
     pub(in crate::engine) fn try_remove_matching(
         &mut self,
         pattern: &QuadPattern,
@@ -349,8 +356,14 @@ impl Pending {
             base,
             asserted,
             charge,
+            trail,
             ..
         } = self;
+        if let Some(trail) = trail {
+            for &quad in asserted.inserts.iter().filter(|quad| pattern.matches(quad)) {
+                trail.push((quad, false))?;
+            }
+        }
         let pending = asserted.inserts.len();
         asserted.inserts.retain(|quad| !pattern.matches(quad));
         let mut removed = (pending - asserted.inserts.len()) as u64;
@@ -364,6 +377,9 @@ impl Pending {
                 && asserted.deletes.len() >= asserted.deletes.capacity()
             {
                 asserted.reserve(Table::Deletes, 1, &mut charge.held)?;
+            }
+            if let Some(trail) = trail {
+                trail.push((quad, false))?;
             }
             asserted.deletes.insert(quad);
             removed += 1;
@@ -384,6 +400,69 @@ impl Pending {
     fn changed(&mut self) {
         self.generation += 1;
         *self.memo.get_mut() = None;
+    }
+
+    /// Keeps the asserted changes from here on in a list ([`Self::changes_since`]), charged to the
+    /// attached budget, and says how long it is: a mark. A transaction nobody follows keeps none.
+    pub(in crate::engine) fn follow(&mut self) -> usize {
+        let trail = self.trail.get_or_insert_with(|| {
+            let budget = self
+                .charge
+                .as_ref()
+                .map(|charge| Arc::clone(&charge.budget));
+            ChargedVec::new(budget.unwrap_or_else(|| Arc::new(Budget::unlimited())))
+        });
+        trail.len()
+    }
+
+    /// The asserted changes made since `mark` ([`Self::follow`]), in order, each with whether it
+    /// added the quad. One that was taken back stands there twice.
+    pub(in crate::engine) fn changes_since(&self, mark: usize) -> &[(EncodedQuad, bool)] {
+        (self.trail.as_ref()).map_or(&[], |trail| &trail[mark..])
+    }
+
+    /// Room in the list, where one is kept, for one more change.
+    fn reserve_trail(&mut self) -> EngineResult<()> {
+        if let Some(trail) = &mut self.trail {
+            trail.reserve(1)?;
+        }
+        Ok(())
+    }
+
+    /// `changed`, noted in the list where one is kept.
+    fn trailed(&mut self, quad: EncodedQuad, added: bool, changed: bool) -> bool {
+        if changed && let Some(trail) = &mut self.trail {
+            (trail.push((quad, added))).expect("room reserved, or no budget that refuses it");
+        }
+        changed
+    }
+
+    /// Takes the inferred changes back, and the list of asserted ones ([`Self::follow`]), with
+    /// their memory: the inferred stack is the base's again.
+    pub(in crate::engine) fn forget_inferred(&mut self) {
+        self.trail = None;
+        if !self.inferred.is_empty() {
+            self.changed();
+            self.inferred = Delta::default();
+        }
+    }
+
+    /// Drops the inferred copies of the quads asserted since `mark`, as the commit drops every
+    /// one ([`Self::take_over_inferred`]). An asserted quad hides its inferred copy; retracted
+    /// later, it would show it again, though nothing may support it any more. (An inferred
+    /// quad added while it is asserted is refused: [`Self::insert_inferred`].)
+    pub(in crate::engine) fn settle_inferred_since(&mut self, mark: usize) {
+        self.changed();
+        let base = &self.base;
+        for (quad, added) in self.trail.iter().flat_map(|trail| &trail[mark..]) {
+            // (Not by `remove_inferred`: a copy that is hidden isn't there for it.)
+            if *added
+                && (self.asserted).contains(quad, || base.stack_contains(Stack::Asserted, quad))
+            {
+                (self.inferred).remove(*quad, || base.stack_contains(Stack::Inferred, quad));
+            }
+        }
+        debug_assert!(self.shadowed_inferred().next().is_none());
     }
 
     /// The writes so far ([`Self::generation`]'s field).
@@ -435,6 +514,7 @@ impl Pending {
             base,
             asserted,
             inferred,
+            trail: _,
             generation: _,
             memo,
             charge,
@@ -639,8 +719,10 @@ impl Pending {
     pub(in crate::engine) fn insert_asserted(&mut self, quad: EncodedQuad) -> bool {
         self.changed();
         let base = &self.base;
-        self.asserted
-            .insert(quad, || base.stack_contains(Stack::Asserted, &quad))
+        let changed = self
+            .asserted
+            .insert(quad, || base.stack_contains(Stack::Asserted, &quad));
+        self.trailed(quad, true, changed)
     }
 
     /// Retracts an asserted quad; returns whether it changed anything. Inferred quads are
@@ -648,8 +730,10 @@ impl Pending {
     pub(in crate::engine) fn remove_asserted(&mut self, quad: EncodedQuad) -> bool {
         self.changed();
         let base = &self.base;
-        self.asserted
-            .remove(quad, || base.stack_contains(Stack::Asserted, &quad))
+        let changed = self
+            .asserted
+            .remove(quad, || base.stack_contains(Stack::Asserted, &quad));
+        self.trailed(quad, false, changed)
     }
 
     /// Adds an inferred quad: `false` if it is already inferred, or asserted.

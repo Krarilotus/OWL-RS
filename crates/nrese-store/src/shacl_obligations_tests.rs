@@ -388,6 +388,7 @@ fn in_transaction(stored: &str, update: &str, check: impl FnOnce(&Transaction<'_
             &mut tx,
             &Requester::all(),
             &store.update_context(store.envelope(None), &cancellation),
+            &mut |_, _, _| Ok(()),
         )
         .expect("the update");
     let iri = graph_iri(DEFAULT_SHAPES_GRAPH).expect("an IRI");
