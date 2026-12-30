@@ -3,7 +3,6 @@
 //! and inline data.
 
 use std::collections::HashSet;
-use std::iter::once;
 use std::mem::take;
 
 use nrese_rdf::vocab::rdf;
@@ -54,6 +53,14 @@ pub(super) enum Verb {
 pub(super) struct Focused<T> {
     focus: T,
     patterns: Vec<TripleOrPath>,
+}
+
+/// A term that adds none.
+impl<T> From<T> for Focused<T> {
+    fn from(focus: T) -> Self {
+        let patterns = Vec::new();
+        Self { focus, patterns }
+    }
 }
 
 type PropertyList = Vec<(Verb, Vec<Focused<ReifiedTerm>>)>;
@@ -517,13 +524,16 @@ impl<'a> Parser<'a> {
         out: &mut Vec<TripleOrPath>,
     ) -> ParseResult<()> {
         let mut added = subject.patterns;
-        let objects = properties.iter_mut().flat_map(|(_, objects)| objects);
-        for end in once(&mut added).chain(objects.map(|object| &mut object.patterns)) {
+        let mut lift = |end: &mut Vec<TripleOrPath>| {
             let path = |p: &TripleOrPath| matches!(p, TripleOrPath::Path { .. });
             if let Some(last) = end.iter().rposition(path) {
                 let before = aside.as_deref_mut().unwrap_or(&mut *out);
                 before.extend(end.drain(..=last));
             }
+        };
+        lift(&mut added);
+        for (_, objects) in &mut properties {
+            objects.iter_mut().for_each(|o| lift(&mut o.patterns));
         }
         let mut subject = Some(subject.focus);
         let verbs = properties.len();
@@ -550,8 +560,10 @@ impl<'a> Parser<'a> {
                     let one = matches!(&v, Verb::Path(PropertyPathExpression::NamedNode(_)))
                         && object.focus.reifiers.is_empty();
                     if none || one {
-                        out.append(&mut added);
-                        out.extend(object.patterns);
+                        if !none {
+                            out.append(&mut added);
+                            out.extend(object.patterns);
+                        }
                         self.add_triple_or_path(s, v, object.focus, out)?;
                         continue;
                     }
@@ -656,7 +668,9 @@ impl<'a> Parser<'a> {
         let node = self.graph_node(paths)?;
         let annotation = self.annotation(paths)?;
         let mut patterns = node.patterns;
-        patterns.extend(annotation.patterns);
+        if !annotation.patterns.is_empty() {
+            patterns.extend(annotation.patterns);
+        }
         Ok(Focused {
             focus: ReifiedTerm {
                 term: node.focus,
@@ -674,10 +688,7 @@ impl<'a> Parser<'a> {
         if self.at_triples_node() {
             return self.triples_node(paths);
         }
-        Ok(Focused {
-            focus: self.var_or_term()?,
-            patterns: Vec::new(),
-        })
+        Ok(self.var_or_term()?.into())
     }
 
     /// `[` with properties or `(` with members (not `[]` or `()`).
@@ -700,11 +711,7 @@ impl<'a> Parser<'a> {
             self.expect("]")?;
             let node = TermPattern::from(self.fresh_blank_node()?);
             let mut patterns = Vec::new();
-            let subject = Focused {
-                focus: node.clone(),
-                patterns: Vec::new(),
-            };
-            self.add_properties(subject, properties, None, &mut patterns)?;
+            self.add_properties(node.clone().into(), properties, None, &mut patterns)?;
             Focused {
                 focus: node,
                 patterns,
@@ -871,10 +878,7 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b'(') {
             return Err(self.expected("a term of a reified triple"));
         }
-        Ok(Focused {
-            focus: self.var_or_term()?,
-            patterns: Vec::new(),
-        })
+        Ok(self.var_or_term()?.into())
     }
 
     /// `~` and an optional reifier (a variable, IRI or blank node; a fresh blank node if
@@ -896,10 +900,7 @@ impl<'a> Parser<'a> {
 
     /// `Annotation(Path)`: reifiers and `{| … |}` blocks after an object.
     fn annotation(&mut self, paths: bool) -> ParseResult<Focused<Vec<TermPattern>>> {
-        let mut out = Focused {
-            focus: Vec::new(),
-            patterns: Vec::new(),
-        };
+        let mut out = Focused::from(Vec::new());
         // One reifier may have several blocks: no path in a later one's brackets parts them.
         let mut aside = Vec::new();
         loop {
@@ -909,8 +910,10 @@ impl<'a> Parser<'a> {
                 self.require_sparql_12("annotations")?;
                 self.fresh_blank_node()?.into()
             } else {
-                aside.append(&mut out.patterns);
-                out.patterns = aside;
+                if !aside.is_empty() {
+                    aside.append(&mut out.patterns);
+                    out.patterns = aside;
+                }
                 return Ok(out);
             };
             if self.eat("{|") {
@@ -920,11 +923,8 @@ impl<'a> Parser<'a> {
                 let properties = self.property_list(paths, true)?;
                 self.expect("|}")?;
                 self.leave();
-                let subject = Focused {
-                    focus: reifier.clone(),
-                    patterns: Vec::new(),
-                };
-                self.add_properties(subject, properties, Some(&mut aside), &mut out.patterns)?;
+                let (subject, before) = (reifier.clone().into(), Some(&mut aside));
+                self.add_properties(subject, properties, before, &mut out.patterns)?;
             }
             out.focus.push(reifier);
         }
