@@ -1,0 +1,3 @@
+PREFIX e: <http://example.org/fast/>
+PREFIX bds: <http://www.bigdata.com/rdf/search#>
+SELECT * WHERE { { ?l bds:search "rare" } { ?l bds:search "rar*" } { ?s e:label ?l } { ?s a e:C } { ?s e:p ?v } }
