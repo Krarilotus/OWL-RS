@@ -21,6 +21,10 @@ pub use datatype::{DATA_IRIS, Datatype, Facet, VALUED_DATATYPES};
 pub use line::{Cut, Line, Segment};
 pub use rational::{NumberError, Rational};
 pub use regular::PatternError;
+/// The expressions of XPath's functions, read into what their user builds of them.
+pub mod xpath {
+    pub use super::regular::{Build, CharSet, Flags, Look, PatternError, Refused, read};
+}
 pub use set::{Count, ValueSet, facet};
 pub use texts::MAX_PATTERNS;
 pub use value::{LiteralError, Value, is_ill_typed_outside_map};
