@@ -40,21 +40,26 @@ pub(super) fn without(inner: GraphPattern, there: GraphPattern) -> GraphPattern 
     }
 }
 
-/// How many kinds of branches are held against one another ([`beside`]).
-const KINDS: usize = 4;
+/// How many kinds of branches are held against one another ([`beside`]): as many as three nodes give that may each be
+/// unnamed.
+const KINDS: usize = 7;
+
+/// A kind of branches: the names that each has a value for, and the branches.
+type Kind<'b> = (Vec<Variable>, Vec<&'b Branch>);
 
 /// `branches` by the names that `own` says each has a value for, those with the most of all `of` first. Past a few
-/// kinds by the names that the last have in common.
+/// kinds by the names that the last have in common: then a row can come too seldom, and with them it says so.
 pub(super) fn kinds<'b>(
     branches: impl Iterator<Item = &'b Branch>,
     of: usize,
     own: impl Fn(&Branch) -> Vec<Variable>,
-) -> impl Iterator<Item = (Vec<Variable>, Vec<&'b Branch>)> {
+) -> (Vec<Kind<'b>>, bool) {
     let mut kinds: BTreeMap<(usize, Vec<Variable>), Vec<&Branch>> = BTreeMap::new();
     let key = |own: Vec<Variable>| (of - own.len(), own);
     for b in branches {
         kinds.entry(key(own(b))).or_default().push(b);
     }
+    let many = kinds.len() > KINDS;
     while kinds.len() > KINDS
         && let Some(((_, last), more)) = kinds.pop_last()
         && let Some(((_, mut own), branches)) = kinds.pop_last()
@@ -63,40 +68,44 @@ pub(super) fn kinds<'b>(
         let kind = kinds.entry(key(own)).or_default();
         kind.extend(branches.into_iter().chain(more));
     }
-    kinds
+    let kinds = kinds
         .into_iter()
-        .map(|((_, own), branches)| (own, branches))
+        .map(|((_, own), branches)| (own, branches));
+    (kinds.collect(), many)
 }
 
 /// The rows that only the rewriting finds (design §3): of each kind of branches the names it has a value for,
-/// and its answers; those with more names first. `less`: without what the pattern as written has.
+/// and its answers; those with more names first. `there`: the pattern as written, whose rows are left out.
 ///
 /// A row is told apart by the names of its own kind, and left out where one of an earlier kind has the same
 /// values in all the names that both have, for the two may be one solution. So any two that stay are two
 /// solutions in every model.
 pub(super) fn beside(
-    mut kinds: Vec<(Vec<Variable>, GraphPattern)>,
-    less: impl Fn(GraphPattern) -> GraphPattern,
+    kinds: &[(Vec<Variable>, GraphPattern)],
+    there: &GraphPattern,
 ) -> Vec<GraphPattern> {
-    if kinds.len() == 1 {
-        let once = kinds
-            .pop()
-            .map(|(names, answers)| less(answers_of(answers, names)));
-        return once.into_iter().collect();
-    }
-    let (mut found, mut rows): (Vec<GraphPattern>, _) = (Vec::new(), Vec::new());
-    for (i, (names, answers)) in kinds.iter().enumerate() {
-        // All of these names, and more: whatever it finds has the row, counted or not.
-        let more = |j: &usize| names.iter().all(|v| kinds[*j].0.contains(v));
-        let mut own = less(answers_of(answers.clone(), names.clone()));
-        for j in (0..i).filter(more) {
-            own = without(own, kinds[j].1.clone());
-        }
-        let others = (0..i).filter(|j| !more(j));
-        rows.push(others.fold(own.clone(), |own, j| without(own, found[j].clone())));
-        found.push(own);
-    }
-    rows
+    // Whether `j` has all the names of `i`, and more: whatever it finds has the row, counted or not.
+    let more = |i: usize, j: usize| kinds[i].0.iter().all(|v| kinds[j].0.contains(v));
+    // The rows of `i` alone. `within` the exclusion of another kind, a name that only that one has is put in there: what
+    // these are held against hands out their own names.
+    let alone = |i: usize, within: bool| {
+        let (names, answers) = &kinds[i];
+        let held = |p: &GraphPattern| match within {
+            true => GraphPattern::Project {
+                inner: Box::new(p.clone()),
+                variables: names.clone(),
+            },
+            false => p.clone(),
+        };
+        let rows = without(answers_of(answers.clone(), names.clone()), held(there));
+        let above = (0..i).filter(|&j| more(i, j));
+        above.fold(rows, |rows, j| without(rows, held(&kinds[j].1)))
+    };
+    let rows = |i: usize| {
+        let others = (0..i).filter(|&j| !more(i, j));
+        others.fold(alone(i, false), |rows, j| without(rows, alone(j, true)))
+    };
+    (0..kinds.len()).map(rows).collect()
 }
 
 /// `branch` without the alternative that makes it `cq` as written, if one does: the pattern itself has those

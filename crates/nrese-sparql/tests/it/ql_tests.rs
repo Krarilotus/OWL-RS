@@ -467,6 +467,78 @@ fn a_pattern_counts_solutions_where_a_label_joins_others() {
     assert_eq!(rows(&e, &query, &on()), ["true"], "{query}");
 }
 
+/// Spec (docs/design/ql-rewriting.md §3): three nodes of a pattern that may each be unnamed leave a fourth's matches
+/// apart, whoever else is in the data; with more the answer says that a row may come too seldom, and under a negation
+/// that it may be wrong.
+#[test]
+fn beside_a_shared_label_several_unnamed_nodes_keep_the_counts() {
+    let some = |p: &str| {
+        format!(
+            ":C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :{p} ; owl:someValuesFrom owl:Thing ] . "
+        )
+    };
+    let axioms = |of: &[&str]| of.iter().map(|p| some(p)).collect::<String>();
+    let data = ":a a :C ; :r :u , :v . ";
+    for more in ["", ":b a :C ."] {
+        let e = engine(&format!("{}{data}{more}", axioms(&["p", "q", "r"])));
+        let query = "SELECT ?x WHERE { ?x :p _:m ; :q _:n ; :r _:o . ?x :e* ?y . ?y :r _:o }";
+        let a = rows(&e, query, &on()).into_iter().filter(|r| r == "?x=<a>");
+        assert_eq!(a.count(), 2, "{more}");
+    }
+    let e = engine(&format!(
+        "{}{data} :b a :C .",
+        axioms(&["p", "q", "r", "s"])
+    ));
+    let body = "?x :p _:m ; :q _:n ; :s [] ; :r _:o . ?x :e* ?y . ?y :r _:o";
+    let three = "?x :p _:m ; :q [] ; :r [] . ?x :e* :a . ?x :p _:m";
+    for (query, word) in [
+        (format!("SELECT ?x WHERE {{ {three} }}"), "complete"),
+        (format!("SELECT ?x WHERE {{ {body} }}"), "sound-only"),
+        (
+            format!("ASK {{ FILTER NOT EXISTS {{ SELECT ?x WHERE {{ {body} }} OFFSET 2 }} }}"),
+            "unsound",
+        ),
+    ] {
+        let report = nrese_sparql::ql_report(&e.snapshot(), &parse(&query), &on()).unwrap();
+        assert_eq!(report.unwrap().completeness.as_str(), word, "{query}");
+    }
+}
+
+/// Spec (docs/design/ql-rewriting.md §3): a count doesn't hang on how a blank node is called.
+#[test]
+fn a_count_stays_where_a_blank_node_is_renamed() {
+    let e = engine(
+        ":C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :s ; owl:someValuesFrom owl:Thing ] .
+         :D rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom owl:Thing ] .
+         :s rdfs:subPropertyOf :p , [ owl:inverseOf :r ] .
+         :a a :C ; :p :m1 . :m1 a :D ; :r :n2 . :d a :D .",
+    );
+    for m in ["_:m", "_:z"] {
+        let query = format!("SELECT ?x WHERE {{ ?x :p {m} . {m} :r _:n . ?x :e* ?k . ?k :p {m} }}");
+        assert_eq!(rows(&e, &query, &on()), ["?x=<a>"; 2], "{query}");
+    }
+}
+
+/// Spec (docs/design/ql-rewriting.md §3): whether a pattern counts its solutions hangs on that pattern: not on a search
+/// elsewhere in the query, nor on what an `OFFSET` elsewhere asks for.
+#[test]
+fn what_stands_elsewhere_changes_no_count() {
+    let e = engine(
+        ":C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom owl:Thing ] .
+         :any owl:equivalentProperty owl:topObjectProperty .
+         :a a :C ; :q :u , :v ; :r :o .",
+    );
+    let score = "<http://www.ontotext.com/owlim/lucene#score>";
+    let body = "?x :p _:m . ?x :q [] . ?x :e* :a . ?x :p _:m";
+    for query in [
+        format!("ASK {{ {body} }} OFFSET 1"),
+        format!("ASK {{ {{ {body} }} UNION {{ :s {score} [] }} }} OFFSET 1"),
+        "ASK { :a :r _:m . :a :e* :a . :a :r _:m . :a :any :o } LIMIT 1".to_owned(),
+    ] {
+        assert_eq!(rows(&e, &query, &on()), ["true"], "{query}");
+    }
+}
+
 /// Spec (docs/design/ql-rewriting.md §2, §5): a blank node label on both sides of a property path is one node, also
 /// where each side has as many nodes without a name as one pattern may have, and along several paths.
 #[test]

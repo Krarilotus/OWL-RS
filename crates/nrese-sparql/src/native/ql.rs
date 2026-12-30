@@ -31,7 +31,7 @@ use nrese_sparql_syntax::internal;
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 use nrese_sparql_syntax::visit::Node;
 
-use self::counts::{beside, beyond, binds, kinds, without};
+use self::counts::{beside, beyond, binds, kinds};
 use self::groups::{
     as_bound, as_variables, ends, entered, free, holds, is_written, opened, plain, shared_blanks,
 };
@@ -426,9 +426,12 @@ impl Rewriter<'_> {
             }
             P::Distinct { inner } => {
                 // With a name that nobody reads, a row with its value and one without would both stay.
-                let mut unread = false;
-                inner.on_in_scope_variable(|v| unread |= !needed.contains(v));
-                let set = set || self.joined == 0 || !unread;
+                let all_read = || {
+                    let mut unread = false;
+                    inner.on_in_scope_variable(|v| unread |= !needed.contains(v));
+                    !unread
+                };
+                let set = set || self.joined == 0 || all_read();
                 P::Distinct {
                     inner: boxed(self.walk(inner, needed, set)),
                 }
@@ -686,14 +689,19 @@ impl Rewriter<'_> {
         self.report.branches += rewriting.branches.len();
         self.report.atoms += rewriting.size();
         // Where each solution counts, a blank node tells them apart as a name does: it is the variable that evaluation
-        // reads it as, in what is added and in what that is compared with. Not beside a search: a statement about
-        // no named node only asks there whether there is one.
+        // reads it as, in what is added and in what that is compared with. Not one that a search of this pattern takes.
         let mut there = Cow::Borrowed(&original);
         let label = |t: &TermPattern| match t {
             TermPattern::BlankNode(b) => Some(b.clone()),
             _ => None,
         };
-        if counts && !self.searches {
+        if counts {
+            let mut taken = Vec::new();
+            for (t, _) in patterns.iter().zip(&places).filter(|(_, free)| !**free) {
+                self::groups::blank_nodes(&t.subject, &mut taken);
+                self::groups::blank_nodes(&t.object, &mut taken);
+            }
+            let label = |t: &TermPattern| label(t).filter(|b| !taken.contains(b));
             let labels = terms.iter().filter_map(label).collect();
             as_variables(there.to_mut(), &labels, &self.open);
             for t in terms.iter_mut() {
@@ -732,11 +740,11 @@ impl Rewriter<'_> {
         // What the bag form adds comes from the branches other than the pattern as written: that one's rows are the
         // materialised ones, all taken already. Each by the names it has a value for, where each solution counts;
         // else all by those handed out.
-        let own = |b: &Branch| {
+        let own = |b: Option<&Branch>| {
             let own = terms.iter().zip(0u32..).filter_map(|(t, v)| match t {
                 TermPattern::Variable(t)
                     if !cq.existential[v as usize] && needed.contains(t)
-                        || counts && binds(b, v) =>
+                        || b.is_some_and(|b| binds(b, v)) =>
                 {
                     Some(t.clone())
                 }
@@ -745,18 +753,28 @@ impl Rewriter<'_> {
             own.collect()
         };
         let added = rewriting.branches.iter().filter(|b| !as_written(b, &cq));
+        let (added, many) = match counts {
+            true => kinds(added, terms.len(), |b| own(Some(b))),
+            false => (vec![(own(None), added.collect())], false),
+        };
         let answers = |(own, branches): (_, Vec<&Branch>)| {
             Some((own, union(self, &mut branches.into_iter())?))
         };
-        let added = kinds(added, terms.len(), own).filter_map(answers).collect();
-        let less = |answers| without(answers, GraphPattern::clone(&there));
-        let mut rows = beside(added, less);
+        let added: Vec<_> = added.into_iter().filter_map(answers).collect();
+        let mut rows = beside(&added, &there);
+        if many {
+            self.report.completeness.incomplete(
+                "ql",
+                "a pattern has more nodes that may be unnamed than its rows are told apart by: a row may come too seldom"
+                    .to_owned(),
+            );
+        }
         rows.insert(0, original);
         GraphPattern::union_all(rows)
     }
 
-    /// In set patterns, a universal edge from a named individual to another
-    /// named individual is unconditional. An existential target needs only its
+    /// A universal edge from a named individual to another named individual is
+    /// unconditional. In set patterns, an existential target needs only its
     /// domain to be nonempty. A joined object target can also be supplied by
     /// a class atom, which already restricts the target to individuals.
     fn reduce_universal_roles(
@@ -808,13 +826,13 @@ impl Rewriter<'_> {
             _ => false,
         };
         for (i, property, target, data) in roles {
-            let covered = set
-                && individual(&patterns[i].subject)
+            let covered = individual(&patterns[i].subject)
                 && match target {
+                    // One solution, however solutions are counted.
                     QTerm::Const(_) => !data && individual(&patterns[i].object),
                     QTerm::Var(v) => {
                         let v = v as usize;
-                        cq.existential[v] && other_uses[v] == 1 && (!data || !in_class[v])
+                        set && cq.existential[v] && other_uses[v] == 1 && (!data || !in_class[v])
                     }
                 };
             if covered {
@@ -1551,14 +1569,13 @@ fn stored(
     }
 }
 
-/// Whether `branch` is `cq` as written: its atoms, nothing folded, merged or added.
+/// Whether `branch` is `cq` as written: its atoms, nothing folded, merged or added. One that `cq` has twice
+/// a branch has once.
 fn as_written(branch: &Branch, cq: &Cq) -> bool {
+    let is = |p: &Part, a: &Atom| matches!(p, Part::Atom(b) if a == b);
     branch.merged.is_empty()
-        && branch.parts.len() == cq.atoms.len()
-        && branch
-            .parts
-            .iter()
-            .all(|p| matches!(p, Part::Atom(a) if cq.atoms.contains(a)))
+        && (branch.parts.iter()).all(|p| cq.atoms.iter().any(|a| is(p, a)))
+        && (cq.atoms.iter()).all(|a| branch.parts.iter().any(|p| is(p, a)))
 }
 
 /// Whether a triple pattern has a variable predicate, or a variable class under
