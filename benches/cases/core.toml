@@ -3071,13 +3071,13 @@ est_min = 1
 [[case]]
 name = "classed"
 area = "query"
-what = "whole answers of thousands of rows over 4,000 things in a tree of 39 classes: a class with a property that none of it has, an EXISTS, each thing's classes by a path, all of them and one named, a class, an OPTIONAL, and the things counted for each class"
+what = "whole answers of thousands of rows over 4,000 things in a tree of 39 classes: a class with a property that none of it has, an EXISTS, its rows counted, each thing's classes by a path, all of them and one named, a class, an OPTIONAL, and the things counted for each class"
 semantics = "none"
 data = "classed things=4000"
 args = ["--runs", "20", "--threads", "1"]
 queries = "classed"
 metric = "sum_p50_ms"
-check = { "q.class-and-property.rows" = 0, "q.exists.rows" = 2000, "q.classes.rows" = 22139, "q.of-a-class.rows" = 4000, "q.members.rows" = 2000, "q.optional.rows" = 4000, "q.per-class.rows" = 41 }
+check = { "q.class-and-property.rows" = 0, "q.exists.rows" = 2000, "q.classes.rows" = 22139, "q.of-a-class.rows" = 4000, "q.count-exists.value" = 2000, "q.members.rows" = 2000, "q.optional.rows" = 4000, "q.per-class.rows" = 41 }
 pinned = "no thing is in C and has a p; every second one has a p; every class above each thing's own, C with its axiom, and the axiom's own node; every class is below K1; every second one is in C; 39 classes, C and the axiom's own"
 route = {}
 cap_gb = 4
@@ -3093,7 +3093,7 @@ data = "classed things=4000"
 args = ["--runs", "20", "--threads", "1", "--reason", "owl2-ql"]
 queries = "classed"
 metric = "sum_p50_ms"
-check = { "q.class-and-property.rows" = 0, "q.exists.rows" = 2000, "q.classes.rows" = 59155, "q.of-a-class.rows" = 18138, "q.members.rows" = 2000, "q.optional.rows" = 4000, "q.per-class.rows" = 42 }
+check = { "q.class-and-property.rows" = 0, "q.exists.rows" = 2000, "q.classes.rows" = 59155, "q.of-a-class.rows" = 18138, "q.count-exists.value" = 2000, "q.members.rows" = 2000, "q.optional.rows" = 4000, "q.per-class.rows" = 42 }
 pinned = "as classed, but each thing is in every class above its own too, C's axiom among them: counted off the generator's tree"
 route = {}
 cap_gb = 4
