@@ -11,7 +11,7 @@ use nrese_sparql::{QueryEvaluationError, Resources};
 
 use super::change_differential::case::{in_reverse, name};
 use super::change_differential::observe::{
-    Deviation, Observation, Observer, ResultTerm, compare, difference,
+    Deviation, Observation, Observer, ResultTerm, clean_deviation, compare, difference,
 };
 
 const EX: &str = "http://example.com/";
@@ -360,19 +360,21 @@ fn load_quads(engine: &Engine, quads: &[Quad]) -> (Snapshot, Shapes) {
 
 /// On random data and random changes, under `shapes`, the results `validate_changes`
 /// reports are exactly those full validation finds after the change and not before, each once,
-/// and its failures those of the later validation. Each round runs in two stores, the second
+/// and its failures those of the later validation; and it says of the state after what the later
+/// validation does, where the earlier one found nothing. Each round runs in two stores, the second
 /// given a second order of the fresh names: every report is the same in both, copy for copy
 /// (SHACL section 3.4: a report is a function of the data graph and the shapes graph).
 fn differences_agree(shapes_turtle: &str, seed: u64) {
     let mut rng = Rng(nrese_seed::varied(seed));
     let shapes = shape_quads(shapes_turtle);
-    let mut checked = 0;
-    let covered = |checked: usize| checked > 20;
+    // Rounds that introduce results, and among those from a state that conforms.
+    let (mut checked, mut from_clean) = (0, 0);
+    let covered = |checked: usize, from_clean: usize| checked > 20 && from_clean > 2;
     // Draw on (up to ten times as many cases) until the run covers what the assertion
     // below asks for, so that coverage never depends on the seed (the NI fuzz test's
     // fix, a901e34; seed 66810 of the SPARQL differential tests, 12 October 2026).
     for round in 0..200 * 10 {
-        if round >= 200 && covered(checked) {
+        if round >= 200 && covered(checked, from_clean) {
             break;
         }
         let mut data: Vec<Quad> = Vec::new();
@@ -405,6 +407,13 @@ fn differences_agree(shapes_turtle: &str, seed: u64) {
             Deviation::default(),
             "round {round}: the change's report differs from the full difference"
         );
+        for said in [&one, &other] {
+            assert_eq!(
+                clean_deviation(&said.before, &said.after, &said.change, false),
+                None,
+                "round {round}"
+            );
+        }
         for (what, one, other) in [
             ("full before", &one.before, &other.before),
             ("full after", &one.after, &other.after),
@@ -417,9 +426,14 @@ fn differences_agree(shapes_turtle: &str, seed: u64) {
             );
         }
         let new = |key| !one.before.results.contains_key(key);
-        checked += usize::from(one.after.results.keys().any(new));
+        let introduced = one.after.results.keys().any(new);
+        checked += usize::from(introduced);
+        from_clean += usize::from(introduced && one.before.conforms());
     }
-    assert!(covered(checked), "only {checked} rounds introduced results");
+    assert!(
+        covered(checked, from_clean),
+        "only {checked} rounds introduced results, {from_clean} from a state that conforms"
+    );
 }
 
 enum Change {

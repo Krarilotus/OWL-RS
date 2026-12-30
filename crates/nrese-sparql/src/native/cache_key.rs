@@ -363,7 +363,7 @@ impl Encoder {
                 self.list(list)?;
             }
             Expression::FunctionCall(function, args) => {
-                if volatile(function) {
+                if function.varies() {
                     return Err(Uncacheable);
                 }
                 match function {
@@ -378,14 +378,6 @@ impl Encoder {
         }
         Ok(())
     }
-}
-
-/// Functions with a new value per evaluation (`NOW` is one per query, not per data).
-fn volatile(function: &Function) -> bool {
-    matches!(
-        function,
-        Function::Rand | Function::Uuid | Function::StrUuid | Function::BNode | Function::Now
-    )
 }
 
 #[cfg(test)]
