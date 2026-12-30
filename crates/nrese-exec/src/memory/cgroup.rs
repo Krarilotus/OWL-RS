@@ -552,10 +552,11 @@ impl Kernel {
     }
 }
 
-/// A `statx` answer's mount id, if its mask says the kernel filled it in.
+/// A `statx` answer's mount id, if its mask says the kernel filled it in. An id of 0 doesn't count: an
+/// emulator may set the mask and leave the field at 0 (QEMU 10.0's user mode does). `fdinfo` then says which it is.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub(super) fn mount_filled(mask: u32, id: u64) -> Option<u64> {
-    (mask & libc::STATX_MNT_ID != 0).then_some(id)
+    (mask & libc::STATX_MNT_ID != 0 && id != 0).then_some(id)
 }
 
 #[cfg(target_os = "linux")]
