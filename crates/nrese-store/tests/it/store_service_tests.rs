@@ -543,3 +543,109 @@ fn an_ontology_keeps_its_names_at_a_second_start() -> Result<(), Box<dyn std::er
     assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }
+
+/// The statements after a start on the store in `dir` with `document` in `dir`'s file `name`.
+fn started_with(dir: &std::path::Path, name: &str, document: &str) -> Vec<String> {
+    let ontology = dir.join(name);
+    fs::write(&ontology, document).unwrap();
+    let config = StoreConfig::on_disk(dir.join("data")).with_ontology(ontology);
+    let store = StoreService::new(config).unwrap();
+    let all = nrese_store::StatementPattern::default();
+    let quads = store.statements(&nrese_store::ReadContext::all(), &all);
+    let mut rows: Vec<String> = quads.unwrap().iter().map(ToString::to_string).collect();
+    rows.sort();
+    rows
+}
+
+/// Spec (docs/spec/02, blank nodes): an unchanged ontology file adds nothing at a later start,
+/// whatever nodes it has: with a label, without one, a list's.
+#[test]
+fn an_unchanged_ontology_adds_nothing_at_a_later_start() {
+    let turtle = r#"<http://e/a> <http://e/p> [ <http://e/q> "x" ] ; <http://e/l> ( 1 2 ) .
+        _:b <http://e/q> "y" ."#;
+    let xml = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="http://e/">
+        <rdf:Description rdf:about="http://e/a">
+          <e:p rdf:parseType="Resource"><e:q>x</e:q></e:p>
+        </rdf:Description>
+        <rdf:Description rdf:nodeID="b"><e:q>y</e:q></rdf:Description>
+      </rdf:RDF>"#;
+    let mut wrong = Vec::new();
+    for (name, document, statements) in [
+        ("ontology.nt", r#"_:b <http://e/q> "y" ."#, 1),
+        ("ontology.ttl", turtle, 8),
+        ("ontology.trig", turtle, 8),
+        ("ontology.n3", turtle, 8),
+        ("ontology.rdf", xml, 3),
+    ] {
+        let temp = tempdir().unwrap();
+        let first = started_with(temp.path(), name, document);
+        assert_eq!(first.len(), statements, "{name}: {first:#?}");
+        for start in 2..=3 {
+            let later = started_with(temp.path(), name, document);
+            if later != first {
+                wrong.push(format!("{name}, start {start}: {} statements", later.len()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (the same): Turtle and N3 number a list's nodes otherwise, so a file that two links give as
+/// the one and the other has nodes of its own in each: no list's cell of one is a member in the
+/// other.
+#[cfg(unix)]
+#[test]
+fn an_ontology_read_in_another_format_joins_no_nodes() {
+    let temp = tempdir().unwrap();
+    let file = temp.path().join("file");
+    let mut rows = Vec::new();
+    for name in ["o.ttl", "o.n3"] {
+        fs::write(&file, "").unwrap();
+        std::os::unix::fs::symlink(&file, temp.path().join(name)).unwrap();
+        let document = "<http://e/C> <http://e/p> ( [ <http://e/q> 1 ] ) .";
+        rows = started_with(temp.path(), name, document);
+    }
+    let subjects = |of: &str| -> std::collections::BTreeSet<&str> {
+        let of = rows.iter().filter(|row| row.contains(of));
+        of.map(|row| row.split(' ').next().unwrap()).collect()
+    };
+    let (cells, members) = (subjects("#first>"), subjects("<http://e/q>"));
+    assert_eq!((cells.len(), members.len()), (2, 2), "{rows:#?}");
+    assert!(cells.is_disjoint(&members), "{rows:#?}");
+}
+
+/// Spec (the same): the nodes without a label of a file that was edited, or is at another place,
+/// where its relative IRIs are others, are nodes of their own: none has the statements of two.
+#[test]
+fn another_ontology_file_s_unlabelled_nodes_join_no_earlier_ones() {
+    let xml = |what: &str| {
+        format!(
+            r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="http://e/">
+            <rdf:Description><e:p rdf:resource="{what}"/></rdf:Description></rdf:RDF>"#
+        )
+    };
+    let turtle = |what: &str| format!("[] <http://e/p> <{what}> .");
+    let mut wrong = Vec::new();
+    for (extension, first, edited) in [
+        ("ttl", turtle("#x"), turtle("http://e/y")),
+        ("trig", turtle("#x"), turtle("http://e/y")),
+        ("n3", turtle("#x"), turtle("http://e/y")),
+        ("rdf", xml("#x"), xml("http://e/y")),
+    ] {
+        let name = format!("o.{extension}");
+        for (change, later, document) in [
+            ("edited", name.clone(), &edited),
+            ("moved", format!("moved.{extension}"), &first),
+        ] {
+            let temp = tempdir().unwrap();
+            started_with(temp.path(), &name, &first);
+            let rows = started_with(temp.path(), &later, document);
+            let subjects: std::collections::BTreeSet<_> =
+                rows.iter().map(|row| row.split(' ').next()).collect();
+            if (rows.len(), subjects.len()) != (2, 2) {
+                wrong.push(format!("{extension}, {change}: {rows:#?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

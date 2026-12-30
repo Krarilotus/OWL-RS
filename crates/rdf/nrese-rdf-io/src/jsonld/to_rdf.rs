@@ -153,7 +153,7 @@ impl BlankNames {
         Self {
             blank_nodes,
             unnamed: Unnamed::new('j', key),
-            counted: (key == NameKey::Preload).then_some(0),
+            counted: matches!(key, NameKey::Preload(_)).then_some(0),
             name: String::new(),
             fresh: String::new(),
         }
