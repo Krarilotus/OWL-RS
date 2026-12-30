@@ -210,6 +210,38 @@ pub(crate) fn rewrite_query(
     (out, rewriter.report)
 }
 
+/// Whether what `pattern` itself does can't tell how often a solution of its parts comes: asked for a set, it may ask
+/// them for one. A new operator has to be sorted in here.
+fn blind(pattern: &GraphPattern) -> bool {
+    use GraphPattern as P;
+    let draws =
+        |n: &Node<'_>| matches!(n, Node::Expression(e) if e.find(&mut super::pushdown::draw));
+    let own = pattern.children().iter().any(draws);
+    match pattern {
+        // One cuts by number, the other evaluates its right side for each solution of its left.
+        P::Slice { .. } => false,
+        P::Lateral { right, .. } => !right.find(&mut super::pushdown::draw),
+        // Equal solutions give equal ones, unless an expression of its own draws a value for each. How often one comes
+        // out of a group is for its aggregates to say.
+        P::Bgp { .. }
+        | P::Path { .. }
+        | P::Join { .. }
+        | P::LeftJoin { .. }
+        | P::Filter { .. }
+        | P::Union { .. }
+        | P::Graph { .. }
+        | P::Extend { .. }
+        | P::Minus { .. }
+        | P::Values { .. }
+        | P::OrderBy { .. }
+        | P::Project { .. }
+        | P::Distinct { .. }
+        | P::Reduced { .. }
+        | P::Group { .. }
+        | P::Service { .. } => !own,
+    }
+}
+
 struct Rewriter<'a> {
     tbox: &'a Tbox,
     snapshot: &'a Snapshot,
@@ -263,6 +295,9 @@ impl Rewriter<'_> {
             return P::default();
         }
         let boxed = |p: GraphPattern| Box::new(p);
+        // Where a label joins patterns, solutions count for all that isn't known to be blind to it.
+        let blind = self.joined == 0 || blind(pattern);
+        let set = set && blind;
         // What the rewriting doesn't enter here may miss answers (design §7).
         if !self.named.is_empty()
             && matches!(pattern, P::Bgp { .. } | P::Path { .. })
@@ -443,15 +478,11 @@ impl Rewriter<'_> {
                 inner,
                 start,
                 length,
-            } => {
-                // Where a label joins patterns it counts solutions, whoever asks for a set.
-                let set = set && self.joined == 0;
-                P::Slice {
-                    inner: boxed(self.walk(inner, needed, set)),
-                    start: *start,
-                    length: *length,
-                }
-            }
+            } => P::Slice {
+                inner: boxed(self.walk(inner, needed, set)),
+                start: *start,
+                length: *length,
+            },
             P::Group {
                 inner,
                 variables,
@@ -488,7 +519,7 @@ impl Rewriter<'_> {
                     inner: boxed(self.walk(
                         inner,
                         &Needed::Only(read.into_iter().collect()),
-                        insensitive,
+                        insensitive && blind,
                     )),
                     variables: variables.clone(),
                     aggregates: aggregates.clone(),
