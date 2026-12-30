@@ -49,7 +49,7 @@ const KINDS: usize = 8;
 type Kind<'b> = (Vec<Variable>, Vec<&'b Branch>);
 
 /// `branches` by the names of `terms` that each has a value for, and those that are `read`. Past a few kinds by the
-/// names that the last have in common. Whether a row can come too seldom, for it or for two kinds that [`touch`].
+/// names that the last have in common.
 ///
 /// First comes the kind whose names stand for the most different things: a name made one with another, or with a
 /// constant, tells no rows apart. Then the one with the most names, then by where they stand in the query. So a kind
@@ -58,9 +58,8 @@ type Kind<'b> = (Vec<Variable>, Vec<&'b Branch>);
 pub(super) fn kinds<'b>(
     branches: impl Iterator<Item = &'b Branch>,
     terms: &[TermPattern],
-    cq: &Cq,
     read: impl Fn(u32, &Variable) -> bool,
-) -> (Vec<Kind<'b>>, bool) {
+) -> Vec<Kind<'b>> {
     let mut kinds: BTreeMap<(usize, usize, Vec<_>), Vec<&Branch>> = BTreeMap::new();
     for b in branches {
         let (mut names, mut things) = (Vec::new(), HashSet::new());
@@ -76,7 +75,6 @@ pub(super) fn kinds<'b>(
         let key = (terms.len() - things.len(), terms.len() - names.len(), names);
         kinds.entry(key).or_default().push(b);
     }
-    let mut seldom = kinds.len() > KINDS;
     while kinds.len() > KINDS
         && let Some(((things, _, last), more)) = kinds.pop_last()
         && let Some(((_, _, mut names), branches)) = kinds.pop_last()
@@ -86,41 +84,9 @@ pub(super) fn kinds<'b>(
         let kind = kinds.entry(key).or_default();
         kind.extend(branches.into_iter().chain(more));
     }
-    let unnamed = |(_, _, names): &(_, _, Vec<(u32, &Variable)>)| {
-        let named: HashSet<u32> = names.iter().map(|(v, _)| *v).collect();
-        (0..cq.vars).filter(|v| !named.contains(v)).collect()
-    };
-    let bare: Vec<HashSet<u32>> = kinds.keys().map(unnamed).collect();
-    // A kind whose names stand for no thing of their own has one row at most.
-    seldom |= kinds.keys().enumerate().any(|(i, (things, ..))| {
-        *things < terms.len() && bare[..i].iter().any(|first| touch(cq, first, &bare[i]))
-    });
     let names = |names: Vec<(u32, &Variable)>| names.into_iter().map(|(_, v)| v.clone()).collect();
     let kinds = kinds.into_iter().map(|((_, _, own), b)| (names(own), b));
-    (kinds.collect(), seldom)
-}
-
-/// Whether triples connect a node that only one kind leaves unnamed (`a`: all that it does) with one that only another
-/// does (`b`), through nodes that both do. Elsewhere two rows that agree in the names both have are one row of a kind
-/// with the names of both, or of the pattern as written, each node by the kind that has it: it comes first and leaves
-/// out both.
-fn touch(cq: &Cq, a: &HashSet<u32>, b: &HashSet<u32>) -> bool {
-    let mut near: HashSet<u32> = a.difference(b).copied().collect();
-    loop {
-        let before = near.len();
-        for atom in &cq.atoms {
-            let ends = atom.vars();
-            if ends.iter().any(|v| near.contains(v)) {
-                if ends.iter().any(|v| b.contains(v) && !a.contains(v)) {
-                    return true;
-                }
-                near.extend(ends.iter().filter(|v| a.contains(v) && b.contains(v)));
-            }
-        }
-        if near.len() == before {
-            return false;
-        }
-    }
+    kinds.collect()
 }
 
 /// The rows that only the rewriting finds (design §3): of each kind of branches the names it has a value for,
@@ -128,7 +94,7 @@ fn touch(cq: &Cq, a: &HashSet<u32>, b: &HashSet<u32>) -> bool {
 ///
 /// A row is told apart by the names of its own kind, and left out where one of an earlier kind has the same
 /// values in all the names that both have, for the two may be one solution. So any two that stay are two
-/// solutions in every model.
+/// solutions in every model. One left out may be one of its own all the same: the answer says so.
 pub(super) fn beside(
     kinds: &[(Vec<Variable>, GraphPattern)],
     there: &GraphPattern,
