@@ -4,7 +4,7 @@
 #
 #   scripts/check-image.sh IMAGE PLATFORM REVISION     e.g. nrese linux/amd64 "$(git rev-parse HEAD)"
 #
-# Needs Docker, curl and Python 3.11. Another platform than the host's runs where Docker can emulate it.
+# Needs Docker, curl and Python 3.11; one at a time in a checkout. Another platform than the host's runs where Docker can emulate it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=lib/ns.sh

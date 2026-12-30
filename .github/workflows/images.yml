@@ -21,7 +21,7 @@ permissions:
   contents: read
   packages: write
 
-# One run at a time for a tag: of two, the later one's images stay.
+# One run at a time for a tag.
 concurrency:
   group: images-${{ inputs.tag }}
 
