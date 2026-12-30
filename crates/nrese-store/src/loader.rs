@@ -24,6 +24,16 @@ impl<R: Read> Read for Digesting<R> {
         }
         Ok(read)
     }
+
+    /// A file makes room for all of it at once here; the usual way would double a buffer.
+    fn read_to_end(&mut self, out: &mut Vec<u8>) -> io::Result<usize> {
+        let before = out.len();
+        let read = self.0.read_to_end(out)?;
+        if let Some(digest) = &mut self.1 {
+            digest.update(&out[before..]);
+        }
+        Ok(read)
+    }
 }
 
 /// Loads the configured ontology file into the default graph, if one is configured. A
