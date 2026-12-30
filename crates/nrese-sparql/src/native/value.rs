@@ -761,6 +761,10 @@ fn within_kind(a: &Value, b: &Value) -> Ordering {
             _ => numeric_key(a).cmp(&numeric_key(b)),
         },
         _ => match (a.duration(), b.duration()) {
+            // As their keys order them: with the same months the length never falls as the seconds grow.
+            (Some(x), Some(y)) if x.all_months() == y.all_months() => {
+                x.as_seconds().cmp(&y.as_seconds())
+            }
             (Some(x), Some(y)) => duration_key(x).cmp(&duration_key(y)),
             _ => Ordering::Equal,
         },
@@ -1132,6 +1136,12 @@ mod tests {
             typed("P1M", "duration"),
             typed("P30D", "duration"),
             typed("P31D", "dayTimeDuration"),
+            typed("-P1M", "duration"),
+            typed("-P30D", "duration"),
+            typed("P1MT0.1S", "duration"),
+            typed("P0M", "yearMonthDuration"),
+            typed("PT0S", "dayTimeDuration"),
+            typed("-PT0S", "dayTimeDuration"),
             typed("P1Y", "yearMonthDuration"),
             typed("abc", "unknownType"),
             // Doubles, then decimals: equal values written differently, neighbours, no numbers.
@@ -1275,6 +1285,84 @@ mod tests {
         for (a, a_key) in numbers.iter().zip(&keys) {
             for (b, b_key) in numbers.iter().zip(&keys) {
                 assert_eq!(within_kind(a, b), a_key.cmp(b_key), "{a:?} and {b:?}");
+            }
+        }
+    }
+
+    /// Durations by their average length, a month as 30.436875 days, whichever of the three types they
+    /// have; two that differ only past what a double holds by their seconds ([`within_kind`]).
+    #[test]
+    fn durations_are_ordered_by_their_average_length() {
+        let ordered = [
+            typed("-P1Y", "yearMonthDuration"),
+            typed("-P31D", "dayTimeDuration"),
+            typed("-P1MT0.1S", "duration"),
+            typed("-P1M", "duration"),
+            typed("-P30D", "duration"),
+            typed("-PT0.2S", "dayTimeDuration"),
+            typed("-PT0.1S", "duration"),
+            typed("PT0S", "duration"),
+            typed("PT0.000000000000000001S", "dayTimeDuration"),
+            typed("PT0.1S", "dayTimeDuration"),
+            typed("P30D", "duration"),
+            typed("P30DT10H29M5.9S", "dayTimeDuration"),
+            typed("P1M", "yearMonthDuration"),
+            typed("P30DT10H29M6.1S", "dayTimeDuration"),
+            typed("P1MT0.2S", "duration"),
+            typed("P31D", "dayTimeDuration"),
+            typed("P1Y", "duration"),
+            typed("PT9007199254740992.1S", "dayTimeDuration"),
+            typed("PT9007199254740992.2S", "duration"),
+        ];
+        for (i, a) in ordered.iter().enumerate() {
+            for (j, b) in ordered.iter().enumerate() {
+                assert_eq!(order(Some(a), Some(b)), i.cmp(&j), "{a} and {b}");
+            }
+        }
+    }
+
+    /// Two durations of the same months are compared without their lengths, any other two by their
+    /// keys: that is one order only if both ways agree wherever both can be asked. Durations of the
+    /// three types, neighbours whose lengths share a double among them, and zero in every spelling.
+    #[test]
+    fn seeded_durations_stand_as_their_keys_do() {
+        let mut x = nrese_seed::varied(1 << 41);
+        let mut below = |n: u64| {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (x >> 33) % n
+        };
+        let mut terms = vec![
+            typed("P0M", "yearMonthDuration"),
+            typed("P0M", "duration"),
+            typed("PT0S", "dayTimeDuration"),
+            typed("-PT0S", "dayTimeDuration"),
+            typed("-PT0S", "duration"),
+        ];
+        for i in 0..60 {
+            let sign = if i % 2 == 0 { "" } else { "-" };
+            // Few different months, so that many pairs share them; seconds of up to 19 digits.
+            let months = [0, 1, 12, 1_200_000_000][below(4) as usize];
+            let whole = (0..=below(19)).fold(0, |n, _| n * 10 + below(10));
+            let fraction = format!("{:08}{:09}", below(100_000_000), below(1_000_000_000));
+            for last in 1..=2 {
+                let seconds = format!("T{whole}.{fraction}{last}S");
+                terms.push(typed(&format!("{sign}P{seconds}"), "dayTimeDuration"));
+                terms.push(typed(&format!("{sign}P{months}M{seconds}"), "duration"));
+            }
+            terms.push(typed(&format!("{sign}P{months}M"), "yearMonthDuration"));
+        }
+        let durations: Vec<Duration> = terms
+            .iter()
+            .map(|term| Value::of(term).duration().expect("a duration"))
+            .collect();
+        for (a, x) in terms.iter().zip(&durations) {
+            for (b, y) in terms.iter().zip(&durations) {
+                let keys = duration_key(*x).cmp(&duration_key(*y));
+                assert_eq!(
+                    within_kind(&Value::of(a), &Value::of(b)),
+                    keys,
+                    "{a} and {b}"
+                );
             }
         }
     }
