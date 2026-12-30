@@ -23,9 +23,10 @@ ns_run_args "$name" "$PWD" check-image
 start() {
   id=$(ns_docker run -d "${NS_ARGS[@]}" --platform "$platform" -p 127.0.0.1::8080 -v "$name:/var/lib/nrese/data" \
     -e NRESE_REASONING_MODE=owl2-dl -e NRESE_SHACL_GATE=enforce "$image")
-  url=http://$(ns_docker port "$id" 8080/tcp) || { ns_docker logs "$id" >&2; fail "it ended at once"; }
+  url=http://$(ns_docker port "$id" 8080/tcp) || { ns_docker logs "$id" >&2; fail "it ended"; }
   local until=$((SECONDS + 180))
   until curl -sf --max-time 5 -o /dev/null "$url/readyz"; do
+    [ "$(ns_docker inspect -f '{{.State.Running}}' "$id")" = true ] || { ns_docker logs "$id" >&2; fail "it ended"; }
     [ "$SECONDS" -lt "$until" ] || { ns_docker logs "$id" >&2; fail "not ready within three minutes"; }
     sleep 1
   done
