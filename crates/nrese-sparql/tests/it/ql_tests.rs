@@ -738,6 +738,20 @@ fn a_value_drawn_for_each_solution_counts_solutions_beside_a_joined_label() {
             "unsound",
         ),
     ];
+    // An endpoint asked for each solution gives each an answer of its own; one that is joined is asked once.
+    for (call, told) in [
+        (
+            "LATERAL { SERVICE <urn:other> { ?b :about ?x } }",
+            "sound-only",
+        ),
+        ("SERVICE <urn:other> { ?b :about ?x }", "complete"),
+    ] {
+        let query = parse(&format!(
+            "SELECT DISTINCT ?x ?b WHERE {{ {stated} {call} }}"
+        ));
+        let report = nrese_sparql::ql_report(&own.snapshot(), &query, &on()).unwrap();
+        assert_eq!(report.unwrap().completeness.as_str(), told, "{call}");
+    }
     for (e, query, count, first, told) in drawn {
         let got = rows(e, &query, &on());
         assert_eq!(got.len(), count, "{query}: {got:?}");

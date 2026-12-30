@@ -40,10 +40,7 @@ pub(crate) fn gathered(
     }
     let read = read(pattern, returned);
     // A call in a `BIND` is made for the solutions before it: no triple crosses one then.
-    let calls = pattern.find(&mut |n| {
-        matches!(n, Node::Pattern(GraphPattern::Service { name, .. })
-            if !crate::native::vectors::is_search(name))
-    });
+    let calls = crate::native::passing::calls_endpoint(pattern);
     // What is evaluated anew for each solution, a copy too.
     let mut anew = |n: Node<'_>| calls || super::pushdown::draw(n);
     let (mut copy, mut joined) = (pattern.clone(), false);

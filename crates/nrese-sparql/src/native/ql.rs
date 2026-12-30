@@ -218,9 +218,12 @@ fn blind(pattern: &GraphPattern) -> bool {
         |n: &Node<'_>| matches!(n, Node::Expression(e) if e.find(&mut super::pushdown::draw));
     let own = pattern.children().iter().any(draws);
     match pattern {
-        // One cuts by number, the other evaluates its right side for each solution of its left.
+        // One cuts by number, the other evaluates its right side for each solution of its left; an endpoint's answers
+        // have blank nodes of their own each time.
         P::Slice { .. } => false,
-        P::Lateral { right, .. } => !right.find(&mut super::pushdown::draw),
+        P::Lateral { right, .. } => {
+            !right.find(&mut super::pushdown::draw) && !super::passing::calls_endpoint(right)
+        }
         // Equal solutions give equal ones, unless an expression of its own draws a value for each. How often one comes
         // out of a group is for its aggregates to say.
         P::Bgp { .. }
