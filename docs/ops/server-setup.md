@@ -355,7 +355,8 @@ statements change only by [what the open writes](#what-an-open-writes).
 `print-query` writes a query that a store without reasoning, holding the same statements,
 answers as NRESE does under `owl2-rl` with the QL rewriting on. `--form paths` reaches the class
 and property hierarchy with property paths over the schema, and `values` lists it. Its first line,
-`# NRESE completeness: …`, is the [status](../spec/reasoning-semantics.md) NRESE gives the answers.
+`# NRESE completeness: …`, is the [status](../spec/reasoning-semantics.md) NRESE gives the answers. It is never `complete` where
+the store holds named graphs: the text lacks what follows from their statements.
 
 `convert` goes statement by statement, so a file can be larger than memory. It keeps blank node
 labels, and writes the output only when it is complete.
