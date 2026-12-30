@@ -364,16 +364,16 @@ mod tests {
         }
     }
 
-    /// Spec: a commit that deletes nothing, built as a load builds from the parallel
-    /// threshold on, holds in every permutation what its delta's own build holds: both
-    /// layouts, few and many predicates, at the threshold and above.
+    /// Spec: a commit that deletes nothing, built as a load builds from its threshold on,
+    /// holds in every permutation what its delta's own build holds: both layouts, few and
+    /// many predicates, at the threshold and above.
     #[test]
     fn a_commit_built_as_a_load_holds_what_its_delta_holds() {
         use crate::index::Layout;
-        use crate::index::run::{PermutationRun, Run};
+        use crate::index::run::{COMMIT_LOAD_THRESHOLD, PermutationRun, Run};
         for (layout, graphs) in [(Layout::DefaultGraph, 1), (Layout::Quads, 5)] {
             for predicates in [3, 5_000] {
-                for n in [16 * 1024, 100_000] {
+                for n in [COMMIT_LOAD_THRESHOLD, 2 * COMMIT_LOAD_THRESHOLD] {
                     let inserts: Vec<EncodedQuad> = (0..n as u64)
                         .map(|i| {
                             let x = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);

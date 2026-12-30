@@ -22,6 +22,11 @@ use crate::quad::{EncodedQuad, Key, Permutation};
 /// Deltas at least this large are sorted with all of the layout's permutations in parallel.
 const PARALLEL_BUILD_THRESHOLD: usize = 16 * 1024;
 
+/// Commits that delete nothing and insert at least this many statements are built as a load
+/// builds ([`Run::from_commit`]); below it, into a named graph above all, the one sort and
+/// the derivations cost more time than the orders sorted side by side.
+pub(crate) const COMMIT_LOAD_THRESHOLD: usize = 100_000;
+
 #[derive(Debug, Default, Clone)]
 pub(crate) struct PermutationRun {
     pub(crate) keys: PackedKeys,
@@ -335,15 +340,16 @@ impl Run {
         )
     }
 
-    /// A commit's run: [`Self::from_delta`], or, where it deletes nothing and is large enough
-    /// to build in parallel, [`Self::from_quads`], as a load builds: one sort, the other orders
-    /// derived from it, rather than one list of entries for each order at once.
+    /// A commit's run: [`Self::from_delta`], or, where it deletes nothing and inserts at
+    /// least [`COMMIT_LOAD_THRESHOLD`] statements, [`Self::from_quads`], as a load builds: one
+    /// sort, the other orders derived from it, rather than one list of entries for each order
+    /// at once.
     pub(crate) fn from_commit(
         layout: Layout,
         inserts: &[EncodedQuad],
         deletes: &[EncodedQuad],
     ) -> Self {
-        match deletes.is_empty() && inserts.len() >= PARALLEL_BUILD_THRESHOLD {
+        match deletes.is_empty() && inserts.len() >= COMMIT_LOAD_THRESHOLD {
             true => Self::from_quads(layout, inserts.to_vec()),
             false => Self::from_delta(layout, inserts, deletes),
         }
