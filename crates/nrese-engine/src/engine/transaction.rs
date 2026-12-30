@@ -773,7 +773,7 @@ impl<'e> Transaction<'e> {
             _slot: None,
             after: OnceLock::new(),
             note: None,
-            publication: None,
+            told: None,
             reading: self.reading,
             vouched: None,
             watched_value: None,
