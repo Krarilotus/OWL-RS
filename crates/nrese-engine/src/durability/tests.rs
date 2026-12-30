@@ -220,7 +220,7 @@ impl Publication {
     fn durable(self, root: &std::path::Path) -> bool {
         match self {
             Self::Commit => records_of(root, 2) > 0,
-            _ => super::checkpoint::placed(root, 2).unwrap_or(false),
+            _ => super::checkpoint::exists(root, 2),
         }
     }
 
@@ -267,7 +267,7 @@ fn publication_row(injected: Fault, publication: Publication, later: Later) -> V
         Fault::PanicPlaced => {
             let (seen, root) = (Rc::clone(&fired), dir.path().to_path_buf());
             fault::ON_DIR_SYNC.set(Some(Box::new(move |_: &std::path::Path| {
-                if !seen.get() && super::checkpoint::placed(&root, 2).unwrap_or(false) {
+                if !seen.get() && super::checkpoint::exists(&root, 2) {
                     seen.set(true);
                     panic!("{PLACED_PANIC}");
                 }
