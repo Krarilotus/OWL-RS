@@ -392,7 +392,7 @@
           ]
         },
         "pattern_work": {
-          "default": 134217728,
+          "default": 536870912,
           "description": "The work to compile a regular expression's character classes and alternatives, in steps, by estimate (0 or unlimited: any).",
           "minimum": 0,
           "type": [

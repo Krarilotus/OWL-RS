@@ -269,6 +269,11 @@ impl Published {
     pub(crate) fn refused(&self) -> bool {
         self.upper.as_ref().is_err_and(|g| g.refused)
     }
+
+    /// Whether the ontology is on the RL route ([`View::rules`]).
+    pub(crate) fn on_the_route(&self) -> bool {
+        self.last == "rules"
+    }
 }
 
 /// The bounds' U1 (`None`: none), and the revision below which nothing is published: what
@@ -1988,7 +1993,7 @@ fn read(store: &StoreService, snapshot: &Snapshot, key: ReadKey) -> (Arc<View>, 
     seam::at(bounds, seam::Point::Eligible);
     let kept = bounds.kept();
     let mut keep = !published.refused();
-    let rules = published.last == "rules";
+    let rules = published.on_the_route();
     let lower = match &published.upper {
         Ok(upper) => {
             let taxonomy = taxonomy(store, snapshot, &published);

@@ -780,7 +780,7 @@ fn the_reason_cap_keeps_the_publications_clash() {
             regime: nrese_sparql::Regime::Owl2Rl,
             mode: crate::reasoning::JustificationMode::One,
             cut: false,
-            under_dl: false,
+            beyond: None,
             open: (0..10).map(|i| format!("axiom {i} isn't read")).collect(),
         },
     );

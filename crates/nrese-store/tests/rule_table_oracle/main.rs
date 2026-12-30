@@ -2,6 +2,7 @@ mod cells;
 mod cycle_compat;
 mod generator;
 mod judges;
+mod justified;
 mod oracle;
 mod per_cell;
 mod publication;

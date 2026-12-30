@@ -63,7 +63,7 @@ pub struct Transaction<'e> {
     after: OnceLock<super::AssertedIdentity>,
     /// The commit's note in a journal of the caller's ([`Self::note_commit`]).
     note: Option<super::CommitNote<'e>>,
-    publication: Option<super::CommitPublication<'e>>,
+    told: super::Told,
     /// The reading the commit installs with its stack ([`Self::read_equality_as`]); `None`
     /// keeps the base's.
     reading: Option<Option<TermId>>,
@@ -80,7 +80,7 @@ impl<'e> Transaction<'e> {
             _slot: slot,
             after: OnceLock::new(),
             note: None,
-            publication: None,
+            told: None,
             reading: None,
             vouched: None,
             watched_value: None,
@@ -105,20 +105,18 @@ impl<'e> Transaction<'e> {
     /// time unchanged, nothing logged or checkpointed. A store's open, whose reading and
     /// certificate aren't on disk. Nothing for a speculative transaction.
     pub fn install(&self, same_as: Option<TermId>, certificate: Option<super::Certificate>) {
-        self.install_noted(same_as, certificate, None);
+        self.install_telling(same_as, certificate, None);
     }
 
-    /// Installs the certificate and notes the revision before notifying readers.
-    pub fn install_noted(
+    /// [`Self::install`], what became of it told in `told`.
+    pub fn install_telling(
         &self,
         same_as: Option<TermId>,
         certificate: Option<super::Certificate>,
-        publication: Option<super::CommitPublication<'_>>,
+        told: Option<std::sync::Arc<super::OutcomeCell>>,
     ) {
         if self._slot.is_some() {
-            self.engine
-                .shared
-                .install(same_as, certificate, publication);
+            self.engine.shared.install(same_as, certificate, &told);
         }
     }
 
@@ -168,15 +166,10 @@ impl<'e> Transaction<'e> {
         self.note = Some(note);
     }
 
-    /// Records the visible revision under the writer slot, after the version lock is released.
-    /// As with the note, the WAL and conversion's compaction slot may still be held. A no-op
-    /// records the unchanged revision under the writer slot alone. One report per commit.
-    pub fn note_publication(&mut self, publication: super::CommitPublication<'e>) {
-        debug_assert!(
-            self.publication.is_none(),
-            "one publication report per commit"
-        );
-        self.publication = Some(publication);
+    /// The commit says what became of it in `told`.
+    pub fn tell(&mut self, told: std::sync::Arc<super::OutcomeCell>) {
+        debug_assert!(self.told.is_none(), "one cell per commit");
+        self.told = Some(told);
     }
 
     /// The asserted identity the commit will publish
@@ -839,7 +832,7 @@ impl<'e> Transaction<'e> {
             pending,
             after,
             note,
-            publication,
+            told,
             vouched,
             watched_value,
             ..
@@ -868,9 +861,8 @@ impl<'e> Transaction<'e> {
             // Nothing published: the note isn't called ([`Self::note_commit`]).
             engine.shared.acknowledge_unchanged()?;
             let summary = checked(summary(base.revision(), base.asserted_identity()));
-            if let Some(publication) = publication {
-                publication(summary.revision);
-            }
+            let revision = summary.revision;
+            super::say(&told, super::Outcome::Unchanged { revision });
             return Ok(summary);
         }
         let mut summary = summary(base.revision() + 1, base.asserted_identity());
@@ -907,7 +899,7 @@ impl<'e> Transaction<'e> {
             vouched,
             watched_value,
             note,
-            publication,
+            &told,
         )? {
             summary.asserted = new;
         }
@@ -943,7 +935,7 @@ impl Inner {
         certificate: Option<super::Certificate>,
         watched_value: Option<super::Certificate>,
         note: Option<super::CommitNote<'_>>,
-        publication: Option<super::CommitPublication<'_>>,
+        told: &super::Told,
     ) -> EngineResult<Option<super::AssertedIdentity>> {
         // New where the record changes asserted statements; kept for an inferred-only one.
         // Chosen once, for the durable and the in-memory path alike.
@@ -1049,7 +1041,7 @@ impl Inner {
                 };
                 // The log stays poisoned from the append's write until the version is
                 // installed: no exit in between leaves a later commit to take this revision.
-                let committed = wal.append(record, stamp, note)?;
+                let committed = wal.append(record, stamp, note, told)?;
                 if !local {
                     shared
                         .clock
@@ -1059,9 +1051,7 @@ impl Inner {
                     .versions
                     .publish(|current| publish(current, committed));
                 wal.installed();
-                if let Some(publication) = publication {
-                    publication(revision);
-                }
+                super::say(told, super::Outcome::Installed { revision });
                 wal.bytes_since_checkpoint()
             }
             None => {
@@ -1076,6 +1066,7 @@ impl Inner {
                         }
                     }
                 }
+                super::say(told, super::Outcome::Unknown);
                 let committed = match local {
                     true => Some(shared.stamp()),
                     false => {
@@ -1088,9 +1079,7 @@ impl Inner {
                 shared
                     .versions
                     .publish(|current| publish(current, committed));
-                if let Some(publication) = publication {
-                    publication(revision);
-                }
+                super::say(told, super::Outcome::Installed { revision });
                 0
             }
         };

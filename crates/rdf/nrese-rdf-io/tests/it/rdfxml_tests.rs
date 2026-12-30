@@ -3,7 +3,8 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use nrese_rdf::{Dataset, Quad};
+use nrese_rdf::vocab::rdf;
+use nrese_rdf::{Dataset, GraphName, NamedNode, Quad, Term, Triple};
 use nrese_rdf_io::{RdfFormat, RdfParser, RdfSerializer};
 
 use crate::turtle_tests::Trickle;
@@ -173,6 +174,111 @@ fn what_rdf_xml_cant_hold_is_an_error() {
     assert!(write(&parse("<http://e/s> <http://e/123> <http://e/o> .")[0]).is_err());
     assert!(write(&parse("<http://e/s> <http://e/p> \"\\u0001\" .")[0]).is_err());
     assert!(write(&parse("<http://e/s> <http://e/p> \"fine\" .")[0]).is_ok());
+}
+
+/// The statement `ex:s PREDICATE ex:o`, inside `depth` triple terms.
+fn with_predicate(predicate: &str, depth: usize) -> Quad {
+    let ex = |local: &str| NamedNode::new_unchecked(format!("http://e/{local}"));
+    let mut statement = Triple::new(ex("s"), NamedNode::new_unchecked(predicate), ex("o"));
+    for _ in 0..depth {
+        statement = Triple::new(ex("t"), ex("says"), Term::from(statement));
+    }
+    statement.in_graph(GraphName::DefaultGraph)
+}
+
+fn written(quad: &Quad) -> std::io::Result<Vec<u8>> {
+    let mut writer = RdfSerializer::from_format(RdfFormat::RdfXml)
+        .with_prefix("r", rdf::NAMESPACE)
+        .expect("a prefix")
+        .for_writer(Vec::new());
+    writer.serialize_quad(quad)?;
+    writer.finish()
+}
+
+/// A statement whose predicate RDF/XML can't preserve is an error that names the predicate, also
+/// inside a triple term. RDF 1.1 XML Syntax reserves the names of its syntax, `rdf:Description`
+/// and the withdrawn ones (§7.2.2 to §7.2.6), and an `rdf:li` element stands for the next
+/// `rdf:_n` (§7.4).
+#[test]
+fn a_reserved_predicate_is_an_error_that_names_it() {
+    for name in [
+        "RDF",
+        "ID",
+        "about",
+        "parseType",
+        "resource",
+        "nodeID",
+        "datatype",
+        "Description",
+        "aboutEach",
+        "aboutEachPrefix",
+        "bagID",
+        "li",
+    ] {
+        let predicate = format!("{}{name}", rdf::NAMESPACE);
+        for depth in 0..3 {
+            let error = written(&with_predicate(&predicate, depth)).expect_err(name);
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{name}");
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("<{predicate}>")),
+                "{name}, {depth} deep: {message}"
+            );
+        }
+    }
+}
+
+/// Any other name of the RDF namespace is a predicate like any, and so is a reserved name in
+/// another namespace: it goes out and comes back the same, also inside a triple term.
+#[test]
+fn allowed_predicates_round_trip() {
+    let of_rdf = [
+        "type",
+        "value",
+        "first",
+        "rest",
+        "nil",
+        "subject",
+        "predicate",
+        "object",
+        "reifies",
+        "_1",
+        "_2",
+        "_10",
+        "Alt",
+        "Bag",
+        "Seq",
+        "List",
+        "Property",
+        "Statement",
+        "CompoundLiteral",
+        "language",
+        "direction",
+        "langString",
+        "dirLangString",
+        "HTML",
+        "JSON",
+        "XMLLiteral",
+        "PlainLiteral",
+        "annotation",
+        "annotationNodeID",
+        "version",
+        "lis",
+        "abouts",
+    ]
+    .map(|name| format!("{}{name}", rdf::NAMESPACE));
+    let of_another = ["http://e/li", "http://e/about"].map(str::to_owned);
+    for predicate in of_rdf.iter().chain(&of_another) {
+        for depth in 0..3 {
+            let quad = with_predicate(predicate, depth);
+            let text = written(&quad).expect(predicate);
+            let back: Vec<Quad> = RdfParser::from_format(RdfFormat::RdfXml)
+                .for_slice(&text)
+                .collect::<Result<_, _>>()
+                .expect(predicate);
+            assert_eq!(back, [quad], "{predicate}, {depth} deep");
+        }
+    }
 }
 
 /// A blank node label N-Triples allows reads back from our own RDF/XML: U+2070, U+200C and

@@ -256,7 +256,7 @@ impl Value {
 }
 
 /// Whether `lexical` is no form of the datatype `iri`, one of XML Schema 1.1 outside the map;
-/// `false` too for a datatype whose forms aren't read here (`xsd:NOTATION`, `rdf:JSON`).
+/// `false` too for a datatype whose forms aren't read here (`rdf:JSON`).
 pub fn is_ill_typed_outside_map(iri: &str, lexical: &str) -> bool {
     // A form its parser takes is valid. One it refuses may only be past what is represented, so
     // it is read again with its numbers shortened.
@@ -287,10 +287,12 @@ pub fn is_ill_typed_outside_map(iri: &str, lexical: &str) -> bool {
         Some("duration") => bad_duration::<crate::Duration>(lexical),
         Some("yearMonthDuration") => bad_duration::<crate::YearMonthDuration>(lexical),
         Some("dayTimeDuration") => bad_duration::<crate::DayTimeDuration>(lexical),
-        Some("ID" | "IDREF") => !text::is_ncname(lexical),
-        Some("IDREFS") => !lexical.split(' ').all(text::is_ncname),
+        Some("ID" | "IDREF" | "ENTITY") => !text::is_ncname(lexical),
+        Some("IDREFS" | "ENTITIES") => !lexical.split(' ').all(text::is_ncname),
         Some("NMTOKENS") => !lexical.split(' ').all(text::is_nmtoken),
-        Some("QName") => lexical.split(':').count() > 2 || !lexical.split(':').all(text::is_ncname),
+        Some("QName" | "NOTATION") => {
+            lexical.split(':').count() > 2 || !lexical.split(':').all(text::is_ncname)
+        }
         _ => false,
     }
 }
@@ -489,7 +491,7 @@ mod tests {
         let huge = "9".repeat(60);
         let midnight = format!("24:00:00.{}", "0".repeat(30));
         let (year, months) = (format!("{huge}-02-28"), format!("P{huge}M"));
-        let rows: [(&str, &[&str], &[&str]); 15] = [
+        let rows: [(&str, &[&str], &[&str]); 18] = [
             ("error", &[], &["", "x"]),
             (
                 "date",
@@ -568,6 +570,10 @@ mod tests {
             ),
             ("NMTOKENS", &["1a b"], &["", "a ,", "a\u{c}b"]),
             ("QName", &["a", "a:b"], &["", ":a", "a:", "a:b:c"]),
+            // §3.3.19: a name in the form of a QName. §3.4.11, §3.4.12: an NCName, a list of them.
+            ("NOTATION", &["a", "a:b"], &["", "1", "a:b:c"]),
+            ("ENTITY", &["a"], &["", "1", "a:b", "a b"]),
+            ("ENTITIES", &["a", "a b"], &["", "a 1b", "a  b"]),
         ];
         let told = |name: &str, lexical: &str| {
             is_ill_typed_outside_map(&format!("http://www.w3.org/2001/XMLSchema#{name}"), lexical)
@@ -580,8 +586,8 @@ mod tests {
                 assert!(told(name, lexical), "{name}: {lexical:.40} is ill-typed");
             }
         }
-        // Not read here, or not XML Schema's.
-        assert!(!told("NOTATION", "1") && !is_ill_typed_outside_map("http://example.com/T", ""));
+        // Not XML Schema's.
+        assert!(!is_ill_typed_outside_map("http://example.com/T", ""));
     }
 
     #[test]

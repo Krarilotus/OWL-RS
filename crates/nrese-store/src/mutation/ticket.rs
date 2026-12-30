@@ -1,10 +1,11 @@
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use nrese_engine::{CommitSummary, EngineError, Transaction};
+use nrese_engine::{CommitSummary, EngineError, Outcome, Transaction};
 use nrese_sparql::CancellationToken;
 
 use super::{MutationCommitReport, MutationError, MutationKind};
+use crate::service::Install;
 use crate::{Receipt, StoreError, WriteEffect};
 
 type RightsHeld<'a> = std::sync::RwLockReadGuard<'a, Arc<crate::access::AccessState>>;
@@ -12,9 +13,7 @@ type RightsHeld<'a> = std::sync::RwLockReadGuard<'a, Arc<crate::access::AccessSt
 const PENDING: u8 = 0;
 const COMMITTING: u8 = 1;
 const CANCELLED: u8 = 2;
-const ENTERED: u8 = 3;
-const ENDED: u8 = 4;
-const PUBLISHED: u8 = 5;
+const ENDED: u8 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MutationState {
@@ -30,25 +29,10 @@ pub enum MutationState {
 struct Record {
     state: AtomicU8,
     report: OnceLock<MutationCommitReport>,
-    revision: AtomicU64,
-    publication: OnceLock<(u64, Receipt)>,
+    /// What became of the commit.
+    publication: Install,
     /// A write has it ([`MutationTicket::claim`]).
     used: AtomicBool,
-    /// The pipeline told its result ([`MutationTicket::told`]).
-    told: AtomicBool,
-}
-
-/// As a publication record's: a commit whose route never told its result by this record fails
-/// any test that runs it.
-impl Drop for Record {
-    fn drop(&mut self) {
-        debug_assert!(
-            self.state.load(Ordering::Relaxed) != PUBLISHED
-                || self.told.load(Ordering::Relaxed)
-                || std::thread::panicking(),
-            "a write route committed and never read its ticket"
-        );
-    }
 }
 
 /// Serves one write: another call with it, or with a clone, is refused.
@@ -169,24 +153,24 @@ impl MutationTicket {
         }
     }
 
-    /// The record at this instant, readable without taking a lock.
+    /// The record at this instant, readable without taking a lock. What became of a commit is the
+    /// engine's to say.
     fn state(&self) -> MutationState {
         match self.record.state.load(Ordering::Acquire) {
             PENDING => MutationState::Pending,
             CANCELLED => MutationState::Cancelled,
-            COMMITTING => MutationState::Committing,
-            ENTERED => MutationState::Entered,
-            PUBLISHED => MutationState::Published,
+            COMMITTING => match self.record.publication.outcome() {
+                Outcome::Installed { .. } | Outcome::Unchanged { .. } => MutationState::Published,
+                Outcome::NotApplied => MutationState::Committing,
+                Outcome::Unknown | Outcome::StoredUnserved { .. } => MutationState::Entered,
+            },
             _ => MutationState::Ended,
         }
     }
 
     /// The original report, including the revision published by this mutation.
     pub fn published(&self) -> Option<MutationCommitReport> {
-        if self.record.state.load(Ordering::Acquire) != PUBLISHED {
-            return None;
-        }
-        let revision = self.record.revision.load(Ordering::Relaxed);
+        let revision = self.record.publication.outcome().served()?;
         self.record
             .report
             .get()
@@ -201,8 +185,7 @@ impl MutationTicket {
         kind: MutationKind,
         result: Result<T, MutationError>,
     ) -> Result<T, MutationError> {
-        self.record.told.store(true, Ordering::Relaxed);
-        let Some(revision) = self.write_effect().revision() else {
+        let Some(revision) = self.record.publication.read().revision() else {
             return result;
         };
         result.map_err(|error| {
@@ -216,20 +199,12 @@ impl MutationTicket {
     }
 
     pub fn write_effect(&self) -> WriteEffect {
-        if self.state() == MutationState::Published
-            && let Some(&(before, receipt)) = self.record.publication.get()
-        {
-            let revision = self.record.revision.load(Ordering::Relaxed);
-            if revision != before {
-                return WriteEffect::Published { revision, receipt };
-            }
-        }
-        WriteEffect::NothingPublished
+        self.record.publication.effect()
     }
 }
 
-/// The caller holds the commit claim. Prepare the report before entering the engine so
-/// the publication note only has to store the revision and state.
+/// The caller holds the commit claim. The report is there before the engine is entered: whoever
+/// asks finds it with what the engine says.
 pub(super) fn publishing<'e>(
     ticket: &MutationTicket,
     report: MutationCommitReport,
@@ -238,15 +213,7 @@ pub(super) fn publishing<'e>(
     commit: impl FnOnce(Transaction<'e>) -> Result<CommitSummary, EngineError>,
 ) -> Result<(CommitSummary, MutationCommitReport), EngineError> {
     let report = ticket.record.report.get_or_init(|| report);
-    let record = Arc::clone(&ticket.record);
-    record
-        .publication
-        .get_or_init(|| (tx.base().revision(), receipt));
-    tx.note_publication(Box::new(move |revision| {
-        record.revision.store(revision, Ordering::Relaxed);
-        record.state.store(PUBLISHED, Ordering::Release);
-    }));
-    ticket.record.state.store(ENTERED, Ordering::Release);
+    tx.tell(ticket.record.publication.cell(receipt));
     let summary = commit(tx)?;
     Ok((summary, report.clone().committed(summary.revision)))
 }
@@ -254,6 +221,12 @@ pub(super) fn publishing<'e>(
 #[cfg(test)]
 mod tests {
     use super::{MutationState, MutationTicket};
+
+    fn statement() -> nrese_rdf::Quad {
+        let node = || nrese_rdf::NamedNode::new_unchecked("http://example.org/a");
+        let graph = nrese_rdf::GraphName::DefaultGraph;
+        nrese_rdf::Quad::new(node(), node(), node(), graph)
+    }
 
     #[test]
     fn cancel_before_commit_wins() {
@@ -310,6 +283,43 @@ mod tests {
         );
     }
 
+    /// Spec (docs/ops/http-api.md, "whether it was applied is unknown"): a commit the engine refused
+    /// with nothing of it kept isn't told as one whose outcome is unknown.
+    #[test]
+    fn a_commit_is_told_as_unknown_only_where_something_of_it_may_be_kept() {
+        use nrese_engine::NoteError::{Refused, Unknown};
+        type Noted = fn() -> Result<(), nrese_engine::NoteError>;
+        let rows: [(Noted, MutationState, Option<u64>); 3] = [
+            (
+                || Err(Refused(std::io::Error::other("a test's"))),
+                MutationState::Committing,
+                None,
+            ),
+            (
+                || Err(Unknown(std::io::Error::other("a test's"))),
+                MutationState::Entered,
+                None,
+            ),
+            (|| Ok(()), MutationState::Published, Some(1)),
+        ];
+        for (noted, state, revision) in rows {
+            let dir = tempfile::tempdir().unwrap();
+            let store = crate::StoreService::new(crate::StoreConfig::on_disk(dir.path())).unwrap();
+            let (ticket, receipt) = (&MutationTicket::new(), store.published_receipt());
+            assert!(ticket.begin_commit());
+            let mut tx = store.engine().transaction();
+            tx.insert(statement().as_ref());
+            tx.note_commit(Box::new(move |_| noted()));
+            let report = super::MutationCommitReport::Applied { revision: 0 };
+            let done = super::publishing(ticket, report, tx, receipt, |tx| tx.commit());
+            assert_eq!(done.is_ok(), revision.is_some());
+            assert_eq!(ticket.end_pending(), state);
+            assert_eq!(ticket.write_effect().revision(), revision);
+            assert_eq!(ticket.published().is_some(), revision.is_some());
+            let _ = ticket.told(crate::MutationKind::Update, Ok(()));
+        }
+    }
+
     /// A pipeline route that commits and never tells its result by its ticket would tell a
     /// later failure as if nothing had changed: any test that runs such a route fails.
     #[cfg(debug_assertions)]
@@ -320,10 +330,11 @@ mod tests {
         let forgets = crate::write_effect_tests::panic_text(|| {
             let ticket = &MutationTicket::new();
             let report = super::MutationCommitReport::Applied { revision: 0 };
-            let tx = store.engine().transaction();
+            let mut tx = store.engine().transaction();
+            tx.insert(statement().as_ref());
             super::publishing(ticket, report, tx, receipt, |tx| tx.commit()).unwrap();
         });
         let forgets = forgets.unwrap_or_default();
-        assert!(forgets.contains("never read its ticket"), "{forgets:?}");
+        assert!(forgets.contains("never read its record"), "{forgets:?}");
     }
 }

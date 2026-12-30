@@ -346,7 +346,7 @@ fn consistency_known(
 }
 
 /// Why an answer isn't complete for the data's consistency, if it isn't.
-fn consistency_reason(verdict: &Verdict) -> Option<String> {
+pub(crate) fn consistency_reason(verdict: &Verdict) -> Option<String> {
     match verdict {
         Verdict::Consistent => None,
         Verdict::Inconsistent => Some(DL_CLASH.to_owned()),
@@ -2579,6 +2579,10 @@ mod plain_tests;
 #[cfg(test)]
 #[path = "../equality_names_tests.rs"]
 mod equality_names_tests;
+
+#[cfg(test)]
+#[path = "../every_reason_tests.rs"]
+mod every_reason_tests;
 
 #[cfg(test)]
 #[path = "../envelope_tests.rs"]

@@ -32,8 +32,8 @@ use rayon::prelude::*;
 
 use super::spill::{Spill, Spiller};
 use super::{
-    CommitPublication, CommitSummary, Inner, ReadModel, Snapshot, Stack, Version, VersionData,
-    Watch,
+    CommitSummary, Inner, Outcome, OutcomeCell, ReadModel, Snapshot, Stack, Told, Version,
+    VersionData, Watch, say,
 };
 use crate::durability::wal::PendingInstall;
 use crate::durability::{Durable, checkpoint, later};
@@ -64,7 +64,6 @@ pub enum BulkMode {
 /// it interned stay unreferenced in the dictionary, as with an aborted transaction.
 pub struct BulkLoad<'e> {
     engine: &'e Inner,
-    publication: Option<CommitPublication<'e>>,
     mode: BulkMode,
     batches: Mutex<Batches>,
     /// Quads per spilled chunk, if the load spills past its memory budget.
@@ -108,7 +107,6 @@ impl<'e> BulkLoad<'e> {
             .map(|budget| (budget as usize / 3 / size_of::<EncodedQuad>()).max(1));
         Self {
             engine,
-            publication: None,
             mode,
             batches: Mutex::default(),
             chunk,
@@ -255,11 +253,6 @@ impl<'e> BulkLoad<'e> {
         self.finish_with(|_| Ok(None))
     }
 
-    /// Notes the revision at installation under the writer slot, for a load that publishes.
-    pub fn note_publication(&mut self, note: CommitPublication<'e>) {
-        self.publication = Some(note);
-    }
-
     /// [`finish`](Self::finish), calling `before_publish` once the load is known to publish,
     /// under its writer slot and before anything of the new version is written (its
     /// checkpoint) or served. A load that changes nothing, or fails before, doesn't call it;
@@ -272,7 +265,7 @@ impl<'e> BulkLoad<'e> {
         let prepared = self.prepare_with(before_publish)?;
         let certificate = prepared.snapshot().certificate().cloned();
         prepared
-            .adopt(certificate)
+            .adopt(certificate, None)
             .map(|finished| finished.summary())
     }
 
@@ -293,7 +286,6 @@ impl<'e> BulkLoad<'e> {
         }
         let Self {
             engine,
-            publication,
             _slot,
             mode,
             batches,
@@ -314,7 +306,6 @@ impl<'e> BulkLoad<'e> {
         let started = Instant::now();
         let hold = WriteHold {
             engine,
-            publication,
             _huge_pages,
             slot: _slot,
         };
@@ -659,7 +650,6 @@ impl Stamp {
 
 struct WriteHold<'e> {
     engine: &'e Inner,
-    publication: Option<CommitPublication<'e>>,
     _huge_pages: HugePagesPhase,
     slot: MutexGuard<'e, ()>,
 }
@@ -702,11 +692,6 @@ impl<'e> Prepared<'e> {
         super::WriterHeld::new()
     }
 
-    /// Sets the publication note after preparation, while still under the writer slot.
-    pub fn note_publication(&mut self, note: CommitPublication<'e>) {
-        self.hold.publication = Some(note);
-    }
-
     /// Rebuilds the inferred stack over this version under the same writer hold. For a
     /// staged load, compile the program with [`BulkLoad::intern`] before preparing the
     /// load so the terms are in the prefix. The rebuild takes over that prefix and its
@@ -736,7 +721,7 @@ impl<'e> Prepared<'e> {
     /// The installed version carries `certificate` (`None` leaves it uncertified).
     /// The engine treats the certificates as opaque. The caller must ensure that
     /// the final certificate states the same facts about the rows as the one used
-    /// to read the prepared snapshot.
+    /// to read the prepared snapshot. What became of it is said in `told`.
     ///
     /// ```compile_fail
     /// # fn publish(prepared: nrese_engine::Prepared<'_>) {
@@ -746,6 +731,7 @@ impl<'e> Prepared<'e> {
     pub fn adopt(
         self,
         certificate: Option<super::Certificate>,
+        told: Option<Arc<OutcomeCell>>,
     ) -> EngineResult<super::Finished<'e>> {
         let Self {
             snapshot,
@@ -756,26 +742,29 @@ impl<'e> Prepared<'e> {
         } = self;
         let WriteHold {
             engine,
-            publication,
             _huge_pages,
             slot,
         } = hold;
         let shared = &engine.shared;
         match install {
-            Install::Unchanged => shared.acknowledge_unchanged()?,
+            Install::Unchanged => {
+                shared.acknowledge_unchanged()?;
+                let revision = summary.revision;
+                say(&told, Outcome::Unchanged { revision });
+            }
             Install::Reading => {
                 shared.acknowledge_unchanged()?;
-                shared.install(snapshot.version().reading, certificate, publication);
+                shared.install(snapshot.version().reading, certificate, &told);
                 #[cfg(any(test, feature = "fault-points"))]
                 if let Some(durable) = &shared.durable {
                     crate::fault_points::after_bulk_install(durable.root())?;
                 }
             }
             Install::Version(stamp, Some(image)) => {
-                adopt_staged(shared, *image, snapshot, stamp, certificate, publication)?
+                adopt_staged(shared, *image, snapshot, stamp, certificate, &told)?
             }
             Install::Version(stamp, None) => {
-                publish_whole(shared, snapshot, stamp, certificate, publication)?
+                publish_whole(shared, snapshot, stamp, certificate, &told)?
             }
         }
         match operation {
@@ -915,7 +904,7 @@ fn adopt_staged(
     snapshot: Snapshot,
     stamp: Stamp,
     certificate: Option<super::Certificate>,
-    publication: Option<CommitPublication<'_>>,
+    told: &Told,
 ) -> EngineResult<()> {
     let mapped = image.map.is_some();
     let _charge = snapshot.preparation_charge();
@@ -931,8 +920,11 @@ fn adopt_staged(
     data.certificate = certificate;
     // All of our asserted-map holders are gone before the file can be opened for completion.
     drop(snapshot);
+    image.told.clone_from(told);
     let path = image.adopt(&data.inferred, &mut || {
         let times = stamp.take(shared);
+        // The file is whole and about to get its name.
+        say(told, Outcome::Unknown);
         data.committed_micros = times.0;
         times
     })?;
@@ -942,7 +934,11 @@ fn adopt_staged(
     let base = if mapped {
         let (base, [asserted, inferred]) = checkpoint::map_written(&path).map_err(|error| {
             tracing::error!(%error, revision = data.revision, "a committed bulk load's checkpoint could not be mapped");
-            EngineError::CommitUnsettled { revision: data.revision }
+            let revision = data.revision;
+            say(told, Outcome::StoredUnserved { revision });
+            // The file has its name, so the log closes here: nothing is left to prove at the drop.
+            drop(image.pending.take());
+            EngineError::CommitUnsettled { revision }
         })?;
         data.asserted = asserted;
         data.inferred = inferred;
@@ -950,7 +946,7 @@ fn adopt_staged(
     } else {
         None
     };
-    install_version(shared, data, publication, Some(&mut image), base)
+    install_version(shared, data, told, Some(&mut image), base)
 }
 
 /// With no staged image, a rebuild writes its whole image at adoption. In memory it
@@ -960,7 +956,7 @@ fn publish_whole(
     snapshot: Snapshot,
     stamp: Stamp,
     certificate: Option<super::Certificate>,
-    publication: Option<CommitPublication<'_>>,
+    told: &Told,
 ) -> EngineResult<()> {
     let _charge = snapshot.preparation_charge();
     let mut data = snapshot.version().copy_data();
@@ -968,17 +964,18 @@ fn publish_whole(
     let Some(durable) = &shared.durable else {
         data.committed_micros = stamp.take(shared).0;
         drop(snapshot);
-        return install_version(shared, data, publication, None, None);
+        return install_version(shared, data, told, None, None);
     };
     #[cfg(test)]
     read_checkpoint_candidate(&snapshot);
-    let (path, mut image) = commit_image(durable, data.revision, || {
+    let (path, mut image) = commit_image(durable, data.revision, told, || {
         checkpoint::write_stamped(
             durable.root(),
             &snapshot,
             shared.admission.as_ref(),
             &mut || {
                 let times = stamp.take(shared);
+                say(told, Outcome::Unknown);
                 data.committed_micros = times.0;
                 times
             },
@@ -1003,13 +1000,13 @@ fn publish_whole(
     } else {
         None
     };
-    install_version(shared, data, publication, Some(&mut image), base)
+    install_version(shared, data, told, Some(&mut image), base)
 }
 
 fn install_version(
     shared: &super::Shared,
     data: VersionData,
-    publication: Option<CommitPublication<'_>>,
+    told: &Told,
     image: Option<&mut CommitImage<'_>>,
     base: Option<crate::term::dictionary::Base>,
 ) -> EngineResult<()> {
@@ -1021,15 +1018,14 @@ fn install_version(
     let compaction = shared.versions.compaction_slot.lock();
     let durable = image.as_ref().map(|image| image.durable);
     let mut wal = durable.map(|durable| durable.wal.lock());
+    say(told, Outcome::Unknown);
     shared.versions.install(next);
     if let Some(image) = image {
         image.installed();
     }
     #[cfg(test)]
     crate::durability::fault::checkpoint_cut(crate::durability::fault::CheckpointCut::BeforeNote)?;
-    if let Some(note) = publication {
-        note(revision);
-    }
+    say(told, Outcome::Installed { revision });
     if let (Some(durable), Some(wal)) = (durable, wal.as_mut()) {
         release_covered(wal, durable.root(), revision);
     }
@@ -1048,12 +1044,14 @@ fn install_version(
     Ok(())
 }
 
-fn commit_image(
-    durable: &Durable,
+fn commit_image<'e>(
+    durable: &'e Durable,
     revision: u64,
+    told: &Told,
     write: impl FnOnce() -> EngineResult<PathBuf>,
-) -> EngineResult<(PathBuf, CommitImage<'_>)> {
-    let image = CommitImage::begin(durable, revision)?;
+) -> EngineResult<(PathBuf, CommitImage<'e>)> {
+    let mut image = CommitImage::begin(durable, revision)?;
+    image.told.clone_from(told);
     let path = write().map_err(|error| image.write_error(error))?;
     Ok((path, image))
 }
@@ -1065,6 +1063,8 @@ fn commit_image(
 struct CommitImage<'e> {
     durable: &'e Durable,
     revision: u64,
+    /// Told "not applied" where the fence is lifted without an install.
+    told: Told,
     prefix: Option<checkpoint::Prefix>,
     map: Option<crate::mapped::Map>,
     retained_map: bool,
@@ -1083,6 +1083,7 @@ impl<'e> CommitImage<'e> {
         let image = Self {
             durable,
             revision,
+            told: None,
             prefix: None,
             map: None,
             retained_map: false,
@@ -1180,6 +1181,7 @@ impl Drop for CommitImage<'_> {
                 Ok(false)
             )
         {
+            say(&self.told, Outcome::NotApplied);
             self.installed();
         }
     }
@@ -1228,7 +1230,6 @@ impl<'e> Rematerialisation<'e> {
             load: None,
             hold: WriteHold {
                 engine,
-                publication: None,
                 _huge_pages: HugePagesPhase::begin(),
                 slot,
             },
@@ -1248,11 +1249,6 @@ impl<'e> Rematerialisation<'e> {
     /// Proof that this rematerialisation holds the writer slot.
     pub fn writer(&self) -> super::WriterHeld<'_> {
         super::WriterHeld::new()
-    }
-
-    /// Notes the install under the writer slot if the rows, reading or certificate change.
-    pub fn note_publication(&mut self, note: CommitPublication<'e>) {
-        self.hold.publication = Some(note);
     }
 
     /// Replaces the inferred stack with `inferred` (in the default graph). Statements that
@@ -1279,7 +1275,7 @@ impl<'e> Rematerialisation<'e> {
         certificate: Option<super::Certificate>,
     ) -> EngineResult<super::Finished<'e>> {
         self.prepare(inferred, reading, certificate.clone())?
-            .adopt(certificate)
+            .adopt(certificate, None)
     }
 
     /// Builds the final inferred stack and its reading before publishing. The prepared

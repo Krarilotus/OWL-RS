@@ -22,11 +22,10 @@
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use nrese_engine::{BulkLoad, BulkMode, Engine, ReadModel, memory};
+use nrese_engine::{BulkLoad, BulkMode, Engine, Outcome, ReadModel, memory};
 use nrese_rdf::{BlankNode, GraphName, NamedOrBlankNode, Quad, Term};
 use nrese_rdf_io::{RdfFormat, RdfParseError, RdfParser, RdfSyntaxError};
 use rayon::prelude::*;
@@ -146,18 +145,11 @@ pub struct LoadProgress {
     parsed: AtomicU64,
     repaired: AtomicU64,
     cancelled: nrese_sparql::CancellationToken,
-    latest: parking_lot::Mutex<Option<Arc<LoadCompletion>>>,
-}
-
-#[derive(Debug)]
-struct LoadCompletion {
-    publication: Publication,
-    unchanged: parking_lot::Mutex<Option<u64>>,
+    latest: parking_lot::Mutex<Option<Publication>>,
 }
 
 pub(crate) struct LoadRun<'a> {
     progress: &'a LoadProgress,
-    completion: Arc<LoadCompletion>,
     publication: RecordPublication,
 }
 
@@ -171,28 +163,17 @@ impl LoadRun<'_> {
 impl LoadProgress {
     pub(crate) fn begin(&self) -> LoadRun<'_> {
         let (answer, publication) = Publication::record();
-        let completion = Arc::new(LoadCompletion {
-            publication: answer,
-            unchanged: parking_lot::Mutex::new(None),
-        });
-        *self.latest.lock() = Some(completion.clone());
+        *self.latest.lock() = Some(answer);
         self.repaired.store(0, Ordering::Relaxed);
         LoadRun {
             progress: self,
-            completion,
             publication,
         }
     }
 
     /// The result of the load's installation step, once the engine answered it.
     pub fn completed_revision(&self) -> Option<u64> {
-        let latest = self.latest.lock();
-        let completion = latest.as_ref()?;
-        completion
-            .publication
-            .effect()
-            .revision()
-            .or(*completion.unchanged.lock())
+        self.latest.lock().as_ref()?.outcome().served()
     }
 
     /// The latest call's effect. A load's own outcome uses its individual record.
@@ -200,9 +181,7 @@ impl LoadProgress {
         self.latest
             .lock()
             .as_ref()
-            .map_or(WriteEffect::NothingPublished, |run| {
-                run.publication.effect()
-            })
+            .map_or(WriteEffect::NothingPublished, Publication::effect)
     }
 
     /// The latest load's repaired statements ([`BulkLoadReport::repaired`]), once the engine
@@ -273,8 +252,7 @@ pub(crate) fn bulk_load(
         true => BulkMode::Replace,
         false => BulkMode::Append,
     };
-    let mut load = engine.try_bulk_load(mode)?;
-    load.note_publication(run.publication.note(receipt));
+    let load = engine.try_bulk_load(mode)?;
     #[cfg(test)]
     crate::service::hooks::run(&crate::service::hooks::BEFORE_LOAD_READS);
     let blank_nodes = BlankNodeScope::new(engine.snapshot().revision());
@@ -355,6 +333,7 @@ pub(crate) fn bulk_load(
             }
             let certificate = load.snapshot().certificate().cloned();
             quad_count = load.snapshot().len_in(ReadModel::Asserted);
+            let told = Some(run.publication.cell(receipt));
             #[cfg(test)]
             let adopted = match crate::service::hooks::REFUSE_PUBLICATION.take() {
                 true => {
@@ -362,25 +341,21 @@ pub(crate) fn bulk_load(
                     let refused = std::io::Error::other("the publication was refused (a test's)");
                     Err(StoreError::Io(refused))
                 }
-                false => load.adopt(certificate).map_err(StoreError::from),
+                false => load.adopt(certificate, told).map_err(StoreError::from),
             };
             #[cfg(not(test))]
-            let adopted = load.adopt(certificate).map_err(StoreError::from);
+            let adopted = load.adopt(certificate, told).map_err(StoreError::from);
             // Refused: withdrawn before anything else, the writer's place free again.
-            if let (Some(collector), Err(error)) = (&collector, &adopted)
-                && !error.is_unsettled()
-                && !run.publication.installed()
+            if let (Some(collector), Err(_)) = (&collector, &adopted)
+                && run.publication.outcome() == Outcome::NotApplied
             {
                 collector.withdraw();
             }
             adopted
         })
         .map(|finished| finished.summary());
-    let published = run.publication.installed();
-    if !published && let Ok(summary) = &summary {
-        *run.completion.unchanged.lock() = Some(summary.revision);
-    }
-    let repaired = (published || summary.is_ok()).then(|| repairs.finish());
+    let served = run.publication.outcome().served().is_some();
+    let repaired = served.then(|| repairs.finish());
     let repaired = repaired.unwrap_or_default();
     progress.repaired.store(repaired.count, Ordering::Relaxed);
     #[cfg(test)]
@@ -391,11 +366,8 @@ pub(crate) fn bulk_load(
     // The list follows the load: listed where the load is in the store (a no-op load too);
     // otherwise withdrawn above where it was refused, or waiting for the next open where
     // that is unknown.
-    let quarantined = match (collector, &summary) {
-        (Some(collector), Ok(_)) => collector.commit(),
-        (Some(collector), Err(error)) if published && !error.is_unsettled() => collector.commit(),
-        _ => Default::default(),
-    };
+    let quarantined = collector.filter(|_| served).map(|list| list.commit());
+    let quarantined = quarantined.unwrap_or_default();
     // Told also where a later step of an installed load failed: its list is kept.
     if quarantined.count > 0 {
         tracing::warn!(
@@ -409,7 +381,7 @@ pub(crate) fn bulk_load(
     let summary = summary?;
     Ok(BulkLoadReport {
         revision: summary.revision,
-        published,
+        published: run.publication.installed(),
         parsed,
         inserted: summary.inserted,
         deleted: summary.deleted,

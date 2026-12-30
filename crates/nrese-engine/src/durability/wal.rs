@@ -29,6 +29,7 @@ use super::SyncPolicy;
 #[cfg(test)]
 use super::codec::encode_record;
 use super::codec::{CommitRecord, Frame, decode_frame, encode_record_at};
+use crate::engine::{Outcome, say};
 use crate::error::{EngineError, EngineResult};
 
 /// Version 2 added the inferred stack to commit records (roadmap E6); version 3 inlines
@@ -390,6 +391,7 @@ impl Wal {
         record: &CommitRecord,
         stamp: Option<&mut dyn FnMut() -> u64>,
         note: Option<crate::engine::CommitNote<'_>>,
+        told: &crate::engine::Told,
     ) -> EngineResult<Option<u64>> {
         if self.poisoned {
             return Err(EngineError::WalPoisoned);
@@ -414,8 +416,10 @@ impl Wal {
         let timed = [SEGMENT_MAGIC, SEGMENT_MAGIC_RAISED].contains(&self.magic);
         let logged = committed.filter(|_| timed);
         encode_record_at(record, logged, &mut self.buffer)?; // nothing written yet on error
-        // Lifted by the caller's install ([`Self::installed`]), or by a refusal below.
+        // Lifted by the caller's install ([`Self::installed`]), or by a refusal below; what the
+        // commit's cell says goes with it.
         self.poisoned = true;
+        say(told, Outcome::Unknown);
         let unsettled = |error: std::io::Error| {
             let revision = record.revision;
             tracing::error!(%error, revision, "a commit's outcome is unknown until the engine is reopened");
@@ -426,6 +430,7 @@ impl Wal {
                 Ok(()) => {}
                 Err(crate::engine::NoteError::Refused(error)) => {
                     self.poisoned = false;
+                    say(told, Outcome::NotApplied);
                     return Err(EngineError::CommitNoteRefused(error));
                 }
                 Err(crate::engine::NoteError::Unknown(error)) => return Err(unsettled(error)),
