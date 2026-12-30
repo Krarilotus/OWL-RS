@@ -33,7 +33,7 @@ mod prepare_tests;
 /// 2. Apply the command to the transaction. Nothing is visible yet, and the transaction's
 ///    exact delta *is* the preview: no copy of the dataset is made.
 ///    Under rules, a `WHERE` that reads what an earlier operation may have moved reads it as the
-///    rules have it then ([`EarlyRuns`]).
+///    rules have it then.
 /// 3. Reason: with reasoner v2, the delta executor updates the inferred stack in the same
 ///    transaction; a consistency violation rejects the mutation.
 /// 4. Claim the commit through the [`MutationTicket`]; abort if the caller cancelled.
