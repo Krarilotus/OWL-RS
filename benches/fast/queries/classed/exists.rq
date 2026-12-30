@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT ?x { ?x e:id ?i FILTER EXISTS { ?x e:p ?k } }

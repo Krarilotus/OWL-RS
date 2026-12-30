@@ -152,6 +152,7 @@ pub fn main(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "documents" => documents(&params, &mut nt, out)?,
         "kinds" => kinds(&params, &mut nt)?,
         "room" => room(&params, &mut nt)?,
+        "classed" => classed(&params, &mut nt)?,
         "labels" => labels(&params, &mut nt)?,
         "outer" => outer(&params, &mut nt)?,
         "listed" => listed(&params, &mut nt)?,
@@ -1221,6 +1222,29 @@ fn room(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
         let s = ex(format!("s{i:05}"));
         nt.t(&s, &ex("own"), &ex(format!("o{i:05}")))?;
         nt.t(&s, &ex("in"), &ex(format!("c{}", i % 4)))?;
+    }
+    Ok(Expect::new())
+}
+
+/// `things`, each with a number (`id`) and a class out of a tree of 39 (`K1` its top). The even ones are in `C` too, the odd ones have
+/// a `p`, so none has both. An axiom says that whatever is in `C` has some `other`, which no thing states.
+fn classed(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
+    let (kind, sub) = (rdf("type"), rdfs("subClassOf"));
+    nt.t("_:r", &kind, &owl("Restriction"))?;
+    nt.t("_:r", &owl("onProperty"), &ex("other"))?;
+    nt.t("_:r", &owl("someValuesFrom"), &owl("Thing"))?;
+    nt.t(&ex("C"), &sub, "_:r")?;
+    for k in 2..40 {
+        nt.t(&ex(format!("K{k}")), &sub, &ex(format!("K{}", k / 2)))?;
+    }
+    for i in 0..p.get("things", 4_000) {
+        let x = ex(format!("x{i}"));
+        nt.t(&x, &kind, &ex(format!("K{}", i % 39 + 1)))?;
+        nt.t(&x, &ex("id"), &typed(i, "integer"))?;
+        match i % 2 {
+            0 => nt.t(&x, &kind, &ex("C"))?,
+            _ => nt.t(&x, &ex("p"), &ex(format!("g{i}")))?,
+        }
     }
     Ok(Expect::new())
 }
@@ -2680,6 +2704,35 @@ mod page_text_and_document_tests {
         let classes: BTreeSet<_> = of(super::ex("in")).map(|line| &line[2]).collect();
         assert_eq!(classes.len(), 4);
         assert_eq!(answered(super::room, &[]).1.len(), 0);
+    }
+
+    /// Spec: every thing has a number and a class of the tree, whose top all classes reach; half are in `C`, the others have a `p`,
+    /// and none has both.
+    #[test]
+    fn classed_things_are_in_a_class_or_have_a_property_and_none_has_both() {
+        let (_, all) = answered(super::classed, &[("things", 78)]);
+        let of = |p: String, o: Option<String>| -> BTreeSet<&str> {
+            all.iter()
+                .filter(|line| line[1] == p && o.as_ref().is_none_or(|o| line[2] == *o))
+                .map(|line| line[0].as_str())
+                .collect()
+        };
+        let things = of(super::ex("id"), None);
+        let in_c = of(super::rdf("type"), Some(super::ex("C")));
+        let with_p = of(super::ex("p"), None);
+        assert_eq!((things.len(), in_c.len(), with_p.len()), (78, 39, 39));
+        assert!(in_c.is_disjoint(&with_p));
+        for k in 1..40 {
+            let members = of(super::rdf("type"), Some(super::ex(format!("K{k}"))));
+            assert_eq!(members.len(), 2);
+            let mut class = super::ex(format!("K{k}"));
+            while class != super::ex("K1") {
+                let above = all
+                    .iter()
+                    .find(|line| line[0] == class && line[1] == super::rdfs("subClassOf"));
+                class.clone_from(&above.expect("a class above")[2]);
+            }
+        }
     }
 
     /// Spec: `bare` texts have no `@` but a word that ends in `q`, a digit and `z`, every digit in
