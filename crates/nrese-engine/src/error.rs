@@ -35,8 +35,8 @@ pub enum EngineError {
         "revision {revision} may be committed but isn't served; the engine takes no more writes: reopen it to recover what is on disk"
     )]
     CommitUnsettled { revision: u64 },
-    #[error("transaction too large for one WAL record ({bytes} bytes); use the bulk loader")]
-    TransactionTooLarge { bytes: u64 },
+    #[error("transaction too large for one WAL record (4 GiB); use the bulk loader")]
+    TransactionTooLarge,
     #[error("data directory {0} is locked by another process")]
     Locked(std::path::PathBuf),
     #[error(

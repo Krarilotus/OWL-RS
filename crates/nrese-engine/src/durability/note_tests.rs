@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use super::tests::{commit, config, contents, quad};
 use super::{fault, wal};
-use crate::{Engine, EngineConfig, EngineError, NoteError};
+use crate::{Engine, EngineConfig, EngineError, NoteError, Outcome, OutcomeCell};
 
 /// How a row of [`no_commit_takes_a_revision_a_journal_may_name`] notes its commit.
 type Noting = fn(&mut crate::Transaction<'_>);
@@ -48,13 +48,14 @@ fn durable_publication_is_visible_before_commit_tail_failure() {
             })));
             let mut tx = writer.transaction();
             tx.insert(quad(1).as_ref());
-            tx.note_publication(Box::new(move |revision| {
+            tx.tell(Arc::default());
+            fault::AFTER_OUTCOME.set(Some(Box::new(move |revision| {
                 published.send(revision).unwrap();
                 gate.into_inner()
                     .unwrap()
                     .recv_timeout(Duration::from_secs(5))
                     .unwrap();
-            }));
+            })));
             tx.commit()
         });
         let reported = report.recv_timeout(Duration::from_secs(5)).ok();
@@ -70,13 +71,15 @@ fn durable_publication_is_visible_before_commit_tail_failure() {
     assert!(wrote.is_err(), "simulated failure in the commit tail");
 
     let bytes = logged(dir.path());
-    let noop = noted();
+    let noop = Arc::<OutcomeCell>::default();
     let mut tx = engine.transaction();
-    tx.note_publication(Box::new(|revision| {
-        noop.store(revision, Ordering::SeqCst);
-    }));
+    tx.tell(Arc::clone(&noop));
     tx.commit().unwrap();
-    assert_eq!(noop.load(Ordering::SeqCst), 1, "no-op publication report");
+    assert_eq!(
+        noop.read(),
+        Outcome::Unchanged { revision: 1 },
+        "no-op publication report"
+    );
     assert_eq!(logged(dir.path()), bytes);
 }
 

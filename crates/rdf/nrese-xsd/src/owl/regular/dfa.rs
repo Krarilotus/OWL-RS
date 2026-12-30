@@ -10,7 +10,8 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use super::chars::CharSet;
-use super::syntax::{Ast, PatternError};
+use super::syntax::PatternError;
+use super::tree::Ast;
 use crate::owl::line::{Line, integer_range};
 use crate::owl::set::Count;
 

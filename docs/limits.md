@@ -233,8 +233,10 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
 - Without the OWL 2 QL rewriting, every answer over a
   ruleset's closure is `sound-only`. The rewriting runs by default under `owl2-ql` only;
   under `owl2-rl`, `reasoner.ql_rewriting = "on"` checks each query as under `owl2-ql`.
-  This is experimental in v1.5.1: a read's `complete` there assumes the data is
-  consistent, which the `owl2-rl` rules don't fully check.
+  This is experimental there and has known faults: a read's `complete` can be wrong where
+  data stand in named graphs, and for queries with paths, `EXISTS`, `BIND` or subqueries.
+  It also assumes the data is consistent, which the `owl2-rl` rules don't fully check.
+  Don't rely on it where a wrong or missing row would cost you.
   Under `owl2-dl`, budgets and undecided candidates give `sound-only` (raise the `dl.*`
   budgets, or ask `dl-answers=exact` to get an error instead); candidates are decided only
   in a query that is one basic graph pattern with filters, so under a `UNION`, for one, they
@@ -343,10 +345,11 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   cardinality, or compared), the consistency is `unknown` and no read is `complete`; a date
   nothing reads changes nothing. Use `xsd:dateTime`, which is in the map, where you can
   ([`owl2-dl`](spec/reasoning-semantics.md#owl2-dl-owl-2-dl-answers-with-their-completeness)).
-- <a id="outside-datatype-map"></a>Under `owl2-dl`, the exact engines count only the values of the OWL 2
-  datatype map, so where an ontology's data ranges leave out every datatype of the map, neither
-  `complete` nor `sound-only` can be relied on: an answer or a report can hold what doesn't
-  follow, and a write that is consistent can be refused.
+- <a id="outside-datatype-map"></a>Under `owl2-dl`, where an ontology's data ranges leave
+  out every datatype of the OWL 2 map and a value beside them has a datatype that isn't defined
+  there (a stored `xsd:date`, or one only your ontology names), neither `complete` nor
+  `sound-only` can be relied on: an answer or a report can hold what doesn't follow, and a write
+  that is consistent can be refused.
 - <a id="unnamed-unions-changed"></a>With `reasoner.unnamed_classes = "skip"`, a write that changes which
   unnamed unions are left out is judged with the memberships from before it: a write that
   contradicts the data can be accepted, and the store says so only after the inferences are
@@ -605,9 +608,9 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   reason, not 404, where these don't suffice and OWL 2 DL doesn't explain the statement either,
   where OWL 2 DL doesn't decide it, and where nothing gives it but an import that isn't loaded
   or, under `owl2-dl`, rules of your own may. Justifications (`justifications=…`) say
-  `complete: false` when a budget cut them short and, under `owl2-dl`, for all but `one`. The
-  axioms by which OWL 2 DL explains a statement come back unminimised, with `minimal: false`,
-  past `dl.explanation_tests` or `dl.timeout` ([HTTP interface](ops/http-api.md#engine-api-apiv1)).
+  `complete: false` when a budget cut them short and, under `owl2-dl`, for all but `one`, unless
+  the OWL 2 RL rules alone decide the ontology. The axioms by which OWL 2 DL explains a statement
+  come back unminimised, with `minimal: false`, past `dl.explanation_tests` or `dl.timeout` ([HTTP interface](ops/http-api.md#engine-api-apiv1)).
 - Bulk loads and the ontology file loaded at start-up skip the commit checks
   ([what a commit does](what-it-covers.md#what-a-commit-does),
   [storage](spec/02-storage-and-transactions.md#bulk-loads)), so neither SHACL nor the OWL 2 DL
@@ -799,28 +802,33 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   header already sent, and its body is cut: on HTTP/1.1 the chunked body never gets its last chunk. Treat a body without its end as no answer, whatever its status and header say.
   Over HTTP/1.0, SPARQL query, EXPLAIN, Graph Store and RDF4J statements reads return `426 Upgrade Required` for readers without access to every graph, so set the proxy's upstream protocol to HTTP/1.1 if it defaults to HTTP/1.0 (as nginx does before 1.29.7).
 - Some phases run to their end after a stop: the executor's selection and sorting (seconds at 10 M rows on a term
-  key), one call of a regular expression (seconds for adversarial megabyte literals), the compilation of one (under
+  key), one call of a regular expression (seconds for adversarial megabyte literals), the compilation of one (about
   a second at the defaults of `budgets.pattern_text` and `budgets.pattern_work`, by measurement; longer with higher
-  limits, and without them for as long as the pattern takes), and the graph
-  kernel's sorts and set-up arrays.
-- A regular expression (`REGEX`, `REPLACE`, `sh:pattern`) is refused by name where its text is longer than
+  limits or none), and the graph kernel's sorts and set-up arrays.
+- A regular expression (`REGEX`, `REPLACE`, `sh:pattern`) is read as XPath's `fn:matches` has it (Functions and
+  Operators of 2007, 7.6.1, which SPARQL 1.1 names): `[a-z-[aeiou]]` leaves out the vowels, `[a&&b]` holds three
+  characters, `\p{IsGreek}` is a block, and the flag `i` is of characters and ranges, not of `\p{Lu}`.
+  - **What differs:** `\w` is letters, marks, digits and `_`. For another set write it out, such as `[A-Za-z0-9_]`. An
+    `xsd:pattern` in an ontology has XML Schema's `\w`, which holds signs such as `+`, but not `_`.
+  - **`\s` is four characters:** space, tab, line feed and carriage return. For every space of Unicode, a no-break space
+    among them, write `\p{White_Space}`.
+  - **Read beside the standard:** `\b`, `\B`, `\A`, `\z`, `\a`, `\f`, `\xHH`, `\uHHHH`, `\pL`, properties that only Unicode
+    names (`\p{Alphabetic}`), a sign of ASCII after `\`, `}` and `]` by themselves, `(?i)`, `(?m)` and `(?s)`, also for
+    one group (`(?i:a)`), and named groups.
+  - **Refused by name:** back-references (`\1`), look-arounds (`(?=`), possessive quantifiers (`*+`), a `[` in a class
+    that isn't escaped (`[[:alpha:]]`), a `]` that begins one (`[]a]`), `\v`, `\p{age=…}`, and other flags in `(?…)`. In
+    a pattern that the query is written with (up to 4 KiB) they refuse the query before it runs. In one from the data
+    they are an error of its row, as in an expression that isn't valid.
+- A regular expression is refused by name where its text is longer than
   [`budgets.pattern_text`](ops/config-reference.md#budgets.pattern_text) (by default 256 KiB, a list of about 29,000
-  words), its parts nest more than 250 deep, or it compiles to more than 1 MiB. In a text of more than 128 bytes the
-  work for its classes (`\W`, `\p{L}`, `[…]`) and alternatives is estimated in two ways before it is done, both
-  rather too high, and it is refused where either is past
-  [`budgets.pattern_work`](ops/config-reference.md#budgets.pattern_work), by default 134 million steps:
-  - **Its ranges of characters,** every other case under the flag `i` counted as one: 128 steps for each, beyond 16
-    ranges for each byte of the text. Some 1,400 times `\W` are refused, or 400 times `\p{L}` under `i`.
-  - **The characters looked up for another case,** a step for each, again at each bracket around them: 41 times
-    `[\S&&[^,]]`, or 6,000 times `\d` in 180 nested brackets, are refused under `i`. **And the joining of classes:** for
-    each class with a name or in brackets, each `&&`, `--` or `~~`, and each alternative at each level of alternatives
-    it stands in, at least twice the number of different characters and ranges in the whole pattern, with their other
-    cases and the ranges of `\w` and its like. 16,000 characters, no two adjacent, beside 4,500 times `\s` are
-    refused, with `i` or without, and so is a plain list of some 400,000 words of 40 different letters in all, where
-    `budgets.pattern_text` allows it.
+  words), its parts nest more than 250 deep, or it compiles to more than 1 MiB. So is one whose character classes
+  (`\W`, `\p{L}`, `[…]`) and alternatives take more work than
+  [`budgets.pattern_work`](ops/config-reference.md#budgets.pattern_work), by default 537 million steps, which are counted
+  while it is read: 64 for each range of characters in each class, and 16 each time that ranges are put in order or
+  gone through. Some 7,000 alternatives `\W` are past it, or a list of some 7,000 entries with a `\w` in each.
 - Compiled patterns count toward the memory of their request. While it compiles one, a request needs about 5 MiB
   free, 10 MiB for a text of more than 128 bytes or one that compiles to more than 128 KiB, and about 1 KiB for each
-  byte of its text; many large classes take up to 30 MiB more, and more with a higher `budgets.pattern_work`. With
+  byte of its text; many large classes take up to 230 MiB more, and more with a higher `budgets.pattern_work`. With
   plenty of memory free it can take the 10 MiB for
   a short text too, until the pattern is compiled.
 - The tables that the searches of a regular expression fill don't count against the memory of their request: some 20

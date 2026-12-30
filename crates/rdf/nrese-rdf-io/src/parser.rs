@@ -109,14 +109,15 @@ impl RdfParser {
         self
     }
 
-    /// The names a store's startup preload has always given, for that preload alone: it reads its
-    /// ontology file again at each start, into a store that holds the names of the last one, of an
-    /// earlier version too. JSON-LD's node objects without an `@id` are counted from `jg0`, and its
+    /// The names of a store's startup preload, for it alone: it reads its ontology file again at each
+    /// start, into a store that holds the names of the last one, of an earlier version too. As they
+    /// have always been: JSON-LD's node objects without an `@id` are counted from `jg0`, and its
     /// labels that begin with `j` or that N-Triples can't write become `jx` and their bytes in
-    /// hexadecimal; Binary RDF's labels stay whatever they are, one N-Triples can't write too. It
-    /// goes when the loader gives a key of the file's own ([`Self::with_unnamed_key`]).
-    pub fn with_preload_names(mut self) -> Self {
-        self.unnamed_key = NameKey::Preload;
+    /// hexadecimal; Binary RDF's labels stay whatever they are, one N-Triples can't write too. The
+    /// other formats' nodes without a label, and an RDF/XML `rdf:nodeID` that N-Triples can't
+    /// write, are named from `key`, the file's own.
+    pub fn with_preload_names(mut self, key: u128) -> Self {
+        self.unnamed_key = NameKey::Preload(key);
         self
     }
 

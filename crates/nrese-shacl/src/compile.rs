@@ -12,6 +12,8 @@ use nrese_engine::{GraphSelector, TermId, TermKind};
 use nrese_rdf::{Term, Variable};
 use nrese_sparql::value::{PatternError, Patterns, Value};
 use nrese_sparql::{CancellationToken, QueryEvaluationError, ReadView, Resources};
+use nrese_sparql_syntax::algebra::Expression;
+use nrese_sparql_syntax::visit::Node;
 use nrese_sparql_syntax::{Query, SparqlParser};
 
 use crate::graph::{GraphView, Selection};
@@ -97,9 +99,15 @@ impl std::fmt::Display for ShapeError {
 
 impl std::error::Error for ShapeError {}
 
-/// Compiles the shapes in `shapes_graph`.
+/// Compiles the shapes in `shapes_graph`. A view whose reads end early is an error.
 pub fn compile<V: ReadView>(view: &V, shapes_graph: Selection) -> Result<Shapes, Vec<ShapeError>> {
-    compile_within(view, shapes_graph, &Resources::default()).expect("nothing stops it")
+    compile_within(view, shapes_graph, &Resources::default()).unwrap_or_else(|stop| {
+        Err(vec![ShapeError {
+            shape: "unknown".to_owned(),
+            message: format!("the shapes graph couldn't be read to its end: {stop}"),
+            place: None,
+        }])
+    })
 }
 
 /// Compiles the shapes on `resources`: their patterns are charged there while the shapes live. A
@@ -162,6 +170,9 @@ pub(crate) fn compile_with<V: ReadView>(
         .sh("entailment")
         .map(|predicate| compiler.graph.objects_of(predicate))
         .unwrap_or_default();
+    if let Some(cut) = view.cut_short() {
+        return Err(cut);
+    }
     if compiler.graph.cancelled() {
         Err(QueryEvaluationError::Cancelled)
     } else if compiler.errors.is_empty() {
@@ -175,17 +186,53 @@ pub(crate) fn compile_with<V: ReadView>(
             active_obligations: compiler.any_targeted || !entailments.is_empty(),
             entailments,
             has_cycles: false,
+            varies: false,
             patterns: compiler.patterns,
         };
         if compiler.may_have_cycles {
             shapes.has_cycles =
                 active_cycles(&shapes, cancellation).ok_or(QueryEvaluationError::Cancelled)?;
         }
+        if shapes.uses_sparql() {
+            shapes.varies =
+                a_query_varies(&shapes, cancellation).ok_or(QueryEvaluationError::Cancelled)?;
+        }
         Ok(Ok(shapes))
     } else {
         let errors = compiler.placed_errors();
         errors.map(Err).ok_or(QueryEvaluationError::Cancelled)
     }
+}
+
+/// Whether the shapes aren't [`Shapes::repeatable`], by a walk from the targets; `None` once
+/// cancelled.
+fn a_query_varies(shapes: &Shapes, cancellation: Option<&CancellationToken>) -> Option<bool> {
+    let mut varies = |node: Node<'_>| match node {
+        Node::Expression(Expression::FunctionCall(function, _)) => function.varies(),
+        _ => false,
+    };
+    let mut seen: Vec<bool> = shapes.shapes.iter().map(Shape::is_targeted).collect();
+    let mut pending: Vec<ShapeRef> = shapes.targeted().collect();
+    while let Some(shape) = pending.pop() {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return None;
+        }
+        for constraint in &shapes.shapes[shape].constraints {
+            match constraint {
+                Constraint::Sparql(check) if check.query.pattern().find(&mut varies) => {
+                    return Some(true);
+                }
+                Constraint::Nested(nested) => {
+                    pending.extend(nested.references().filter(|&child| {
+                        !shapes.shapes[child].deactivated
+                            && !std::mem::replace(&mut seen[child], true)
+                    }))
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(false)
 }
 
 /// Compilation visits all references for diagnostics and numbering. A data change needs

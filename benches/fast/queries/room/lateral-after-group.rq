@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT (COUNT(*) AS ?n) { { SELECT ?c (COUNT(?y) AS ?m) { ?a e:in ?c BIND(YEAR(?a) AS ?y) } GROUP BY ?c } LATERAL { ?b e:in ?c } }

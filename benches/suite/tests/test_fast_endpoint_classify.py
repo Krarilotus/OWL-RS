@@ -108,6 +108,11 @@ class Answered(unittest.TestCase):
         # B below A instead: a wrong answer, judged so.
         self.assertEqual(measured({"subsumptions": [[f"{E}B", f"{E}A"]], "complete": True})["status"], "wrong")
 
+    def test_the_record_says_which_engine_classified(self):
+        # Spec: a case's route can name the engine; the taxonomy is the same whichever answered.
+        answer = {"subsumptions": [[f"{E}A", f"{E}B"]], "engine": "context-core"}
+        self.assertEqual(measured(answer)["result"]["engine"], "context-core")
+
     def test_every_process_is_judged(self):
         # Spec: a wrong first answer isn't hidden by a right last one.
         right, wrong = {"subsumptions": [[f"{E}A", f"{E}B"]]}, {"subsumptions": [[f"{E}B", f"{E}A"]]}

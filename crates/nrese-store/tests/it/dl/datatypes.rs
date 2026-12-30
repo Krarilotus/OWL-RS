@@ -297,22 +297,24 @@ fn a_date_under_a_datatype_defined_as_every_value_is_told_consistent() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// An impossible literal of these datatypes isn't noticed, so a store whose axioms name one isn't
-/// told consistent, whatever literal it holds: `{` is no JSON text, `1` no name (XML Schema 1.1
-/// Part 2 §3.3.10 and §3.4.13), and U+0000 is no XML character, which every form of the two types
-/// above all others is made of (§3.2.1.2, §3.2.2.2).
+/// A store whose axioms name one of these datatypes isn't told consistent, whatever literal it
+/// holds. What `xsd:ENTITY`, `xsd:ENTITIES` and `xsd:NOTATION` hold, a document or a schema
+/// declares (XML Schema 1.1 Part 2 §3.4.11, §3.4.12, §3.3.19), which no store has, so not even a
+/// form of theirs has a value for sure. Of the others an impossible literal may not be noticed:
+/// `{` is no JSON text, and U+0000 is no XML character, which every form of the two types above
+/// all others is made of (§3.2.1.2, §3.2.2.2).
 /// In one commit, in a later one, and opened again.
 #[test]
-fn a_datatype_whose_literals_arent_judged_leaves_no_proof_where_an_axiom_names_it() {
+fn a_datatype_whose_values_arent_known_leaves_no_proof_where_an_axiom_names_it() {
     let mut wrong = Vec::new();
     for (datatype, form) in [
         (
             "<http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON>".to_owned(),
             "{",
         ),
-        ("xsd:ENTITY".to_owned(), "1"),
-        ("xsd:ENTITIES".to_owned(), "1"),
-        ("xsd:NOTATION".to_owned(), "1"),
+        ("xsd:ENTITY".to_owned(), "x"),
+        ("xsd:ENTITIES".to_owned(), "x y"),
+        ("xsd:NOTATION".to_owned(), "a:b"),
         ("xsd:datetime".to_owned(), "x"),
         ("xsd:anySimpleType".to_owned(), r"\u0000"),
         ("xsd:anyAtomicType".to_owned(), r"\u0000"),
@@ -354,6 +356,9 @@ fn an_ill_typed_literal_of_a_datatype_outside_the_map_leaves_no_proof() {
         ("xsd:error", "x", false),
         ("xsd:date", "2001-02-29", false),
         ("xsd:duration", "1 year", false),
+        ("xsd:ENTITY", "1", false),
+        ("xsd:ENTITIES", "x 1", false),
+        ("xsd:NOTATION", "a:b:c", false),
         ("xsd:date", "2001-01-01", true),
         ("xsd:date", "2000-02-29", true),
         ("xsd:date", "2001-01-01+14:00", true),

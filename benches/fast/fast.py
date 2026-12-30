@@ -1643,7 +1643,7 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                 else:
                     pairs = closed(answer[0])
                     (SCRATCH / f"{name}.tsv").write_text("".join(f"{a}\t{b}\n" for a, b in pairs), encoding="utf-8")
-                    one = {"subsumptions": len(pairs), **({"taxonomy_equal": same_taxonomy(case)} if case.get("reference") else {})}
+                    one = {"subsumptions": len(pairs), "engine": answer[1], **({"taxonomy_equal": same_taxonomy(case)} if case.get("reference") else {})}
                 judged.append(one)
                 one = {**one, "phase_samples": {"request": [times[-1]]}}
             observations.append({**invocation_observation(case, one, err, {"sweep": 0, "repeat": i, "cache": "warm"}),
@@ -1912,7 +1912,7 @@ def endpoint_word(http: int, path: Path) -> tuple[str | None, str]:
 
 
 def endpoint_answer(http: int, path: Path) -> tuple[list | None, str]:
-    """The pairs a `/dataset/classification` answer states, one form for every side's server, or
+    """The pairs a `/dataset/classification` answer states, one form for every side's server, and the engine it names; or
     None and why it is no answer: not 200, unreadable, undecided (`consistent` null), or marked
     incomplete (`complete` false or `incomplete` reasons: engine-v2's; `skipped` axioms: main's).
     Its pairs: `subsumptions`, `unsatisfiable` below owl:Nothing, and `equivalent_to_thing` above
@@ -1935,7 +1935,7 @@ def endpoint_answer(http: int, path: Path) -> tuple[list | None, str]:
         return None, f"not answered: marked incomplete {json.dumps(marks)[:300]}"
     thing, nothing = "http://www.w3.org/2002/07/owl#Thing", "http://www.w3.org/2002/07/owl#Nothing"
     return ([tuple(p) for p in body.get("subsumptions", [])] + [(c, nothing) for c in body.get("unsatisfiable", [])]
-            + [(thing, c) for c in body.get("equivalent_to_thing", [])]), ""
+            + [(thing, c) for c in body.get("equivalent_to_thing", [])]), str(body.get("engine", ""))
 
 
 def closed(pairs: list) -> list:

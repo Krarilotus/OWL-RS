@@ -1418,7 +1418,10 @@ fn lowerings(
     if let Some(reason) = constant {
         completeness.incomplete(source, reason.clone());
     }
-    if let Some(reason) = spelling_reason(query, reads, snapshot, canonical, own) {
+    // Where the QL rewriting answers, a reader of some graphs is told of any comparison as if no
+    // data were there to ask: it can miss a row and give no reason of its own.
+    let asked = snapshot.filter(|_| reads.access.is_none() || source != "ql");
+    if let Some(reason) = spelling_reason(query, reads, asked, canonical, own) {
         completeness.incomplete(source, reason);
     }
     // Canonical answers miss none where the read has collapsed the equal names itself.

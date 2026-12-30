@@ -157,8 +157,17 @@ search-scores-ql = { case = "search-forms-ql", crates = "query", query = "search
 search-outputs-ql = { case = "search-forms-ql", crates = "query", query = "search-forms-ql/outputs", data = "tiny things=2000 scarce=1", args = ["--reason", "owl2-ql"], calls = 100, compare = "bag", rows = 3060, route = ["union", "text search"] }
 # search-ql beside 900 more axioms: what the size of the schema adds to preparing a search.
 search-axioms-ql = { case = "tiny-ql-axioms", crates = "query", query = "tiny-ql/search", data = "tiny things=2000 axioms=300", args = ["--reason", "owl2-ql"], calls = 4000, compare = "bag", rows = 2, route = ["union", "text search"] }
+# Its bound is wider: what a search needs is worked out for each of the two.
+two-searches = { case = "two-searches", crates = "query", query = "two-searches/groups", data = "tiny things=2000 scarce=1", calls = 2000, compare = "bag", rows = 1, route = ["text search", "index join"], bound = 0.085 }
 replace-short = { case = "replace-short", crates = "query", query = "replace-short/replace", data = "labels rows=5000", calls = 1, compare = "bag", rows = 1, value = "272626", route = ["group"], bound = -0.95 }
 fits = { case = "fits", crates = "query", query = "fits/both", data = "pages rows=0 both=131072", args = ["--reason", "rdfs"], after = "one", fits = 2760000, compare = "bag", rows = 131072, route = ["scan"] }
+geo-within = { case = "geo4-relations", crates = "query", query = "geo4-relations/graphvar-tp", data = "geo4 points=10000", calls = 500, compare = "bag", rows = 1, value = "34", route = ["graph", "bgp"] }
+# Queries that hold much of a small store at once, on one thread: each has to be answered under its limit.
+room-search-sorted = { case = "room", crates = "query", query = "room/search-sorted", data = "room texts=4000", fits = 132000, compare = "answers", rows = 3, route = ["text search", "sideways"] }
+room-search-joined = { case = "room", crates = "query", query = "room/search-joined", data = "room texts=4000", fits = 361000, compare = "bag", rows = 4000, route = ["text search", "join"] }
+room-lateral-after-group = { case = "room", crates = "query", query = "room/lateral-after-group", data = "room rows=2000", fits = 225000, compare = "bag", rows = 1, value = "2000", route = ["lateral", "group"] }
+room-constructed = { case = "room", crates = "query", query = "room/constructed", data = "room rows=1100 long=20000", fits = 770000, compare = "bag", rows = 1100, route = ["union", "bind"] }
+room-grouped = { case = "room", crates = "query", query = "room/grouped", data = "room rows=12000 long=60000", fits = 1462000, compare = "bag", rows = 5, route = ["union", "group"] }
 rules-commit = { crates = "reason", landing = "commit" }
 request = { crates = "request", landing = "request" }
 lookup = { crates = "request", landing = "lookup" }
@@ -166,3 +175,5 @@ lateral = { crates = "request", landing = "lateral" }
 rebuild = { crates = "reason", landing = "rebuild" }
 classify-horn = { crates = "classify", landing = "classify-horn", bound = 0.01 }
 classify-tableau = { crates = "classify", landing = "classify-tableau", bound = 0.01 }
+# Many different values: each is a data range of its own to the check.
+classify-values = { crates = "classify", landing = "classify-values", bound = 0.01 }

@@ -151,6 +151,7 @@ pub fn main(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         "documents" => documents(&params, &mut nt, out)?,
         "kinds" => kinds(&params, &mut nt)?,
+        "room" => room(&params, &mut nt)?,
         "labels" => labels(&params, &mut nt)?,
         "outer" => outer(&params, &mut nt)?,
         "listed" => listed(&params, &mut nt)?,
@@ -1200,6 +1201,28 @@ fn outer(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     e.insert("not_in_both".into(), json!(rows - matched(&in_both)));
     foreign(p, nt)?;
     Ok(e)
+}
+
+/// What a query holds much of at once: `texts` that share a word, and `rows` subjects, each with an object of its own and one of
+/// four classes, beside a name of `long` characters.
+fn room(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
+    let long = "x".repeat(usize::try_from(p.get("long", 0)).unwrap_or(0));
+    if !long.is_empty() {
+        nt.t(&ex(long), &ex("named"), &ex("k"))?;
+    }
+    for i in 0..p.get("texts", 0) {
+        nt.t(
+            &ex(format!("t{i}")),
+            &rdfs("label"),
+            &format!("\"alpha w{i}\""),
+        )?;
+    }
+    for i in 0..p.get("rows", 0) {
+        let s = ex(format!("s{i:05}"));
+        nt.t(&s, &ex("own"), &ex(format!("o{i:05}")))?;
+        nt.t(&s, &ex("in"), &ex(format!("c{}", i % 4)))?;
+    }
+    Ok(Expect::new())
 }
 
 /// `rows` short texts, a name, a mail address and four words each, under one predicate; the first
@@ -2642,6 +2665,21 @@ mod page_text_and_document_tests {
             sizes.len() == 44 && sizes[4..].iter().all(|&n| n == 100),
             "{sizes:?}"
         );
+    }
+
+    /// Spec: as many texts with one word in common and as many subjects of four classes as asked for, and a name as long as
+    /// asked for.
+    #[test]
+    fn room_has_what_it_is_asked_for() {
+        let (_, all) = answered(super::room, &[("texts", 7), ("rows", 8), ("long", 50)]);
+        assert_eq!(all.len(), 1 + 7 + 2 * 8);
+        assert_eq!(all[0][0].len(), super::ex("x".repeat(50)).len());
+        let of = |p: String| all.iter().filter(move |line| line[1] == p);
+        assert!(of(super::rdfs("label")).all(|[_, _, o]| o.starts_with("\"alpha w")));
+        assert_eq!(of(super::rdfs("label")).count(), 7);
+        let classes: BTreeSet<_> = of(super::ex("in")).map(|line| &line[2]).collect();
+        assert_eq!(classes.len(), 4);
+        assert_eq!(answered(super::room, &[]).1.len(), 0);
     }
 
     /// Spec: `bare` texts have no `@` but a word that ends in `q`, a digit and `z`, every digit in

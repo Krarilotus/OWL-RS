@@ -516,6 +516,7 @@ For a write answered with `500`, follow the response's `detail`.
 | `the load published nothing` with `It's safe to send it again once the cause is resolved` | Send the document again once the cause is resolved. |
 | `whether it was applied is unknown: read the data before sending it again` | Check the data first. Send the write again only if it still needs to be applied. |
 | `the write-ahead log failed earlier; reopen the engine to recover` | Nothing of this write was applied. The repository takes no writes until the server restarts, because an earlier write's outcome is unknown. Restart it, check the data, then send the write again. |
+| Any other detail of an update, a graph write, a change of `/statements`, a transaction's commit or a restore that names no published revision | Nothing of this write was applied. Send it again once the cause is resolved; for a transaction, begin a new one. |
 
 If the detail names a published revision, do not send the upload again, even if reasoning failed.
 If it also names a load ID, that load's quarantined statements are listed under it, or from the next start on where the log says so.

@@ -63,6 +63,12 @@ pub trait ReadView {
         None
     }
 
+    /// Why a read of this view ended before its last statement, if one did: what was read is
+    /// then incomplete, and a reader that needed all of it has this error for its outcome.
+    fn cut_short(&self) -> Option<QueryEvaluationError> {
+        None
+    }
+
     /// A snapshot of what this view reads, for the executor: the view itself if it is a
     /// snapshot, else one of its state (a transaction's pending changes over its base) in
     /// the view's own vocabulary. Made before anything is evaluated. Refused (a private
@@ -178,6 +184,10 @@ impl ReadView for Snapshot {
 
     fn snapshot(&self) -> Option<&Snapshot> {
         Some(self)
+    }
+
+    fn cut_short(&self) -> Option<QueryEvaluationError> {
+        self.read_refused().map(QueryEvaluationError::MemoryLimit)
     }
 
     fn evaluation_snapshot(&self) -> Result<Cow<'_, Snapshot>, QueryEvaluationError> {
