@@ -652,6 +652,101 @@ fn an_answer_that_counts_beside_a_joined_label_says_so() {
     }
 }
 
+/// Spec (docs/design/ql-rewriting.md §3, §7; SPARQL 1.1 §17.4.2.9, §17.4.2.12): where a label joins patterns, a value
+/// drawn for each solution counts solutions, also under a `DISTINCT` or in a CONSTRUCT, and the answer says that a row
+/// may come too seldom. An expression that is the same for equal solutions counts none.
+#[test]
+fn a_value_drawn_for_each_solution_counts_solutions_beside_a_joined_label() {
+    let some = |p: &str| {
+        format!(
+            ":C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :{p} ; owl:someValuesFrom owl:Thing ] . "
+        )
+    };
+    let stated = "?x a :C ; :p _:m . ?x :e* ?k . ?x :p _:m";
+    let by_domain = "?x :p _:m . ?x :e* :a . ?x :p _:m . ?x a :C , :B";
+    let keys = format!("SELECT ?id WHERE {{ {by_domain} }} GROUP BY (BNODE() AS ?id)");
+    let one = "?n=\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    let own = engine(&format!("{} :a a :C ; :p :m1 , :m2 .", some("p")));
+    let domain = engine(&format!(
+        "{}{} :q rdfs:domain :B . :a a :C ; :p :u , :v .",
+        some("p"),
+        some("q")
+    ));
+    // Each with how many rows it has, and its first where that isn't drawn.
+    let drawn = [
+        (
+            &own,
+            format!("SELECT DISTINCT ?x ?u WHERE {{ {stated} BIND(UUID() AS ?u) }}"),
+            2,
+            "",
+            "sound-only",
+        ),
+        (
+            &own,
+            format!("CONSTRUCT {{ ?u :about ?x }} WHERE {{ {stated} BIND(UUID() AS ?u) }}"),
+            2,
+            "",
+            "sound-only",
+        ),
+        (
+            &own,
+            format!("SELECT DISTINCT ?x ?u WHERE {{ {stated} LATERAL {{ BIND(UUID() AS ?u) }} }}"),
+            2,
+            "",
+            "sound-only",
+        ),
+        (
+            &own,
+            format!("SELECT DISTINCT ?x WHERE {{ {stated} FILTER(RAND() < 2) }}"),
+            1,
+            "?x=<a>",
+            "sound-only",
+        ),
+        (
+            &own,
+            format!("SELECT DISTINCT ?x ?u WHERE {{ {stated} BIND(STR(?x) AS ?u) }}"),
+            1,
+            "",
+            "complete",
+        ),
+        (
+            &own,
+            format!("SELECT DISTINCT ?x WHERE {{ {stated} FILTER(STRLEN(STR(?x)) > 0) }}"),
+            1,
+            "?x=<a>",
+            "complete",
+        ),
+        (
+            &domain,
+            format!("SELECT (COUNT(*) AS ?n) WHERE {{ {{ {keys} }} }}"),
+            1,
+            one,
+            "sound-only",
+        ),
+        (
+            &domain,
+            format!("SELECT (COUNT(DISTINCT BNODE()) AS ?n) WHERE {{ {by_domain} }}"),
+            1,
+            one,
+            "sound-only",
+        ),
+        (
+            &domain,
+            format!("ASK {{ FILTER NOT EXISTS {{ {{ {keys} OFFSET 1 }} }} }}"),
+            1,
+            "true",
+            "unsound",
+        ),
+    ];
+    for (e, query, count, first, told) in drawn {
+        let got = rows(e, &query, &on());
+        assert_eq!(got.len(), count, "{query}: {got:?}");
+        assert!(first.is_empty() || got[0] == first, "{query}: {got:?}");
+        let report = nrese_sparql::ql_report(&e.snapshot(), &parse(&query), &on()).unwrap();
+        assert_eq!(report.unwrap().completeness.as_str(), told, "{query}");
+    }
+}
+
 /// Spec (docs/design/ql-rewriting.md §3): whether a pattern counts its solutions hangs on that pattern: not on a search
 /// elsewhere in the query, nor on what an `OFFSET` elsewhere asks for.
 #[test]

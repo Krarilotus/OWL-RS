@@ -244,8 +244,11 @@ pattern. The word `complete` is kept where nothing was added, and where no solut
 be written as a query in general: whether two rows with different variables are one solution or two hangs on the rows
 beside them, and a class that the query states can stand for an edge whose stored partners are then not told apart.
 
-An `OFFSET` or a `LIMIT` in such a query counts solutions, also in an `ASK`, an `EXISTS` or under a `DISTINCT`; so do a `REDUCED`, a `DISTINCT` with a name that nobody reads and a CONSTRUCT that makes blank nodes. A blank
-node that a text search of the same pattern takes tells no rows apart.
+An `OFFSET` or a `LIMIT` in such a query counts solutions, also in an `ASK`, an `EXISTS` or under a `DISTINCT`; so do a
+`REDUCED`, a `DISTINCT` with a name that nobody reads, a CONSTRUCT that makes blank nodes, and a value drawn for each
+solution (`RAND()`, `UUID()`, `STRUUID()`, `BNODE()`), wherever an expression draws it. Only an operator that is known
+not to tell how often a solution comes hands a set on. A blank node that a text search of the same pattern takes tells
+no rows apart.
 
 **What the standard says of it:** a solution's multiplicity is the number of ways to put terms for the blank nodes with
 which the whole pattern is entailed (SPARQL 1.1 Entailment Regimes, §7.2). An implied partner without a term is then no

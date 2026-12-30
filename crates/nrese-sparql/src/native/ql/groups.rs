@@ -68,7 +68,7 @@ pub(crate) fn gathered(
                     joined |= gather(inputs, &labels, open, stop);
                     *p = GraphPattern::join_all(std::mem::take(inputs));
                 }
-                let set = set && !matches!(p, GraphPattern::Slice { .. });
+                let set = set && super::blind(p);
                 let minus =
                     matches!(p, GraphPattern::Minus { right, .. } if !right.find(&mut anew));
                 let children = p.children_mut().into_iter().enumerate();
