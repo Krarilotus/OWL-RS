@@ -13,6 +13,7 @@
 # and `data` (a perf_lab generator; below, people=5000), `rows` of the answer and `value` of a one-row answer,
 # `route` (the operators the plan must have), `args` for the perf lab, `beside` (the ending of the file to
 # take beside the data's own), `bound` (else 0.005: more than that is worse; below 0, a gain that has to stay).
+# A load with `quarantined` has at least so many statements in `data` that can't be read, and twice as many in `twice`; `rows` says how many are read.
 # A row with `rules`, a file of benches/fast/rules, loads its data under them, and `inferred` is how many facts they derive from it (derive's 1,538: the generator's own count):
 # a head that derives none has no count, where it would else read as fewer.
 # `compare` says what of a query's answer both sides must share:
@@ -142,6 +143,8 @@ vector-first = { case = "vector-first", crates = "query", query = "vector-first/
 listed-join = { case = "listed-graphs", crates = "query", query = "listed-graphs/join", data = "listed graphs=512 things=100", calls = 200, compare = "bag", rows = 200, route = ["scan"] }
 listed-limit = { case = "listed-graphs", crates = "query", query = "listed-graphs/limit", data = "listed graphs=512 things=100", calls = 200, compare = "rows", rows = 10, route = ["limit pushdown"] }
 exists-tiny = { case = "exists-tiny", crates = "query", query = "exists-tiny/exists", data = "outer rows=20 values=20 matches=20 foreign=200000", calls = 12000, compare = "bag", rows = 10, route = ["semi join"] }
+vector-nobody = { case = "vector-nobody", crates = "query", query = "vector-nobody/none", data = "vectors items=10000 dim=4 kinds=10", calls = 30, compare = "bag", rows = 0, route = ["project"] }
+load-rdfxml-bad = { case = "read-rdfxml", crates = "load", load = true, data = "documents literals=0 nodes=5000 bad=10", twice = "documents literals=0 nodes=10000 bad=10", beside = ".rdf", calls = 1, quarantined = 500, rows = 45000 }
 exists-ql = { code = true, case = "exists-ql", crates = "query", query = "exists-ql/exists", data = "outer rows=20 values=20 matches=20 foreign=200000", args = ["--reason", "owl2-ql"], calls = 3000, compare = "bag", rows = 15, route = ["semi join"] }
 exists-ql-large = { case = "exists-ql-large", crates = "query", query = "exists-ql-large/not-exists", data = "outer rows=300 values=100 matches=100000 apart=1", args = ["--reason", "owl2-ql"], calls = 100, compare = "bag", rows = 147, route = ["group walk"] }
 join-ql = { code = true, case = "tiny-ql", crates = "query", query = "tiny-ql/join", data = "tiny things=2000", args = ["--reason", "owl2-ql"], calls = 1000, compare = "bag", rows = 20, route = ["union", "index join"] }
@@ -156,6 +159,7 @@ search-outputs-ql = { case = "search-forms-ql", crates = "query", query = "searc
 search-axioms-ql = { case = "tiny-ql-axioms", crates = "query", query = "tiny-ql/search", data = "tiny things=2000 axioms=300", args = ["--reason", "owl2-ql"], calls = 4000, compare = "bag", rows = 2, route = ["union", "text search"] }
 replace-short = { case = "replace-short", crates = "query", query = "replace-short/replace", data = "labels rows=5000", calls = 1, compare = "bag", rows = 1, value = "272626", route = ["group"], bound = -0.95 }
 fits = { case = "fits", crates = "query", query = "fits/both", data = "pages rows=0 both=131072", args = ["--reason", "rdfs"], after = "one", fits = 2760000, compare = "bag", rows = 131072, route = ["scan"] }
+geo-within = { case = "geo4-relations", crates = "query", query = "geo4-relations/graphvar-tp", data = "geo4 points=10000", calls = 500, compare = "bag", rows = 1, value = "34", route = ["graph", "bgp"] }
 rules-commit = { crates = "reason", landing = "commit" }
 request = { crates = "request", landing = "request" }
 lookup = { crates = "request", landing = "lookup" }
@@ -163,3 +167,5 @@ lateral = { crates = "request", landing = "lateral" }
 rebuild = { crates = "reason", landing = "rebuild" }
 classify-horn = { crates = "classify", landing = "classify-horn", bound = 0.01 }
 classify-tableau = { crates = "classify", landing = "classify-tableau", bound = 0.01 }
+# Many different values: each is a data range of its own to the check.
+classify-values = { crates = "classify", landing = "classify-values", bound = 0.01 }

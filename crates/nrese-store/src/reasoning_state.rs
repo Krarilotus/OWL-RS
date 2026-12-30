@@ -237,6 +237,8 @@ impl ReasoningState {
         self.fingerprint == fingerprint(program, hide_unnamed_classes, self.compact_equality)
     }
 
+    /// The rules' word as this record has it. It isn't the version's: a replica's record vouches for
+    /// none, and under `owl2-dl` a check may have found more ([`crate::StoreService::consistency`]).
     pub fn consistency(&self) -> ConsistencyStatus {
         match (self.violations, self.undecided) {
             (0, _) => ConsistencyStatus::Consistent,

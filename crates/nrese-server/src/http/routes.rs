@@ -373,10 +373,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/repositories/{id}/rdf-graphs/service",
-            get(rdf4j::graph_store_get)
-                .put(rdf4j::graph_store_put)
-                .post(rdf4j::graph_store_post)
-                .delete(rdf4j::graph_store_delete),
+            get(handlers::graph_get)
+                .put(handlers::graph_put)
+                .post(handlers::graph_post)
+                .delete(handlers::graph_delete),
         )
         .route(
             "/repositories/{id}/transactions",

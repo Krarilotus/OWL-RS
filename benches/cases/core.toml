@@ -3093,6 +3093,23 @@ systems = []
 est_min = 1
 
 [[case]]
+name = "vector-nobody"
+absent = { main = "vector search" }
+area = "service"
+what = "a vector search joined with 10,000 rows under a FILTER outside that none passes"
+semantics = "none"
+data = "vectors items=10000 dim=4 kinds=10"
+args = ["--runs", "20"]
+queries = "vector-nobody"
+metric = "sum_p50_ms"
+check = { "q.none.rows" = 0 }
+pinned = "no item is e:none, the one the FILTER asks for"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
 name = "exists-ql"
 area = "query"
 what = "FILTER EXISTS over 20 outer rows, half of them without a value, and 20 rows inside, under OWL 2 QL, beside 200,000 statements that it doesn't touch: what preparing a tiny one costs in a store like a user's. Five rows have a value that isn't inside, and fail"

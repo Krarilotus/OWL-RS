@@ -269,6 +269,11 @@ impl Published {
     pub(crate) fn refused(&self) -> bool {
         self.upper.as_ref().is_err_and(|g| g.refused)
     }
+
+    /// Whether the ontology is on the RL route ([`View::rules`]).
+    pub(crate) fn on_the_route(&self) -> bool {
+        self.last == "rules"
+    }
 }
 
 /// The bounds' U1 (`None`: none), and the revision below which nothing is published: what
@@ -355,22 +360,27 @@ enum Off {
     Profile(nrese_owl::profile::Outside),
     /// The ontology is in OWL 2 RL, but the closure leaves out a list axiom.
     Lists,
+    /// The ontology is in OWL 2 RL, but other rules made the closure.
+    Rules,
 }
 
 /// The route the ontology's profile gives (`nrese_owl::profile::outside_rl_within`): an OWL 2
 /// RL ontology (its data's literals of RL's datatypes too) to the RL rules alone where the
 /// premise of their closure holds, the graph exactly the mapping of what the reader read
 /// (`nrese_owl::profile::premise`; `query::reads_differently` says what a break costs), and
-/// the closure, the store's own, leaves out no list axiom (`lists_left_out`, asked only on
-/// the profile's route): the rules lack that axiom's conclusions. `None`: the RL route; else
-/// why the store is off it. The profile's walk polled by `poll`: a stop is its own answer.
+/// the closure is those rules' whole one: the OWL 2 RL rules made that of `closure`, the version
+/// read or a commit's base, and it leaves out no list axiom (`lists_left_out`, asked only on the
+/// profile's route), whose conclusions the rules lack. `None`: the RL route; else why the store
+/// is off it. The profile's walk polled by `poll`: a stop is its own answer.
 fn off_route_within(
     ontology: &ReadView,
+    closure: &Snapshot,
     lists_left_out: impl FnOnce() -> bool,
     poll: &mut nrese_owl::Poll<'_>,
 ) -> Result<Option<Off>, nrese_exec::Stop> {
     let off = match nrese_owl::profile::outside_rl_within(ontology, poll)? {
         Some(outside) => Some(Off::Profile(outside)),
+        None if crate::service::Certificate::made_by_other_rules(closure) => Some(Off::Rules),
         None => lists_left_out().then_some(Off::Lists),
     };
     Ok(off)
@@ -383,19 +393,21 @@ fn routed_to_rules_within(
     ontology: &ReadView,
     poll: &mut nrese_owl::Poll<'_>,
 ) -> Result<bool, nrese_exec::Stop> {
-    Ok(off_route_within(ontology, || false, poll)?.is_none())
+    Ok(nrese_owl::profile::outside_rl_within(ontology, poll)?.is_none())
 }
 
 /// Whether the commit `tx` leaves standing `off`, the reason its base is off the RL route,
 /// so the store stays off it: no statement of the profile's reason deleted
 /// (`nrese_owl::profile::Outside::stands_without`), or the closure still leaving out a list
-/// axiom (`lists_left_out`, the commit's). An insert takes no
+/// axiom (`lists_left_out`, the commit's), or made by other rules, which the commit's inferences
+/// are too: only a rebuild changes that, and its version is read afresh. An insert takes no
 /// reason away: one that changes how the reader types a term changes the schema or retypes a
 /// property, which every carry-over reads. `None`, no reason recorded: the commit reads.
 fn stays_off(off: Option<&Off>, tx: &impl PendingView, lists_left_out: bool) -> bool {
     match off {
         Some(Off::Profile(outside)) => tx.deleted().all(|q| outside.stands_without(quad_triple(q))),
         Some(Off::Lists) => lists_left_out,
+        Some(Off::Rules) => true,
         None => false,
     }
 }
@@ -654,6 +666,8 @@ pub(crate) struct Bounds {
     /// What the bounds keep is charged here while they keep it (SYN-61): the store's, within
     /// the queries' memory ([`Bounds::set_kept`]); unlimited until the store sets it.
     kept: std::sync::OnceLock<Arc<nrese_exec::Budget>>,
+    /// Set once the store has no later reads ([`Bounds::end`]).
+    ended: nrese_dl::Cancel,
 }
 
 type ReadKey = (nrese_engine::SnapshotIdentity, Option<u64>);
@@ -779,6 +793,19 @@ impl Bounds {
     pub(crate) fn kept(&self) -> &Arc<nrese_exec::Budget> {
         self.kept
             .get_or_init(|| Arc::new(nrese_exec::Budget::unlimited()))
+    }
+
+    /// The store is removed or serves nothing until a start opens it anew, or its server stops
+    /// and waits for no more requests: a build is finished past its own request for the reads
+    /// after it, and none come. One under way or begun later stops at its next poll, and
+    /// nothing of it is kept.
+    pub(crate) fn end(&self) {
+        self.ended.cancel();
+    }
+
+    /// What stops a build once the store has no later reads.
+    pub(super) fn ended(&self) -> &nrese_dl::Cancel {
+        &self.ended
     }
 
     pub(super) fn anonymous(&self, revision: u64) -> Option<String> {
@@ -955,6 +982,10 @@ impl std::fmt::Debug for Bounds {
 /// Reason reported whenever the upper bound's derived snapshot cannot fit the queries' pool.
 pub(crate) const UPPER_VIEW_REFUSED: &str =
     "the upper bound isn't available: its view doesn't fit the queries' memory";
+
+/// Reason reported where the store ended while its upper bound was built ([`Bounds::end`]).
+const STORE_ENDED: &str =
+    "the upper bound isn't available: its repository no longer serves, or the server is stopping";
 
 /// Reason reported where a value the upper bound's rules compare can't be read
 /// ([`super::upper::UpperVersion::values_unread`]).
@@ -1544,7 +1575,7 @@ pub(crate) fn prepare_with_memory(
     let Ok(mut poll) = nrese_owl::Poll::new(&stop) else {
         return stopped_before_upper(base, &memory_hit);
     };
-    let Ok(off) = off_route_within(&ontology, || lists_left_out, &mut poll) else {
+    let Ok(off) = off_route_within(&ontology, tx.base(), || lists_left_out, &mut poll) else {
         return stopped_before_upper(base, &memory_hit);
     };
     let Some(off) = off else {
@@ -1838,7 +1869,8 @@ pub(crate) enum Missing {
 }
 
 /// The pinned snapshot's view, or `None` if this caller stopped waiting for it. A build
-/// claimed here finishes even if the caller's request expires, since others can join it.
+/// claimed here finishes even if the caller's request expires, since others can join it; only
+/// the store's end stops it ([`Bounds::end`]).
 pub(crate) fn view_until(
     store: &StoreService,
     snapshot: &Snapshot,
@@ -1897,6 +1929,10 @@ fn published_for_read(store: &StoreService, snapshot: &Snapshot) -> Published {
         store.dl().query_ontology.evict_below(revision);
     }
     let (upper, kinds, anonymous, off) = afresh(store, snapshot);
+    let upper = upper.map_err(|gave_up| GaveUp {
+        refused: gave_up.refused || bounds.ended.is_cancelled(),
+        ..gave_up
+    });
     let last = if kinds.is_some() { "rules" } else { "read" };
     let published = Published::new(
         bounds,
@@ -1957,7 +1993,7 @@ fn read(store: &StoreService, snapshot: &Snapshot, key: ReadKey) -> (Arc<View>, 
     seam::at(bounds, seam::Point::Eligible);
     let kept = bounds.kept();
     let mut keep = !published.refused();
-    let rules = published.last == "rules";
+    let rules = published.on_the_route();
     let lower = match &published.upper {
         Ok(upper) => {
             let taxonomy = taxonomy(store, snapshot, &published);
@@ -1968,6 +2004,17 @@ fn read(store: &StoreService, snapshot: &Snapshot, key: ReadKey) -> (Arc<View>, 
         }
         _ => Some(ChargedVec::new(Arc::clone(kept))),
     };
+    if bounds.ended.is_cancelled() {
+        let unavailable = Some(STORE_ENDED.to_owned());
+        let view = refused(snapshot, revision);
+        return (
+            Arc::new(View {
+                unavailable,
+                ..view
+            }),
+            false,
+        );
+    }
     let Some(parts) = lower.and_then(|lower| {
         parts(
             snapshot,
@@ -1998,7 +2045,8 @@ fn read(store: &StoreService, snapshot: &Snapshot, key: ReadKey) -> (Arc<View>, 
     (view, charged && keep)
 }
 
-/// The RL rules prove consistency only on a vouched DL version with a consistent assessment.
+/// On their route the RL rules prove consistency only on a vouched DL version with a consistent
+/// assessment.
 /// An ill-typed literal can still make the DL verdict unknown ([`ill_typed`]).
 pub(crate) fn rules_prove(snapshot: &Snapshot) -> bool {
     use crate::service::Certificate;
@@ -2073,8 +2121,10 @@ fn afresh(store: &StoreService, snapshot: &Snapshot) -> Rebuilt {
     // Whether the memory watch stopped U1: then it is refused, never kept (REAS-3, C17).
     let memory_hit = std::sync::atomic::AtomicBool::new(false);
     let hit = &memory_hit;
+    let ended = &store.dl().bounds.ended;
     let stops = |deadline: &Deadline| {
         deadline.passed()
+            || ended.is_cancelled()
             || (memory.exceeded() && {
                 hit.store(true, std::sync::atomic::Ordering::Relaxed);
                 true
@@ -2096,7 +2146,7 @@ fn afresh(store: &StoreService, snapshot: &Snapshot) -> Rebuilt {
         let left_out = super::query::left_out_within(&ontology, nameless, &mut poll)?;
         PublicationBasis::record_left_out(snapshot, left_out);
         let lists_left_out = || store.lists_left_out(snapshot);
-        let Some(off) = off_route_within(&ontology, lists_left_out, &mut poll)? else {
+        let Some(off) = off_route_within(&ontology, snapshot, lists_left_out, &mut poll)? else {
             let lookup =
                 |iri: &str| snapshot.lookup(nrese_rdf::NamedNodeRef::new_unchecked(iri).into());
             return Ok(Err(Kinds::of(&ontology, &lookup, &mut poll)?));
@@ -2138,8 +2188,9 @@ enum Unkept {
     /// One its run stopped short ([`Taxonomy::stopped`]): charged once, for its builder and
     /// every read that waited on its build.
     Shared(KeptTaxonomy),
-    /// One its run stopped short whose charge the budget couldn't take, or one whose builder
-    /// ended without naming an end: nothing to read, and the read's view is refused (SYN-61).
+    /// One its run stopped short whose charge the budget couldn't take, one whose builder
+    /// ended without naming an end, or one whose store ended: nothing to read, and the read's
+    /// view is refused (SYN-61).
     Stopped,
     /// This read's own, uncharged, its run not stopped: its ontology couldn't be read, or the
     /// budget couldn't take its charge.
@@ -2213,7 +2264,7 @@ fn taxonomy(store: &StoreService, snapshot: &Snapshot, published: &Published) ->
         #[cfg(test)]
         seam::at(bounds, seam::Point::Taxonomy);
         let task = store.dl_stop(None);
-        let stop = || task.reached();
+        let stop = || task.reached() || bounds.ended.is_cancelled();
         // The ontology let go before the taxonomy is charged: where a later revision's read
         // replaced it in the cache, this handle is its last, and its charge goes first.
         let (taxonomy, read) = match super::query::ontology_at(store, snapshot, &stop) {
@@ -2229,6 +2280,11 @@ fn taxonomy(store: &StoreService, snapshot: &Snapshot, published: &Published) ->
         let bytes = nrese_dl::memory::taxonomy_bytes(&taxonomy);
         #[cfg(test)]
         seam::at(bounds, seam::Point::TaxonomyCharge);
+        // What a run cut short by the store's end hands back can look finished. No read of this
+        // store or waiting on this build needs it: each view is refused ([`read`]).
+        if bounds.ended.is_cancelled() {
+            return Err(Unkept::Stopped);
+        }
         let budget = Arc::clone(bounds.kept());
         let charge = nrese_exec::cell::Kept::charge(Arc::clone(&taxonomy), bytes, budget);
         let charge = charge.map(Arc::new);
@@ -2257,7 +2313,8 @@ fn taxonomy(store: &StoreService, snapshot: &Snapshot, published: &Published) ->
                 builder.end(ended(&built));
                 return built;
             }
-            // The view build it runs in goes to its end: no deadline, no stop.
+            // The view build it runs in goes to its end: no deadline, no stop but the store's,
+            // which ends the build waited on.
             Claim::Wait(flight) => match flight.join(None, &|| false) {
                 Joined::Told(end) => {
                     if let Some(read) = waited(end) {

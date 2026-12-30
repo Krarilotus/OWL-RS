@@ -5,6 +5,9 @@
 //!
 //! - A variable's values are the intersection of its ranges and the complements of its
 //!   negated ones (`ValueSet`s, exact or bounded both ways: `ranges.rs`).
+//! - The data domain may hold values outside the datatype map, as many as a model needs. A
+//!   variable each constraint of which certainly holds all of those takes one, or as many as
+//!   are asked for: it never clashes for want of a value of the map.
 //! - A component needs distinct values where variables are unequal. A variable with at
 //!   least as many values as the component has variables always finds one; the others
 //!   (few values, listed) are searched, smallest first. Before the search, a set of
@@ -21,6 +24,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use nrese_owl::DataRange;
 use nrese_xsd::owl::{Value, ValueSet};
 
 use super::ranges::{Eval, Ranges};
@@ -88,6 +92,8 @@ pub struct DatatypeTheory {
 struct Values {
     over: ValueSet,
     under: ValueSet,
+    /// Whether every constraint certainly holds all values outside the datatype map.
+    outside: bool,
     approximate: Option<String>,
     limited: Option<String>,
 }
@@ -150,12 +156,14 @@ impl DatatypeTheory {
         let mut v = Values {
             over: ValueSet::all(),
             under: ValueSet::all(),
+            outside: true,
             approximate: None,
             limited: None,
         };
         for c in constraints {
             let eval: Eval = ranges.eval(c.range).clone();
             let eval = if c.positive { eval } else { eval.not() };
+            v.outside &= eval.foreign_under;
             if v.over.combines(&eval.over) {
                 v.over = v.over.intersection(&eval.over);
             } else {
@@ -177,19 +185,69 @@ impl DatatypeTheory {
                 v.limited = eval.limited;
             }
         }
+        if v.outside {
+            v.over = ValueSet::all();
+        }
+        // Exact sets show it themselves.
+        if (v.approximate.is_some() || v.limited.is_some())
+            && Self::asked_both_ways(constraints, ranges)
+        {
+            v.over = ValueSet::empty();
+        }
         v
     }
 
+    /// Whether `constraints` ask for a value in a range and not in it, through complements,
+    /// intersections and what is in none of a union: there is none, whatever the range holds.
+    fn asked_both_ways(constraints: &[Constraint], ranges: &Ranges) -> bool {
+        // Where nothing is denied and no range holds a denial, as with a date under its range.
+        let plain = |c: &Constraint| {
+            let range = ranges.get(c.range);
+            c.positive && !matches!(range, DataRange::Not(_) | DataRange::And(_))
+        };
+        if constraints.iter().all(plain) {
+            return false;
+        }
+        let mut asked = HashMap::new();
+        let mut left: Vec<_> = (constraints.iter())
+            .map(|c| (c.range, c.positive))
+            .collect();
+        while let Some((range, positive)) = left.pop() {
+            match asked.insert(range, positive) {
+                Some(before) if before != positive => return true,
+                Some(_) => continue,
+                None => {}
+            }
+            match (ranges.get(range), positive) {
+                (DataRange::Not(of), _) => left.push((*of, !positive)),
+                (DataRange::And(of), true) | (DataRange::Or(of), false) => {
+                    left.extend(of.iter().map(|&part| (part, positive)));
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// A minimal subset of `constraints` whose values are still empty, by deletion: the
-    /// union of their dependencies.
+    /// union of their dependencies. Of a range asked both ways the subset asks so too: that
+    /// surely has no value, while one that only looks empty may have one outside the map.
     fn empty_core(constraints: &[Constraint], ranges: &Ranges, deps: &mut DepSets) -> DepSetId {
+        let both_ways = Self::asked_both_ways(constraints, ranges);
+        let empty = |some: &[Constraint]| {
+            if both_ways {
+                Self::asked_both_ways(some, ranges)
+            } else {
+                Self::values(some, ranges).over.is_empty()
+            }
+        };
         let mut kept: Vec<Constraint> = constraints.to_vec();
         if kept.len() <= 24 {
             let mut i = 0;
             while i < kept.len() {
                 let mut without = kept.clone();
                 without.remove(i);
-                if Self::values(&without, ranges).over.is_empty() {
+                if empty(&without) {
                     kept = without;
                 } else {
                     i += 1;
@@ -225,7 +283,7 @@ impl DatatypeTheory {
         // A variable is certain if its subset has a value for everyone, uncertain
         // otherwise where it is approximated.
         for (_, values) in &vars {
-            if !values.under.count().at_least(n.max(1)) {
+            if !values.outside && !values.under.count().at_least(n.max(1)) {
                 if values.approximate.is_some() {
                     approximate = approximate.or_else(|| values.approximate.clone());
                 }

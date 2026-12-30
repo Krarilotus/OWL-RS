@@ -7,6 +7,7 @@ use std::thread::LocalKey;
 /// A reader of a snapshot ([`IMAGE_READER`]).
 pub(crate) type Reader = Box<dyn FnMut(&crate::Snapshot)>;
 type Tail = Box<dyn FnOnce() -> crate::EngineResult<()>>;
+type Told = Box<dyn FnOnce(u64)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CheckpointCut {
@@ -26,6 +27,8 @@ thread_local! {
     pub(crate) static CHECKPOINT_CUT: RefCell<Option<CheckpointHook>> = const { RefCell::new(None) };
     /// Runs after a commit publishes and releases the WAL and compaction slots.
     pub(crate) static COMMIT_TAIL: RefCell<Option<Tail>> = const { RefCell::new(None) };
+    /// See [`after_outcome`].
+    pub(crate) static AFTER_OUTCOME: RefCell<Option<Told>> = const { RefCell::new(None) };
     /// [`Wal::rotate`](super::wal::Wal::rotate) fails before it changes anything.
     pub(crate) static FAIL_ROTATE: Cell<bool> = const { Cell::new(false) };
     /// A checkpoint's directory sync fails after its rename.
@@ -73,6 +76,20 @@ thread_local! {
     pub(crate) static RESOLUTIONS: Cell<usize> = const { Cell::new(0) };
     /// A name resolution through `durability::place` fails before it reads anything.
     pub(crate) static FAIL_RESOLUTION: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Panics where a test asked for it, before a version is put in.
+pub(crate) fn version_install() {
+    if PANIC_AT_VERSION_INSTALL.replace(false) {
+        panic!("{VERSION_INSTALL_PANIC}");
+    }
+}
+
+/// Runs what a test set for the moment a step's cell says "installed", its locks still held.
+pub(crate) fn after_outcome(revision: u64) {
+    if let Some(hook) = AFTER_OUTCOME.take() {
+        hook(revision);
+    }
 }
 
 pub(crate) fn checkpoint_cut(cut: CheckpointCut) -> crate::EngineResult<()> {

@@ -525,7 +525,7 @@ fn a_route_that_never_reads_its_record_fails_the_test_that_runs_it() {
         let node = || nrese_rdf::NamedNode::new_unchecked("http://example.org/a");
         let graph = nrese_rdf::GraphName::DefaultGraph;
         tx.insert(nrese_rdf::Quad::new(node(), node(), node(), graph).as_ref());
-        tx.note_publication(record.note(receipt));
+        tx.tell(record.cell(receipt));
         tx.commit().expect("commit");
         assert_eq!(answer.effect().revision(), Some(1));
         if reads {

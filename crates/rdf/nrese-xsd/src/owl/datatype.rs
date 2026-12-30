@@ -200,16 +200,41 @@ pub const VALUED_DATATYPES: &[&str] = &[
 mod tests {
     use super::*;
 
-    /// Each XML Schema name of the list is judged: a form no datatype of them has is told
-    /// ill-typed. A name of XML Schema not on it, and a user's own, are not judged.
+    /// Whether a form that no datatype outside the map has is told ill-typed.
+    fn judged(iri: &str) -> bool {
+        super::super::is_ill_typed_outside_map(iri, "@@")
+    }
+
+    /// Spec (XML Schema 1.1 Part 2 §3.3 and §3.4, the primitive and the other built-in
+    /// datatypes, in the specification's order): each has a lexical space, so each is a datatype
+    /// of the map, which reads its forms, or is judged beside it.
+    #[test]
+    fn every_built_in_datatype_is_of_the_map_or_judged() {
+        const BUILT_IN: &str = "string boolean decimal float double duration dateTime \
+            time date gYearMonth gYear gMonthDay gDay gMonth hexBinary base64Binary anyURI QName NOTATION \
+            normalizedString token language NMTOKEN NMTOKENS Name NCName ID IDREF IDREFS \
+            ENTITY ENTITIES integer nonPositiveInteger negativeInteger long int short byte \
+            nonNegativeInteger unsignedLong unsignedInt unsignedShort unsignedByte \
+            positiveInteger yearMonthDuration dayTimeDuration dateTimeStamp";
+        assert_eq!(BUILT_IN.split(' ').count(), 19 + 28);
+        let missing: Vec<_> = BUILT_IN
+            .split(' ')
+            .filter(|name| {
+                let iri = format!("{}{name}", namespace!(XSD));
+                Datatype::from_iri(&iri).is_none() && !judged(&iri)
+            })
+            .collect();
+        assert!(missing.is_empty(), "neither: {missing:?}");
+    }
+
+    /// Each XML Schema name of the list is judged, and `xsd:error`, which has no form. A user's
+    /// own datatype isn't.
     #[test]
     fn every_valued_xml_schema_datatype_is_judged() {
-        let judged = |iri: &str| super::super::is_ill_typed_outside_map(iri, "@@");
         for &iri in VALUED_DATATYPES {
             assert_eq!(judged(iri), iri.starts_with(namespace!(XSD)), "{iri}");
         }
         assert!(judged(concat!(namespace!(XSD), "error")));
-        assert!(!judged(concat!(namespace!(XSD), "NOTATION")));
         assert!(!judged("http://example.com/T"));
     }
 

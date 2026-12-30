@@ -480,8 +480,14 @@ macro_rules! temporal {
 
             /// With `timezone` if it has none: XPath's implicit timezone.
             pub fn or_timezone(self, timezone: TimezoneOffset) -> Self {
-                let props = self.props();
-                Self::wrap(Props { timezone: Some(props.timezone.unwrap_or(timezone)), ..props })
+                match self.timezone {
+                    Some(_) => self,
+                    // The local time stays: the instant moves by the offset.
+                    None => Self {
+                        instant: self.instant - i128::from(timezone.minutes) * 60 * SCALE,
+                        timezone: Some(timezone),
+                    },
+                }
             }
 
             /// XSD identity: the same properties, timezone included.
@@ -1169,6 +1175,90 @@ mod tests {
         assert!(g1 != g2);
         assert!(dt("2000-01-01T00:00:00Z").is_identical_with(dt("2000-01-01T00:00:00Z")));
         assert!(!dt("2000-01-01T00:00:00Z").is_identical_with(dt("2000-01-01T01:00:00+01:00")));
+    }
+
+    /// XPath's implicit timezone, as if it were written: a value without a timezone, given one, is
+    /// the value whose text has it, so its local time stays and its instant moves, onto another day
+    /// too. One that has a timezone stays as it is. For each type, at both ends of its years, and at
+    /// both ends of the offsets.
+    #[test]
+    fn a_timezone_given_is_a_timezone_written() {
+        fn check<T: FromStr<Err = ParseError> + Copy + fmt::Debug>(
+            or_timezone: fn(T, TimezoneOffset) -> T,
+            identical: fn(T, T) -> bool,
+            texts: &[&str],
+        ) {
+            let read = |text: &str| -> T { text.parse().unwrap_or_else(|e| panic!("{text}: {e}")) };
+            for text in texts {
+                for minutes in [-840, -839, -330, 0, 1, 345, 840] {
+                    let zone = TimezoneOffset::new(minutes).unwrap();
+                    let written = read(&format!("{text}{zone}"));
+                    let given = or_timezone(read(text), zone);
+                    assert!(identical(given, written), "{text} given {zone}: {given:?}");
+                    let kept = or_timezone(written, TimezoneOffset::new(-60).unwrap());
+                    assert!(identical(kept, written), "{text}{zone} kept: {kept:?}");
+                }
+            }
+        }
+        check(
+            DateTime::or_timezone,
+            DateTime::is_identical_with,
+            &[
+                "-100000000000-01-01T00:00:00",
+                "-0001-12-31T24:00:00",
+                "1969-12-31T23:59:59.999999999999999999",
+                "2000-02-29T00:30:00",
+                "2000-12-31T24:00:00",
+                "100000000000-12-30T24:00:00",
+                "100000000000-12-31T23:59:59.999999999999999999",
+            ],
+        );
+        check(
+            Date::or_timezone,
+            Date::is_identical_with,
+            &[
+                "-100000000000-01-01",
+                "1970-01-01",
+                "2000-02-29",
+                "100000000000-12-31",
+            ],
+        );
+        check(
+            Time::or_timezone,
+            Time::is_identical_with,
+            &[
+                "00:00:00",
+                "00:30:00",
+                "12:00:00.5",
+                "23:59:59.999999999999999999",
+                "24:00:00",
+            ],
+        );
+        check(
+            GYearMonth::or_timezone,
+            GYearMonth::is_identical_with,
+            &["-100000000000-01", "2000-02", "100000000000-12"],
+        );
+        check(
+            GYear::or_timezone,
+            GYear::is_identical_with,
+            &["-100000000000", "1970", "100000000000"],
+        );
+        check(
+            GMonthDay::or_timezone,
+            GMonthDay::is_identical_with,
+            &["--01-01", "--02-29", "--12-31"],
+        );
+        check(
+            GMonth::or_timezone,
+            GMonth::is_identical_with,
+            &["--01", "--02", "--12"],
+        );
+        check(
+            GDay::or_timezone,
+            GDay::is_identical_with,
+            &["---01", "---31"],
+        );
     }
 
     #[test]

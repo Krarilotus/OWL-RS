@@ -319,7 +319,8 @@ fn consistency_at(
 /// The data's consistency at `snapshot`'s revision where it is known without a check:
 /// recorded by its commit, or proved by U1, or by the rules for this snapshot's revision, unknown
 /// there where it holds an ill-typed literal ([`gate::ILL_TYPED`]) or the search for one stopped
-/// ([`UNCHECKED`], never recorded: a later read searches again).
+/// ([`UNCHECKED`], never recorded: a later read searches again). U1's proof is kept for the
+/// store's own report alone (`PublicationBasis::record_proof`).
 fn consistency_known(
     store: &StoreService,
     snapshot: &Snapshot,
@@ -331,16 +332,20 @@ fn consistency_known(
         _ if !(view.proves_consistency || view.rules && super::bounds::rules_prove(snapshot)) => {
             None
         }
-        _ => Some(gate::consistent_beside(super::bounds::ill_typed(
-            store,
-            snapshot,
-            &|| cancellation.is_cancelled(),
-        ))),
+        _ => {
+            let stop = || cancellation.is_cancelled();
+            let found = super::bounds::ill_typed(store, snapshot, &stop);
+            let verdict = gate::consistent_beside(found);
+            if verdict == Verdict::Consistent && view.proves_consistency {
+                crate::service::PublicationBasis::record_proof(snapshot);
+            }
+            Some(verdict)
+        }
     }
 }
 
 /// Why an answer isn't complete for the data's consistency, if it isn't.
-fn consistency_reason(verdict: &Verdict) -> Option<String> {
+pub(crate) fn consistency_reason(verdict: &Verdict) -> Option<String> {
     match verdict {
         Verdict::Consistent => None,
         Verdict::Inconsistent => Some(DL_CLASH.to_owned()),
@@ -356,7 +361,7 @@ pub(crate) const DL_CLASH: &str =
 /// The rules run over the RL closure only (DL-safe in effect: their variables bind to the
 /// store's terms), never over what OWL 2 DL entails beyond it nor over U1: a conclusion
 /// they'd draw from such a fact is missing from both bounds.
-const USER_RULES: &str = "user rules run with OWL 2 DL: their conclusions from what only OWL 2 \
+pub(crate) const USER_RULES: &str = "user rules run with OWL 2 DL: their conclusions from what only OWL 2 \
                           DL entails aren't computed, so no answer is claimed complete";
 
 /// The bounds' counts as a query's evaluation finds them: the shared status keeps lower,
@@ -391,8 +396,9 @@ impl Default for Status {
 }
 
 impl Status {
-    fn complete() -> Self {
-        Self::default()
+    /// Why every row is there.
+    fn state(&mut self, rows: nrese_sparql::Rows) {
+        self.completeness.state(rows);
     }
 
     fn sound_only(reason: impl Into<String>) -> Self {
@@ -1239,7 +1245,7 @@ pub(crate) fn certify_closure(
 /// The QL rewriting's own report as it leaves nrese-sparql (run, EXPLAIN, plan and the printed
 /// query), with the whole composition ([`certify_closure`]) on it: the answer's status is this
 /// report (`StoreService::status_outside_dl`), so the two are one value. Under `owl2-rl`, where
-/// the closure leaves out a list axiom (asked only of a report still `complete` after the
+/// the closure leaves out a list axiom (asked only of a report nothing speaks against after the
 /// composition's other steps, so an earlier reason keeps its place), whose
 /// conclusions an answer may miss, it isn't `complete` ([`LIST`]); then the store's conditions
 /// of the certificate `snapshot` carries ([`withhold`]'s, with its sources; the answer's
@@ -1260,7 +1266,7 @@ pub(crate) fn certify_report(
         return;
     }
     let rl = completeness.regime == Some(nrese_sparql::Regime::Owl2Rl);
-    if completeness.complete && rl && read.is_some_and(|read| list_left_out(store, read, own)) {
+    if completeness.undoubted() && rl && read.is_some_and(|read| list_left_out(store, read, own)) {
         completeness.incomplete("rules", LIST.to_owned());
     }
     // With or without a certificate (`print-query --schema` prints over schema files nothing
@@ -1776,15 +1782,9 @@ fn conditions(
         completeness.incomplete(source, reason.to_owned());
     }
     if (completeness.regime != Some(Owl2Ql) || access.is_some() || !store.assesses_ql("owl2-ql"))
-        && let Some(target) = unread_import(snapshot, own)
+        && let Some(why) = import_reason(snapshot, own)
     {
-        completeness.incomplete(
-            source,
-            format!(
-                "the store holds owl:imports {target}, and no ontology with that IRI is \
-                 loaded: its axioms take no part in reasoning"
-            ),
-        );
+        completeness.incomplete(source, why);
     }
     if completeness.regime == Some(Owl2Ql)
         && access.is_some_and(|a| a.inferred && a.inferred_by_support)
@@ -2138,7 +2138,7 @@ fn asserted_in(snapshot: &Snapshot, own: Option<&Own<'_>>, pattern: &QuadPattern
 /// whole store's, or, for a reader of some graphs (`own`), its own graphs': a reader by
 /// support reasons over them alone, and one who sees every inference is told nothing of a
 /// graph it can't read. One index lookup where the store never held `owl:imports`.
-fn unread_import(snapshot: &Snapshot, own: Option<&Own<'_>>) -> Option<String> {
+pub(crate) fn unread_import(snapshot: &Snapshot, own: Option<&Own<'_>>) -> Option<String> {
     once(&facts_of(snapshot, own).unread_import, || {
         let name = |target: TermId| match snapshot.decode(target) {
             // A label would differ from load to load; it sorts after every `<iri>`.
@@ -2154,6 +2154,29 @@ fn unread_import(snapshot: &Snapshot, own: Option<&Own<'_>>) -> Option<String> {
             Some(_) => names.min(),
         }
     })
+}
+
+/// Why an answer may lack what an import that isn't loaded ([`unread_import`]) adds.
+pub(crate) fn import_reason(snapshot: &Snapshot, own: Option<&Own<'_>>) -> Option<String> {
+    unread_import(snapshot, own).map(|target| {
+        format!(
+            "the store holds owl:imports {target}, and no ontology with that IRI is loaded: its \
+             axioms take no part in reasoning"
+        )
+    })
+}
+
+/// [`import_reason`] for a reader of every graph, with its source, where `regime` reads imports.
+pub(crate) fn import_beside(
+    snapshot: &Snapshot,
+    regime: Option<nrese_sparql::Regime>,
+) -> Option<(&'static str, String)> {
+    let regime = regime.filter(|regime| regime.reads_imports())?;
+    let source = match regime {
+        nrese_sparql::Regime::Owl2Dl => "dl",
+        _ => "rules",
+    };
+    import_reason(snapshot, None).map(|why| (source, why))
 }
 
 /// Each ontology [`unread_import`] speaks of, some perhaps twice.
@@ -2358,7 +2381,7 @@ pub(crate) fn negation_rule(
     (query, reads): (&Query, &Reads),
     source: &'static str,
 ) {
-    if completeness.complete {
+    if completeness.undoubted() {
         return;
     }
     let operator = reads.negation.get_or_init(|| {
@@ -2383,7 +2406,7 @@ fn plan_status_built(
     }
     // What the run adds whatever path decides ([`decide_answers`]); a consistency the run
     // would check is not known yet.
-    let mut status = Status::complete();
+    let mut status = Status::default();
     if let Some(known) = consistency_known(store, snapshot, view, cancellation) {
         status.set_verdict(known);
     } else {
@@ -2437,6 +2460,7 @@ fn plan_status_built(
     }
     if closed(analysis, view, snapshot) {
         status.path("closed-predicates");
+        status.state(closed_by(view));
         return Ok(status);
     }
     if view.unavailable.is_some() && !proves_candidates((prepared, analysis, mode), view, snapshot)
@@ -2481,7 +2505,7 @@ pub(crate) fn answer(
     // it: it isn't put to the element. One answered `false` is, as is one streamed.
     let held = matches!(&outcome, Outcome::Answers(Answers::Boolean(true), ..));
     let (Outcome::Stream((status, _), _, _) | Outcome::Answers(_, (status, _), _)) = &mut outcome;
-    if status.complete
+    if status.undoubted()
         && !held
         && let Ok((_, view)) = &decided
     {
@@ -2556,6 +2580,10 @@ mod plain_tests;
 mod equality_names_tests;
 
 #[cfg(test)]
+#[path = "../every_reason_tests.rs"]
+mod every_reason_tests;
+
+#[cfg(test)]
 #[path = "../envelope_tests.rs"]
 mod envelope_tests;
 
@@ -2600,6 +2628,14 @@ fn proves_candidates(
         && !no_named_gap(analysis, view, snapshot)
 }
 
+/// The ground of a read of closed predicates ([`closed`]).
+fn closed_by(view: &View) -> nrese_sparql::Rows {
+    match view.rules {
+        true => nrese_sparql::Rows::RulesAlone,
+        false => nrese_sparql::Rows::Closed,
+    }
+}
+
 fn decide_answers(
     store: &StoreService,
     prepared: &PreparedQuery,
@@ -2616,7 +2652,7 @@ fn decide_answers(
             Status::sound_only(prepared.dl_dataset_reason()).stream(Read::At(snapshot.clone()))
         );
     }
-    let mut status = Status::complete();
+    let mut status = Status::default();
     // A version no certificate vouches for is told `not-certified` whatever its consistency
     // (`composed`): no check is spent on it.
     let consistency = match crate::service::Certificate::of(snapshot) {
@@ -2661,11 +2697,13 @@ fn decide_answers(
     if closed(analysis, view, snapshot) {
         // One evaluation, streamed: L's answers are the certain ones.
         status.path("closed-predicates");
+        status.state(closed_by(view));
         return Ok(status.stream(lower_view(view)));
     }
     if closed_for_answers(analysis, view, snapshot) {
         // The same, where the gap has only individuals no answer can name.
         status.path("skolem-only-gap");
+        status.state(nrese_sparql::Rows::Closed);
         #[cfg(debug_assertions)]
         return Ok(status.answers(check_closed_for_answers(
             analysis,
@@ -2707,6 +2745,7 @@ fn decide_answers(
     // Sound lower truth needs neither the upper evaluation nor a candidate search.
     if matches!(lower, TypedResults::Boolean(true)) {
         status.path("lower-true-ask");
+        status.state(nrese_sparql::Rows::Decided);
         status.set_counts(lower_counts(1));
         return Ok(status.answers(lower));
     }
@@ -2918,6 +2957,10 @@ fn decide_answers(
     // A U1 that bounds no answer ([`proves_candidates`]) claims no equality of bounds.
     if counts.upper == Some(counts.lower) && view.unavailable.is_none() {
         status.path("bounds-equal");
+        status.state(nrese_sparql::Rows::EqualBounds);
+    } else if counts.upper.is_some() {
+        // What of the gap wasn't decided is counted, and said below.
+        status.state(nrese_sparql::Rows::Decided);
     }
     if counts.unresolved > 0 {
         status.add(format!(

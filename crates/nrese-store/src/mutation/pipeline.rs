@@ -153,8 +153,9 @@ impl MutationPipeline {
 
     /// [`Self::retire`] of a removed repository's pipeline: no other takes over its store, so a
     /// write that has stopped looking and hasn't claimed its commit is refused too. Waits for a
-    /// commit already claimed to be published.
+    /// commit already claimed to be published. The reasoning kept for later reads ends too.
     pub(crate) fn retire_removed(&self) {
+        self.store.dl().bounds.end();
         self.preparation.retire(true);
     }
 
@@ -800,10 +801,7 @@ impl MutationPipeline {
             if committed.is_err() {
                 crate::service::hooks::run(&crate::service::hooks::AFTER_FAILED_COMMIT);
             }
-            let (summary, report) = committed.map_err(|error| MutationError::Store {
-                kind,
-                source: StoreError::Engine(error),
-            })?;
+            let (summary, report) = committed.map_err(|error| store_error(error.into()))?;
             drop(rights);
             #[cfg(test)]
             crate::service::hooks::run(&crate::service::hooks::AFTER_WRITE_PUBLICATION);
@@ -898,13 +896,8 @@ impl MutationPipeline {
         if let Some(shapes) = shapes {
             tx.keep_watched(Arc::new(shapes));
         }
-        let (_, report) =
-            publishing(ticket, report, tx, receipt, |tx| tx.commit()).map_err(|error| {
-                MutationError::Store {
-                    kind,
-                    source: StoreError::Engine(error),
-                }
-            })?;
+        let (_, report) = publishing(ticket, report, tx, receipt, |tx| tx.commit())
+            .map_err(|error| store_error(error.into()))?;
         drop(claimed);
         drop(rights);
         #[cfg(test)]

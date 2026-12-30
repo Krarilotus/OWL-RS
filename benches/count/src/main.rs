@@ -21,8 +21,7 @@ use serde_json::Value;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const USAGE: &str =
-    "usage: nrese-count commit|request|lookup|lateral|rebuild|classify-horn|classify-tableau CALLS";
+const USAGE: &str = "usage: nrese-count commit|request|lookup|lateral|rebuild|classify-horn|classify-tableau|classify-values CALLS";
 
 type Outcome<T> = Result<T, String>;
 
@@ -240,6 +239,7 @@ fn rebuild(calls: u64) -> Outcome<String> {
 type Expected = (&'static str, usize);
 const HORN: Expected = ("context-core", 284_399);
 const TABLEAU: Expected = ("tableau", 2);
+const VALUES: Expected = ("tableau", 2);
 
 /// The store's classification of `triples`. The store keeps it for the revision, so a process makes
 /// one call or none.
@@ -288,6 +288,7 @@ fn run(args: &[String]) -> Outcome<String> {
         "rebuild" => rebuild(calls),
         "classify-horn" => classify(&inputs::horn(1500), HORN, calls),
         "classify-tableau" => classify(&inputs::numbers(24, 100), TABLEAU, calls),
+        "classify-values" => classify(&inputs::values(2000, 5), VALUES, calls),
         _ => Err(USAGE.to_owned()),
     }
 }

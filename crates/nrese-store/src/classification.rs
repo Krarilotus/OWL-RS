@@ -90,6 +90,19 @@ fn reasons(consistency: &Verdict, mut incomplete: Vec<String>) -> Vec<String> {
     incomplete
 }
 
+/// `incomplete`, and an import that isn't loaded, whose axioms may add to a list; but not where
+/// the ontology has no model: everything follows from it already.
+fn beside_imports(
+    snapshot: &Snapshot,
+    consistency: &Verdict,
+    mut incomplete: Vec<String>,
+) -> Vec<String> {
+    if *consistency != Verdict::Inconsistent {
+        incomplete.extend(crate::dl::query::import_reason(snapshot, None));
+    }
+    incomplete
+}
+
 fn sorted_iris(snapshot: &Snapshot, ids: &[u64]) -> Vec<String> {
     let mut out: Vec<String> = ids.iter().filter_map(|&c| iri(snapshot, c)).collect();
     out.sort();
@@ -197,7 +210,7 @@ impl StoreService {
         };
         let joined = (answer.as_ref().err()).and_then(|(t, _)| t.left_out.joined_kinds.clone());
         let consistency = &joined.clone().map_or(consistency.clone(), Verdict::Unknown);
-        let incomplete = reasons(consistency, incomplete);
+        let incomplete = beside_imports(&snapshot, consistency, reasons(consistency, incomplete));
         let outside = answer.as_ref().ok().map(|el| el.outside.clone());
         let claim = self.assess(
             crate::dl::query::Revision::Committed(&snapshot),
@@ -253,7 +266,7 @@ impl StoreService {
         incomplete.extend(r.incomplete.iter().cloned());
         let joined = r.taxonomy.left_out.joined_kinds.clone();
         let consistency = joined.clone().map_or(consistency, Verdict::Unknown);
-        let incomplete = reasons(&consistency, incomplete);
+        let incomplete = beside_imports(&snapshot, &consistency, reasons(&consistency, incomplete));
         let claim = self.assess(
             crate::dl::query::Revision::Committed(&snapshot),
             crate::service::Evidence::Classification {

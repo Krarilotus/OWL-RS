@@ -581,7 +581,7 @@ impl From<nrese_store::reasoning::InferenceStep> for ExplanationStep {
         (status = 400, description = "`subj`, `pred` or `obj` missing or not an N-Triples term, an unknown `justifications` mode, or a `k` that isn't a positive number", body = crate::http::openapi::Problem),
         (status = 403, description = "Statement explanations require a grant to read every graph (problem type `https://nrese.dev/problems/explanation-needs-every-graph`)", body = crate::http::openapi::Problem),
         (status = 404, description = "The statement doesn't hold, or reasoning is off; under `owl2-dl`, a statement the rules don't derive is explained by `owl2_dl` (a minimal set of axioms) if OWL 2 DL entails it", body = crate::http::openapi::Problem),
-        (status = 422, description = "The statement holds and the search found no derivation within its limits (4,096 inferred statements examined, up to 16 ordinary derivations kept of each, plus any axiom candidate; with `justifications`, 4,096 distinct statements, the asserted ones too, and up to 256) nor, under `owl2-dl`, an OWL 2 DL justification; or under `owl2-dl` OWL 2 DL doesn't decide it (problem type `https://nrese.dev/problems/incomplete-answer`)", body = crate::http::openapi::Problem, headers(("NRESE-Completeness")))))]
+        (status = 422, description = "The statement holds and the search found no derivation within its limits (4,096 inferred statements examined, up to 16 ordinary derivations kept of each, plus any axiom candidate; with `justifications`, 4,096 distinct statements, the asserted ones too, and up to 256) nor, under `owl2-dl`, an OWL 2 DL justification; or whether it holds isn't known: under `owl2-rl`, `owl2-ql` and `owl2-dl` where the data import an ontology that isn't loaded, which may give it, and under `owl2-dl` beside user rules, or where OWL 2 DL doesn't decide it (problem type `https://nrese.dev/problems/incomplete-answer`)", body = crate::http::openapi::Problem, headers(("NRESE-Completeness")))))]
 /// Why the statement `subj pred obj` (N-Triples terms, as RDF4J's parameters) holds: a
 /// derivation from asserted statements, the statement first. 404 if it doesn't hold or
 /// reasoning is off; 403 for users whose grant covers only some graphs.
@@ -686,11 +686,11 @@ struct Justified {
     #[serde(skip_serializing_if = "Option::is_none")]
     justifications: Option<Vec<Vec<JustifiedStatement>>>,
     /// `core`: the statements in every set; `union`: those in some set. Where `complete` is
-    /// false, either may name a statement too many.
+    /// false, either may name a statement too many, and `union` may lack some.
     #[serde(skip_serializing_if = "Option::is_none")]
     statements: Option<Vec<JustifiedStatement>>,
-    /// Whether the answer is exact (no budget or limit cut it short; under `owl2-dl` only
-    /// `one` can be).
+    /// Whether the answer is exact (no budget or limit cut it short; under `owl2-dl`, for
+    /// any mode but `one`, only where the rules alone decide the ontology).
     complete: bool,
     /// `one`, `top-k`, `all`: whether a proof from each set was checked against the rules.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -760,6 +760,9 @@ struct ReasoningConsistency {
     verdict: &'static str,
     /// Causes recorded by the assessment.
     causes: Vec<&'static str>,
+    /// Beside `consistent`, what it rests on: `rules` or `proven`, as in the repository's info.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ground: Option<&'static str>,
 }
 
 #[derive(Clone, Serialize, utoipa::ToSchema)]
@@ -786,6 +789,7 @@ impl From<&nrese_store::MaterialisationReport> for ReasoningRun {
             consistency: ReasoningConsistency {
                 verdict: report.consistency.verdict,
                 causes: report.consistency.causes.clone(),
+                ground: report.consistency.ground,
             },
             violations: report.violations,
             violations_at_least: report.violations_at_least,

@@ -34,7 +34,7 @@ pub(crate) use claim::{Evidence, RulesEntailment};
 
 mod receipt;
 mod system_store;
-pub(crate) use receipt::severity;
+pub(crate) use receipt::{Install, severity};
 pub use receipt::{Publication, Receipt, ReceiptKind, RecordPublication, ShaclCause, WriteEffect};
 pub use system_store::SystemStore;
 
@@ -229,6 +229,8 @@ pub(crate) struct PublicationBasis {
     pub(crate) bare_unreasoned: bool,
     dl_route: (bool, bool),
     dl_status: std::sync::Mutex<Option<crate::dl::DlStatus>>,
+    /// Set where the upper bound proved the version consistent for a read ([`Self::proof`]).
+    proof: std::sync::OnceLock<()>,
     upper: std::sync::Mutex<Option<crate::dl::bounds::Published>>,
     left_out: std::sync::Mutex<Option<Option<String>>>,
     pub(crate) omission: std::sync::Mutex<Option<Option<String>>>,
@@ -355,6 +357,31 @@ impl PublicationBasis {
     }
 }
 
+impl PublicationBasis {
+    /// Keeps that the upper bound proved the version consistent for a read.
+    pub(crate) fn record_proof(snapshot: &Snapshot) {
+        if let Some(basis) = Self::of(snapshot) {
+            basis.proof.get_or_init(|| ());
+        }
+    }
+
+    /// The version's proof as a status, for what the store reports of itself alone. It is no
+    /// [`Self::dl_status`]: a commit whose base has one is checked by what it touches, and a read
+    /// before a commit must not change what that commit is checked by.
+    fn proof(snapshot: &Snapshot) -> Option<crate::dl::DlStatus> {
+        Self::of(snapshot)?.proof.get()?;
+        Some(crate::dl::DlStatus {
+            revision: snapshot.revision(),
+            consistency: crate::dl::consistency::Checked {
+                verdict: crate::dl::Verdict::Consistent,
+                engine: "upper-bound",
+                elapsed: std::time::Duration::ZERO,
+            },
+            left_out: None,
+        })
+    }
+}
+
 /// A version's ill-typed literal, if any: `None` until a search ends.
 pub(crate) type IllTyped = Option<Option<nrese_engine::TermId>>;
 
@@ -452,6 +479,9 @@ pub struct UndecidedConstruct {
 /// The facts and claim reported by repository information.
 pub struct PublicationReport {
     pub claim: Claim,
+    /// Beside `consistent`, an ontology the data import that isn't loaded, as a query's answer names
+    /// it: the word speaks of the loaded data alone. For readers of every graph.
+    pub unread_import: Option<String>,
     pub undecided: Option<UndecidedReport>,
     pub quarantined: bool,
     pub violations: Option<usize>,
@@ -486,6 +516,9 @@ pub struct UndecidedReason {
 pub struct ConsistencyReport {
     pub verdict: &'static str,
     pub causes: Vec<&'static str>,
+    /// Beside `consistent`, what it rests on ([`Claim::ground`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ground: Option<&'static str>,
 }
 
 impl ConsistencyReport {
@@ -493,6 +526,7 @@ impl ConsistencyReport {
         Self {
             verdict: status.as_str(),
             causes,
+            ground: None,
         }
     }
 }
@@ -506,6 +540,13 @@ impl Default for ConsistencyReport {
 impl Certificate {
     pub(crate) fn uses_owl2_ql(&self) -> bool {
         self.state.ruleset.split('+').next() == Some("owl2-ql")
+    }
+
+    /// Whether other rules than OWL 2 RL's made the closure `snapshot` is read with, going by its
+    /// record; a user's beside them don't count. A pending snapshot has its base's.
+    pub(crate) fn made_by_other_rules(snapshot: &Snapshot) -> bool {
+        Self::record(snapshot)
+            .is_some_and(|c| c.exact && c.state.ruleset.split('+').next() != Some("owl2-rl"))
     }
 
     /// Whether `snapshot` carries an exact, unheld, non-compact closure under a ruleset that
@@ -617,6 +658,16 @@ impl Certificate {
             *cell = crate::dl::query::ill_typed(data, stop, room).ok();
         }
         *cell
+    }
+
+    /// [`Self::ill_typed`] as far as a need before has found it out: no search, and no wait for
+    /// one that runs (`None` then too).
+    pub(crate) fn known_ill_typed(&self) -> IllTyped {
+        match self.ill_typed.as_ref()?.try_lock() {
+            Ok(cell) => *cell,
+            Err(std::sync::TryLockError::Poisoned(cell)) => *cell.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 }
 
@@ -1002,9 +1053,10 @@ impl StoreService {
                     None,
                 );
             }
-            None => tx.install(
+            None => tx.install_telling(
                 None,
                 Some(service.read_basis(None, generation, None, None, receipt)),
+                None,
             ),
         }
         drop(tx);
@@ -1080,10 +1132,10 @@ impl StoreService {
             PublicationBasis::of(tx.base()),
             receipt,
         );
-        tx.install_noted(
+        tx.install_telling(
             reading,
             Some(basis),
-            publication.map(|record| record.note(receipt)),
+            publication.map(|record| record.cell(receipt)),
         );
     }
 
@@ -1100,7 +1152,7 @@ impl StoreService {
         let reading = tx.reading();
         let Some(base) = record.filter(|c| c.exact) else {
             let receipt = self.republication_receipt(reading, reading);
-            tx.install_noted(
+            tx.install_telling(
                 reading,
                 Some(self.read_basis(
                     Self::without_verdict(record),
@@ -1109,7 +1161,7 @@ impl StoreService {
                     None,
                     receipt,
                 )),
-                publication.map(|record| record.note(receipt)),
+                publication.map(|record| record.cell(receipt)),
             );
             return;
         };
@@ -1395,6 +1447,7 @@ impl StoreService {
             bare_unreasoned,
             dl_route: (self.dl.active(), self.dl.user_rules()),
             dl_status: Default::default(),
+            proof: Default::default(),
             upper: Default::default(),
             left_out: Default::default(),
             omission: Default::default(),
@@ -1733,10 +1786,12 @@ impl StoreService {
         (self.assess(Revision::Committed(snapshot), evidence), dl)
     }
 
-    /// What a check of `snapshot`'s version under `owl2-dl` found, if one has ended; none is run.
+    /// What a check of `snapshot`'s version under `owl2-dl` found, if one has ended, or a read's
+    /// proof of it; none is run.
     fn known_dl(&self, snapshot: &Snapshot) -> Option<crate::dl::DlStatus> {
         let under_dl = Certificate::route(snapshot, &self.dl).0;
-        under_dl.then(|| PublicationBasis::dl_status(snapshot))?
+        let checked = || PublicationBasis::dl_status(snapshot);
+        under_dl.then(|| checked().or_else(|| PublicationBasis::proof(snapshot)))?
     }
 
     /// Whether a version's known OWL 2 DL `verdict` quarantines it: a clash. Never on a replica: it
@@ -1963,8 +2018,13 @@ impl StoreService {
                 _ => None,
             },
         };
+        let unread_import = (claim.consistency() == crate::ConsistencyStatus::Consistent)
+            .then(|| crate::dl::query::unread_import(&snapshot, None))
+            .flatten()
+            .map(|iri| iri.trim_matches(['<', '>']).to_owned());
         PublicationReport {
             claim,
+            unread_import,
             undecided,
             quarantined,
             violations,
@@ -2006,7 +2066,7 @@ impl StoreService {
             self.republication_receipt(tx.reading(), reading)
         };
         let withheld = self.invalidate_held(writer, receipt)?;
-        tx.install(reading, withheld);
+        tx.install_telling(reading, withheld, None);
         Ok(())
     }
 
@@ -2097,7 +2157,7 @@ impl StoreService {
         publication: Option<&RecordPublication>,
     ) -> StoreResult<u64> {
         self.refuse_on_replica()?;
-        let mut rematerialisation = self.engine.try_rematerialisation()?;
+        let rematerialisation = self.engine.try_rematerialisation()?;
         self.forget_marker(rematerialisation.writer())?;
         #[cfg(test)]
         hooks::run(&hooks::BEFORE_CLEAR_PUBLICATION);
@@ -2105,18 +2165,17 @@ impl StoreService {
         let record = publication.unwrap_or(&own);
         let base = rematerialisation.base();
         let bare = Certificate::bare(base, false) && !self.dl.active();
-        let basis: Option<nrese_engine::Certificate> =
-            if bare && base.shares_equality(&base.stored()) {
-                base.certificate().cloned()
-            } else {
-                let receipt = self.rebuild_receipt();
-                rematerialisation.note_publication(record.note(receipt));
-                let generation = self.supports.generation();
-                let basis = self.read_basis(None, generation, None, None, receipt);
-                Some(basis.under((false, false)))
-            };
+        let (basis, told) = if bare && base.shares_equality(&base.stored()) {
+            (base.certificate().cloned(), None)
+        } else {
+            let receipt = self.rebuild_receipt();
+            let generation = self.supports.generation();
+            let basis = self.read_basis(None, generation, None, None, receipt);
+            let basis: nrese_engine::Certificate = basis.under((false, false));
+            (Some(basis), Some(record.cell(receipt)))
+        };
         let finished = (rematerialisation.prepare(Vec::new(), None, basis.clone()))
-            .and_then(|prepared| prepared.adopt(basis));
+            .and_then(|prepared| prepared.adopt(basis, told));
         let finished = record.told(finished.map_err(StoreError::from))?;
         self.dl.set_active(false, false);
         Ok(finished.summary().inferred_deleted)
@@ -2832,25 +2891,12 @@ impl StoreService {
         at: Revision<'_>,
         cache: &mut Option<&mut Vec<u8>>,
     ) -> Option<Claim> {
-        let snapshot = at.snapshot();
-        let basis = at.base();
-        let base_basis = PublicationBasis::of(basis)?;
-        if !base_basis.bare_unreasoned
-            || snapshot.shared_state().is_none()
-            || snapshot.len_in(ReadModel::Inferred) != 0
-        {
-            return None;
-        }
-        if !snapshot.same_version(basis)
-            && !PublicationBasis::of(snapshot).is_some_and(|b| b.bare_unreasoned)
-        {
-            return None;
-        }
+        let unreasoned = claim::Unreasoned::check(at)?;
         if let Some(cache) = cache.as_deref_mut() {
             cache.clear();
             cache.extend_from_slice(&[0u8, b'N', 0u8]);
         }
-        Some(Claim::bare_unreported())
+        Some(Claim::unreasoned(unreasoned))
     }
 
     fn status_outside_dl_full(
@@ -2860,16 +2906,11 @@ impl StoreService {
         at: Revision<'_>,
         cache: Option<&mut Vec<u8>>,
     ) -> Claim {
-        let route = || match ql {
-            Some(ql) => Some(ql.completeness.clone()),
-            None => self.status_without_dl_at(prepared, at),
-        };
         self.assess(
             at,
             Evidence::Query {
                 prepared,
-                route: &route,
-                rewritten: ql.is_some(),
+                rewriting: ql,
                 cache,
             },
         )
@@ -3003,13 +3044,7 @@ impl StoreService {
         let reasoned = !Certificate::bare(&snapshot, ever);
         let at = Revision::Committed(&snapshot);
         if reasoned && prepared.access().is_some_and(|a| a.inferred_by_support) {
-            return Some(self.assess(
-                at,
-                Evidence::Service {
-                    status: nrese_sparql::Completeness::not_certified(),
-                    verdict: None,
-                },
-            ));
+            return Some(self.assess(at, Evidence::Unviewed));
         }
         self.status_outside_dl(prepared, None, at, None)
             .into_report()
@@ -3966,7 +4001,7 @@ impl StoreService {
         if let Some(withheld) = withheld {
             tx.vouch(withheld);
         }
-        tx.note_publication(publication.note(receipt));
+        tx.tell(publication.cell(receipt));
         let summary = tx.commit()?;
         #[cfg(test)]
         hooks::run(&hooks::AFTER_WRITE_PUBLICATION);
@@ -4180,24 +4215,26 @@ impl StoreService {
         let found = self.proof_within(|stop| {
             nrese_reasoner::engine::explain_fact_until(&program, snapshot, fact, None, stop)
         })?;
-        (found.transpose()).map_err(|exhausted| self.unexplained(snapshot, regime, exhausted))
+        (found.transpose())
+            .map_err(|exhausted| self.unexplained(snapshot, regime, "rules", exhausted))
     }
 
-    /// The answer for a statement the rules hold and whose search, for a derivation or for
-    /// justifications, was `exhausted`: found none within its limits.
-    fn unexplained(
+    /// The answer for a statement that isn't explained nor told not to hold, and `why`, which
+    /// `source` says: such as one the rules hold, whose search for a derivation or for
+    /// justifications found none within its limits.
+    pub(crate) fn unexplained(
         &self,
         snapshot: &Snapshot,
         regime: nrese_sparql::Regime,
-        exhausted: impl fmt::Display,
+        source: &'static str,
+        why: impl fmt::Display,
     ) -> StoreError {
-        let mut status = nrese_sparql::Completeness::under(regime);
-        status.incomplete("rules", exhausted.to_string());
         let claim = self.assess(
             Revision::Committed(snapshot),
-            Evidence::Service {
-                status,
-                verdict: None,
+            Evidence::Unexplained {
+                regime,
+                source,
+                why: why.to_string(),
             },
         );
         StoreError::Incomplete(Box::new(crate::IncompleteAnswer {
@@ -4210,8 +4247,9 @@ impl StoreService {
     /// minimal sets of asserted statements it follows from, as `mode` asks
     /// ([`crate::reasoning::justify_fact`]). `None` if the rules don't hold it;
     /// [`StoreError::Incomplete`] if they do and the search found none within its limits. Under
-    /// `owl2-dl` OWL 2 DL may have justifications the rules don't know, so only [`One`] can be
-    /// complete. `Core` and `Union` aren't sound there, nor where a limit cut the search. Whether
+    /// `owl2-dl` OWL 2 DL may have justifications the rules don't know: only [`One`] can be
+    /// complete then, and `Core` and `Union` aren't sound; nor where a limit cut the search. Of a
+    /// membership on the rules' route they know every one (`why_not_every_reason`). Whether
     /// OWL 2 DL entails the statement is [`Self::explain_held`]'s to say.
     /// Requires a grant to read every graph.
     ///
@@ -4225,20 +4263,22 @@ impl StoreService {
     ) -> StoreResult<Option<StatementJustification>> {
         scope.require_explanation_access()?;
         let program = program.into();
-        let (under_dl, _) = self.dl().mode_of(&program);
+        let dl = self.dl().mode_of(&program);
         let snapshot = self.explanation_snapshot();
-        self.justify_statement_at(&snapshot, under_dl, program, statement, mode)
+        self.justify_statement_at(&snapshot, dl, program, statement, mode)
     }
 
-    /// [`Self::justify_statement`] at `snapshot`, for a reader of every graph.
+    /// [`Self::justify_statement`] at `snapshot`, for a reader of every graph; whether the
+    /// statement is asked under `owl2-dl`, and beside user rules.
     pub(crate) fn justify_statement_at(
         &self,
         snapshot: &Snapshot,
-        under_dl: bool,
+        (under_dl, user_rules): (bool, bool),
         program: nrese_reasoner::RuleProgram,
         statement: [nrese_rdf::TermRef<'_>; 3],
         mode: crate::reasoning::JustificationMode,
     ) -> StoreResult<Option<StatementJustification>> {
+        use crate::dl::explain::{PART, stands_alone, why_not_every_reason};
         let envelope = self.explanation_envelope();
         self.view_of(snapshot, None, || envelope.clone(), None)?;
         let regime = nrese_sparql::Regime::of_ruleset(&program.name());
@@ -4246,19 +4286,31 @@ impl StoreService {
         let Some(fact) = Self::fact_of(snapshot, statement) else {
             return Ok(None);
         };
+        // `one` asks for no more than it gets.
+        let of_all = under_dl && mode != crate::reasoning::JustificationMode::One;
+        let beyond = of_all
+            .then(|| why_not_every_reason(snapshot, user_rules, statement))
+            .flatten();
         let found = self.proof_within(|stop| {
-            nrese_reasoner::engine::justify_fact_until(&program, snapshot, fact, mode, None, stop)
+            let stands = |set: &[[u64; 3]]| stands_alone(snapshot, set, stop);
+            let stands =
+                (of_all && beyond.is_none()).then_some(&stands as &dyn Fn(&[[u64; 3]]) -> bool);
+            nrese_reasoner::engine::justify_fact_until(
+                &program, snapshot, fact, mode, None, stands, stop,
+            )
         })?;
         let found = (found.transpose())
-            .map_err(|exhausted| self.unexplained(snapshot, regime, exhausted))?;
+            .map_err(|exhausted| self.unexplained(snapshot, regime, "rules", exhausted))?;
         Ok(found.map(|answer| {
-            let mut status = nrese_sparql::Completeness::under(regime);
-            crate::dl::explain::limit_claim(&mut status, mode, !answer.complete, under_dl);
+            let beyond = beyond.or_else(|| (!answer.stand).then(|| PART.to_owned()));
             let claim = self.assess(
                 Revision::Committed(snapshot),
-                Evidence::Service {
-                    status,
-                    verdict: None,
+                Evidence::Justified {
+                    regime,
+                    mode,
+                    cut: !answer.complete,
+                    beyond,
+                    open: Vec::new(),
                 },
             );
             StatementJustification {
@@ -4563,7 +4615,7 @@ impl StoreService {
         self.refuse_on_replica()?;
         let rules = &self.program(program.into());
         let started = std::time::Instant::now();
-        let mut rematerialisation = self.engine.try_rematerialisation()?;
+        let rematerialisation = self.engine.try_rematerialisation()?;
         let asserted = rematerialisation
             .base()
             .len_in(nrese_engine::ReadModel::Asserted);
@@ -4720,9 +4772,8 @@ impl StoreService {
         let record = record.under(mode);
         let own = RecordPublication::default();
         let publication = publication.unwrap_or(&own);
-        rematerialisation.note_publication(publication.note(receipt));
         let finished = (rematerialisation.prepare(closure.inferred, reading, Some(record.clone())))
-            .and_then(|prepared| prepared.adopt(Some(record)));
+            .and_then(|prepared| prepared.adopt(Some(record), Some(publication.cell(receipt))));
         let finished = publication.told(finished.map_err(StoreError::from))?;
         self.dl.set_active(mode.0, mode.1);
         let summary = finished.summary();

@@ -755,7 +755,11 @@ fn within_kind(a: &Value, b: &Value) -> Ordering {
         (Value::GMonthDay(x), Value::GMonthDay(y)) => utc(*x, *y, GMonthDay::or_timezone),
         (Value::GDay(x), Value::GDay(y)) => utc(*x, *y, GDay::or_timezone),
         (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
-        _ if a.is_numeric() && b.is_numeric() => numeric_key(a).cmp(&numeric_key(b)),
+        _ if a.is_numeric() && b.is_numeric() => match (Exact::of(a), Exact::of(b)) {
+            // As their keys order them: a double is never less than that of a smaller number.
+            (Some(x), Some(y)) => x.cmp(&y),
+            _ => numeric_key(a).cmp(&numeric_key(b)),
+        },
         _ => match (a.duration(), b.duration()) {
             (Some(x), Some(y)) => duration_key(x).cmp(&duration_key(y)),
             _ => Ordering::Equal,
@@ -1191,7 +1195,9 @@ mod tests {
                 }
             }
         }
-        // And sorting doesn't panic, whatever the input order.
+        // And sorting gives one order, whatever the input order.
+        let mut ordered = all.clone();
+        ordered.sort_by(|a, b| order(*a, *b));
         let mut shuffled = all.clone();
         for round in 0..50 {
             shuffled.rotate_left(round % 7 + 1);
@@ -1199,6 +1205,77 @@ mod tests {
             shuffled.swap(round % n, (round * 13) % n);
             let mut sorted = shuffled.clone();
             sorted.sort_by(|a, b| order(*a, *b));
+            assert_eq!(sorted, ordered, "round {round}");
+        }
+    }
+
+    /// Integers past every double stand between the infinities, by their values, and one a double still
+    /// reaches among the doubles; NaN comes before all numbers ([`within_kind`]).
+    #[test]
+    fn integers_past_the_doubles_stand_between_the_infinities() {
+        let power = |sign: &str, zeros: usize| format!("{sign}1{}", "0".repeat(zeros));
+        let ordered = [
+            typed("NaN", "double"),
+            typed("-INF", "double"),
+            typed(&power("-", 401), "integer"),
+            typed(&power("-", 400), "integer"),
+            typed("-1e300", "double"),
+            typed("-0.5", "decimal"),
+            typed("0.499999999999999999", "decimal"),
+            typed("0.5", "decimal"),
+            typed("1e300", "double"),
+            typed(&power("", 308), "integer"),
+            typed("1.5e308", "double"),
+            typed(&power("", 400), "integer"),
+            typed(&power("", 401), "integer"),
+            typed("INF", "double"),
+        ];
+        for (i, a) in ordered.iter().enumerate() {
+            for (j, b) in ordered.iter().enumerate() {
+                assert_eq!(order(Some(a), Some(b)), i.cmp(&j), "{a} and {b}");
+            }
+        }
+    }
+
+    /// Two exact numbers are compared without their doubles, any other two by their keys: that is one order
+    /// only if both ways agree wherever both can be asked. Numbers of every type, neighbours that share a
+    /// double among them.
+    #[test]
+    fn seeded_exact_numbers_stand_as_their_keys_do() {
+        let mut x = nrese_seed::varied(1 << 40);
+        let mut digits = |from: usize, most: usize| -> String {
+            let mut next = || {
+                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                (x >> 33) as usize
+            };
+            let many = from + next() % (most + 1 - from);
+            (0..many)
+                .map(|_| char::from(b'0' + (next() % 10) as u8))
+                .collect()
+        };
+        let mut terms = pool();
+        for i in 0..40 {
+            let sign = if i % 2 == 0 { "" } else { "-" };
+            let (whole, fraction) = (format!("{sign}{}", digits(1, 20)), digits(17, 17));
+            terms.extend([
+                typed(&whole, "integer"),
+                typed(&format!("{whole}{}", digits(1, 40)), "integer"),
+                typed(&format!("{whole}.{fraction}1"), "decimal"),
+                typed(&format!("{whole}.{fraction}2"), "decimal"),
+                typed(&format!("{whole}.{fraction}"), "double"),
+                typed(&format!("{whole}.{fraction}"), "float"),
+            ]);
+        }
+        let numbers: Vec<Value> = terms
+            .iter()
+            .map(Value::of)
+            .filter(Value::is_numeric)
+            .collect();
+        let keys: Vec<_> = numbers.iter().map(numeric_key).collect();
+        for (a, a_key) in numbers.iter().zip(&keys) {
+            for (b, b_key) in numbers.iter().zip(&keys) {
+                assert_eq!(within_kind(a, b), a_key.cmp(b_key), "{a:?} and {b:?}");
+            }
         }
     }
 

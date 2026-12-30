@@ -35,6 +35,7 @@ mod equality;
 mod lock_tests;
 #[cfg(test)]
 mod maintenance_tests;
+mod outcome;
 #[cfg(test)]
 mod own_state_tests;
 mod pending_traits;
@@ -74,6 +75,8 @@ use crate::term::{Dictionary, DictionaryStats, TermId};
 pub use bulk::{BulkLoad, BulkMode, Prepared, Rematerialisation};
 pub use corpora::{CorpusTuning, DEFAULT_READER_CORPUS_BYTES, TextCorpusStats};
 pub use equality::Classes as EqualityClasses;
+pub use outcome::{Outcome, OutcomeCell};
+pub(crate) use outcome::{Told, say};
 pub use pending_traits::{PendingView, PendingWrite};
 pub use private::PrivateTransaction;
 pub use replication::{Applied, LogBatch, LogCounts, LogExpectation};
@@ -85,7 +88,7 @@ pub use snapshot::{
 pub use transaction::{CommitSummary, Transaction};
 pub use watched::WatchedRef;
 pub(crate) use watched::{Version, Watch};
-pub use writer::{CommitNote, CommitPublication, Finished, NoteError, RecordWriter, WriterHeld};
+pub use writer::{CommitNote, Finished, NoteError, RecordWriter, WriterHeld};
 
 /// `slot` (the writer or checkpoint slot, `name`d), taken if free; otherwise waited for off
 /// the Rayon pool, and refused on a pool thread ([`EngineError::SlotBusy`]). Its holder runs
@@ -516,15 +519,15 @@ impl Versions {
     /// `Arc`: no snapshot can have held it, so its own slots ([`OwnState`]) are empty.
     fn install(&self, version: Version) {
         #[cfg(test)]
-        if crate::durability::fault::PANIC_AT_VERSION_INSTALL.replace(false) {
-            panic!("{}", crate::durability::fault::VERSION_INSTALL_PANIC);
-        }
+        crate::durability::fault::version_install();
         let version = Arc::new(version);
         *self.current.write() = version;
     }
 
     /// Replaces the current version with `next(current)` atomically.
     fn publish(&self, next: impl FnOnce(&Version) -> Version) -> Arc<Version> {
+        #[cfg(test)]
+        crate::durability::fault::version_install();
         let mut current = self.current.write();
         let version = Arc::new(next(&current));
         *current = Arc::clone(&version);
@@ -726,15 +729,11 @@ impl Shared {
     /// nothing is right: neither is stored, every open derives them again from the store's
     /// marker. Published where either differs: the reading by value, the certificate by
     /// pointer.
-    fn install(
-        &self,
-        reading: Option<TermId>,
-        certificate: Option<Certificate>,
-        publication: Option<CommitPublication<'_>>,
-    ) {
+    fn install(&self, reading: Option<TermId>, certificate: Option<Certificate>, told: &Told) {
         let current = self.versions.load();
         let at = |c: &Option<Certificate>| c.as_ref().map(|c| Arc::as_ptr(c).cast::<()>());
         if current.reading != reading || at(&current.certificate) != at(&certificate) {
+            say(told, Outcome::Unknown);
             self.versions.publish(|current| {
                 let data = VersionData {
                     reading,
@@ -743,10 +742,12 @@ impl Shared {
                 };
                 Version::new(Watch::Keep(current), data)
             });
-            if let Some(note) = publication {
-                note(current.revision);
-            }
+            let revision = current.revision;
+            say(told, Outcome::Installed { revision });
             self.versions.notify();
+        } else {
+            let revision = current.revision;
+            say(told, Outcome::Unchanged { revision });
         }
     }
 
