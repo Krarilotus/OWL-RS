@@ -33,6 +33,8 @@ mod link_tests;
 mod lock;
 #[cfg(test)]
 mod note_tests;
+#[cfg(test)]
+mod outcome_tests;
 pub mod place;
 #[cfg(test)]
 mod preparation_tests;

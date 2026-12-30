@@ -62,8 +62,7 @@ pub(crate) fn encode_record_at(
     out: &mut Vec<u8>,
 ) -> EngineResult<()> {
     let len = payload_len(record, committed);
-    let payload_len =
-        u32::try_from(len).map_err(|_| EngineError::TransactionTooLarge { bytes: len })?;
+    let payload_len = u32::try_from(len).map_err(|_| EngineError::TransactionTooLarge)?;
     out.reserve(FRAME_HEADER + payload_len as usize);
     let frame_start = out.len();
     out.extend_from_slice(&[0; FRAME_HEADER]);

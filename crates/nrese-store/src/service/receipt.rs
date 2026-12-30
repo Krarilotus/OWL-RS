@@ -1,6 +1,7 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use nrese_engine::{Outcome, OutcomeCell};
 use serde::Serialize;
 
 use super::{PublicationBasis, StoreService};
@@ -78,32 +79,85 @@ impl WriteEffect {
 }
 
 /// The answer's own publication, held independently of its worker.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Publication(Arc<Install>);
 
 /// The worker's end of a publication record. A request consumes this end once.
 #[derive(Default)]
 pub struct RecordPublication(Arc<Install>);
 
+impl std::ops::Deref for RecordPublication {
+    type Target = Install;
+
+    fn deref(&self) -> &Install {
+        &self.0
+    }
+}
+
+/// The record of one step that writes; a write's ticket holds its own.
 #[derive(Debug, Default)]
-struct Install {
+pub struct Install {
     receipt: OnceLock<Receipt>,
-    revision: AtomicU64,
-    ready: AtomicBool,
-    /// The route told its result by it ([`RecordPublication::told`]).
+    /// What the engine says of the step.
+    cell: Arc<OutcomeCell>,
+    /// A later step put the state before it back in ([`Self::rolled_back`]).
+    rolled_back: AtomicBool,
+    /// The route told its result by it ([`Self::told`]).
     told: AtomicBool,
 }
 
 impl Install {
-    fn effect(&self) -> WriteEffect {
-        if self.ready.load(Ordering::Acquire) {
-            WriteEffect::Published {
-                revision: self.revision.load(Ordering::Relaxed),
-                receipt: *self.receipt.get().expect("the install note has a receipt"),
+    /// The step's effect, before its route's end ([`Self::read`]).
+    pub(crate) fn effect(&self) -> WriteEffect {
+        match self.cell.read() {
+            Outcome::Installed { revision } if !self.rolled_back.load(Ordering::Acquire) => {
+                WriteEffect::Published {
+                    revision,
+                    receipt: *self
+                        .receipt
+                        .get()
+                        .expect("the step's cell came with a receipt"),
+                }
             }
-        } else {
-            WriteEffect::NothingPublished
+            _ => WriteEffect::NothingPublished,
         }
+    }
+
+    /// The cell for the one step this records, which publishes under `receipt`.
+    pub(crate) fn cell(&self, receipt: Receipt) -> Arc<OutcomeCell> {
+        (self.receipt.set(receipt)).expect("one step per record");
+        Arc::clone(&self.cell)
+    }
+
+    /// `result` as its route tells it, called once at the route's end, whether or not anybody
+    /// waits for the answer: an error after the install says so.
+    pub(crate) fn told<T>(&self, result: crate::StoreResult<T>) -> crate::StoreResult<T> {
+        let installed = self.read().revision();
+        result.map_err(|error| match installed {
+            Some(revision) => StoreError::installed(revision, error),
+            None => error,
+        })
+    }
+
+    /// The step's effect, as its route reads it at its end.
+    pub(crate) fn read(&self) -> WriteEffect {
+        self.told.store(true, Ordering::Relaxed);
+        self.effect()
+    }
+
+    /// Whether the install happened, for a step before the route's end ([`Self::told`]).
+    pub(crate) fn installed(&self) -> bool {
+        self.effect().revision().is_some()
+    }
+
+    /// What the engine says of the step, taken back or not.
+    pub(crate) fn outcome(&self) -> Outcome {
+        self.cell.read()
+    }
+
+    /// The state before the step is in again: the request's answer tells no effect.
+    pub(crate) fn rolled_back(&self) {
+        self.rolled_back.store(true, Ordering::Release);
     }
 }
 
@@ -112,7 +166,7 @@ impl Install {
 impl Drop for Install {
     fn drop(&mut self) {
         debug_assert!(
-            !self.ready.load(Ordering::Relaxed)
+            self.effect() == WriteEffect::NothingPublished
                 || self.told.load(Ordering::Relaxed)
                 || std::thread::panicking(),
             "a write route installed a publication and never read its record"
@@ -129,41 +183,9 @@ impl Publication {
     pub fn effect(&self) -> WriteEffect {
         self.0.effect()
     }
-}
 
-impl RecordPublication {
-    /// Prepare before entering the engine. Its note takes no lock, allocates
-    /// nothing, performs no I/O and never calls the engine.
-    pub(crate) fn note(&self, receipt: Receipt) -> nrese_engine::CommitPublication<'static> {
-        self.0
-            .receipt
-            .set(receipt)
-            .expect("one note per publication");
-        let install = Arc::clone(&self.0);
-        Box::new(move |revision| {
-            install.revision.store(revision, Ordering::Relaxed);
-            install.ready.store(true, Ordering::Release);
-        })
-    }
-
-    /// `result` as its route tells it, called once at the route's end, whether or not anybody
-    /// waits for the answer: an error after the install says so.
-    pub(crate) fn told<T>(&self, result: crate::StoreResult<T>) -> crate::StoreResult<T> {
-        self.0.told.store(true, Ordering::Relaxed);
-        let installed = self.0.effect().revision();
-        result.map_err(|error| match installed {
-            Some(revision) => StoreError::installed(revision, error),
-            None => error,
-        })
-    }
-
-    /// Whether the install happened, for a step before the route's end ([`Self::told`]).
-    pub(crate) fn installed(&self) -> bool {
-        self.0.ready.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn rolled_back(&self) {
-        self.0.ready.store(false, Ordering::Release);
+    pub(crate) fn outcome(&self) -> Outcome {
+        self.0.outcome()
     }
 }
 

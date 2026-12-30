@@ -13,7 +13,7 @@ from pathlib import Path
 
 # Each case's two numbers of calls. A classification is kept by the store, so it is one call or none.
 CASES = {"commit": (30, 60), "request": (60, 120), "lookup": (2000, 4000), "lateral": (30, 60), "rebuild": (50, 100),
-         "classify-horn": (0, 1), "classify-tableau": (0, 1)}
+         "classify-horn": (0, 1), "classify-tableau": (0, 1), "classify-values": (0, 1)}
 # Above a size that the machine sets, some 2 to 32 KiB, the C library copies and fills with an instruction that callgrind counts
 # once a byte, and below it by vectors, at about a tenth. A change that moved a block across that size showed as a gain or a
 # loss that no processor sees. With both thresholds above any block, all go by vectors.

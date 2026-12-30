@@ -431,7 +431,8 @@ class Ends(unittest.TestCase):
 
     def test_the_release_held_against_itself_shows_no_known_difference_and_is_silent(self):
         same, planted = said("complete", "<a>"), verdict.show([ONE], False)
-        known = {"limit": {}, "input": {}, "control": {"planted": {"planted": "q", "new": planted}, "since": {"against": ["1"], "new": verdict.show([TWO], False)}}}
+        known = {"limit": {}, "input": {}, "control": {"planted": {"planted": "q", "new": planted}, "since": {"against": ["1"], "new": verdict.show([TWO], False)}},
+                 "entry": [{"says": "s", "ground": "https://www.w3.org/TR/sparql11-query/", "cases": {"plain/control/listed#q": verdict.show([TWO], False)}}]}
         records = [{"id": "plain/control/planted#q", "ordered": False, "answers": [TWO, TWO, ONE, ONE]}, {"id": "plain/control/since#q", "ordered": False, "answers": [same] * 4}]
         for candidate, end in (("r", 0), ("another", 1)):
             with self.subTest(candidate), tempfile.TemporaryDirectory() as out, mock.patch("builtins.print"), mock.patch.object(verdict.tomllib, "loads", return_value=known):
