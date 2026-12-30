@@ -267,10 +267,18 @@ fn prepared_prefix_releases_buffer_charge_while_paused() {
             version.inferred.layout(),
             &mut |p| Ok(version.inferred.packed(p)),
             &mut || (Some(20), 20),
+            &Default::default(),
         )
         .unwrap();
-    let whole = write_stamped(oracle.path(), &snapshot, None, &mut || (Some(20), 20)).unwrap();
-    assert!(std::fs::read(staged).unwrap() == std::fs::read(whole).unwrap());
+    let mut stamp = || (Some(20), 20);
+    let whole = write_stamped(
+        oracle.path(),
+        &snapshot,
+        None,
+        &mut stamp,
+        &Default::default(),
+    );
+    assert!(std::fs::read(staged).unwrap() == std::fs::read(whole.unwrap()).unwrap());
 }
 
 /// Spec: a memory refusal before checkpoint placement leaves P serving and removes the
@@ -320,11 +328,10 @@ fn prepared_bytes_match_a_single_write() {
         fault::CLOCK.set(Some(10));
         commit(&engine, 1).unwrap();
         let prepared = route.prepare(&engine, inference(&engine, 9876));
-        let original =
-            super::checkpoint::write_stamped(oracle.path(), prepared.snapshot(), None, &mut || {
-                (Some(20), 20)
-            })
-            .unwrap();
+        let (oracle, snapshot) = (oracle.path(), prepared.snapshot());
+        let mut stamp = || (Some(20), 20);
+        let original = write_stamped(oracle, snapshot, None, &mut stamp, &Default::default());
+        let original = original.unwrap();
         fault::CLOCK.set(Some(20));
         prepared.adopt(None, None).unwrap();
         fault::CLOCK.set(None);
@@ -676,7 +683,7 @@ fn crash(route: Route, root: &Path, cut: &str, point: Option<CheckpointCut>) -> 
     if matches!(cut, "dir-sync" | "dir-sync-lost") {
         let root = root.to_path_buf();
         fault::ON_DIR_SYNC.set(Some(Box::new(move |_| {
-            if super::checkpoint::placed(&root, 4).unwrap() {
+            if super::checkpoint::exists(&root, 4) {
                 std::process::exit(CRASHED);
             }
         })));

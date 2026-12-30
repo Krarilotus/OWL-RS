@@ -1,0 +1,2 @@
+PREFIX bds: <http://www.bigdata.com/rdf/search#>
+SELECT * { ?o bds:search "alpha" } ORDER BY DESC(?o) LIMIT 3

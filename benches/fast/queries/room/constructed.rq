@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+CONSTRUCT { ?s e:new ?o } WHERE { { ?l e:named e:k BIND(YEAR(?l) AS ?y) } UNION { ?s e:own ?o } }

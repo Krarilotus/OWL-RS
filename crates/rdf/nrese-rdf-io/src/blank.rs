@@ -46,8 +46,8 @@ pub(crate) enum NameKey {
     Random,
     /// The caller's ([`crate::RdfParser::with_unnamed_key`]).
     Given(u128),
-    /// As random, but for what [`crate::RdfParser::with_preload_names`] says.
-    Preload,
+    /// As given, but for what [`crate::RdfParser::with_preload_names`] says.
+    Preload(u128),
 }
 
 /// Names a document's blank nodes: a label stays, unless it could be mistaken, and a node
@@ -66,15 +66,13 @@ pub(crate) struct Unnamed {
 impl Unnamed {
     pub(crate) fn new(letter: char, key: NameKey) -> Self {
         let prefix = match key {
-            NameKey::Given(key) => format!("{letter}{key:032x}"),
-            NameKey::Random | NameKey::Preload => {
-                format!("{letter}{:016x}", RandomState::new().hash_one(0_u8))
-            }
+            NameKey::Given(key) | NameKey::Preload(key) => format!("{letter}{key:032x}"),
+            NameKey::Random => format!("{letter}{:016x}", RandomState::new().hash_one(0_u8)),
         };
         Self {
             prefix,
             count: 0,
-            preload: key == NameKey::Preload,
+            preload: matches!(key, NameKey::Preload(_)),
         }
     }
 
@@ -136,7 +134,7 @@ mod tests {
     #[test]
     fn only_the_preload_keeps_a_label_that_begins_as_its_names_do() {
         for (key, stays) in [
-            (NameKey::Preload, true),
+            (NameKey::Preload(7), true),
             (NameKey::Random, false),
             (NameKey::Given(7), false),
         ] {

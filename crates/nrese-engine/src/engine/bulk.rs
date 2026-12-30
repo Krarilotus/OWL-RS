@@ -21,6 +21,7 @@
 //! so nothing is ever visible that a crash could lose. Its cost is O(dataset), which is why
 //! small changes should use transactions.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -936,8 +937,6 @@ fn adopt_staged(
             tracing::error!(%error, revision = data.revision, "a committed bulk load's checkpoint could not be mapped");
             let revision = data.revision;
             say(told, Outcome::StoredUnserved { revision });
-            // The file has its name, so the log closes here: nothing is left to prove at the drop.
-            drop(image.pending.take());
             EngineError::CommitUnsettled { revision }
         })?;
         data.asserted = asserted;
@@ -968,7 +967,7 @@ fn publish_whole(
     };
     #[cfg(test)]
     read_checkpoint_candidate(&snapshot);
-    let (path, mut image) = commit_image(durable, data.revision, told, || {
+    let (path, mut image) = commit_image(durable, data.revision, told, |named| {
         checkpoint::write_stamped(
             durable.root(),
             &snapshot,
@@ -979,6 +978,7 @@ fn publish_whole(
                 data.committed_micros = times.0;
                 times
             },
+            named,
         )
     })?;
     shared
@@ -1048,17 +1048,17 @@ fn commit_image<'e>(
     durable: &'e Durable,
     revision: u64,
     told: &Told,
-    write: impl FnOnce() -> EngineResult<PathBuf>,
+    write: impl FnOnce(&Cell<bool>) -> EngineResult<PathBuf>,
 ) -> EngineResult<(PathBuf, CommitImage<'e>)> {
     let mut image = CommitImage::begin(durable, revision)?;
     image.told.clone_from(told);
-    let path = write().map_err(|error| image.write_error(error))?;
+    let path = write(&image.named).map_err(|error| image.write_error(error))?;
     Ok((path, image))
 }
 
 /// The durable publication's fence and checkpoint hold. Once the WAL has rotated
 /// and the fence is armed, every exit before install poisons the log except a clean
-/// discard or failed write with the checkpoint proven absent. An unwind or a retained
+/// discard or a failed write whose file didn't get its name. An unwind or a retained
 /// map keeps the fence armed until reopen. A successful install disarms it.
 struct CommitImage<'e> {
     durable: &'e Durable,
@@ -1066,6 +1066,8 @@ struct CommitImage<'e> {
     /// Told "not applied" where the fence is lifted without an install.
     told: Told,
     prefix: Option<checkpoint::Prefix>,
+    /// See [`checkpoint::Prefix::complete`].
+    named: Cell<bool>,
     map: Option<crate::mapped::Map>,
     retained_map: bool,
     pending: Option<PendingInstall<'e>>,
@@ -1085,6 +1087,7 @@ impl<'e> CommitImage<'e> {
             revision,
             told: None,
             prefix: None,
+            named: Cell::default(),
             map: None,
             retained_map: false,
             pending: Some(PendingInstall::arm(&durable.wal)),
@@ -1099,7 +1102,7 @@ impl<'e> CommitImage<'e> {
         &mut self,
         prefix: impl FnOnce() -> EngineResult<checkpoint::Prefix>,
     ) -> EngineResult<Option<IndexVersion>> {
-        let prefix = prefix().map_err(|error| self.write_error(error))?;
+        let prefix = prefix()?;
         let asserted = if self.durable.config.map_checkpoints {
             match prefix.map_asserted() {
                 Ok((map, asserted)) => {
@@ -1135,6 +1138,7 @@ impl<'e> CommitImage<'e> {
                 inferred.layout(),
                 &mut |p| Ok(inferred.packed(p)),
                 stamp,
+                &self.named,
             )
             .map_err(|error| self.write_error(error))
     }
@@ -1152,14 +1156,12 @@ impl<'e> CommitImage<'e> {
     }
 
     fn write_error(&self, error: EngineError) -> EngineError {
-        let revision = self.revision;
-        match checkpoint::placed(self.durable.root(), revision) {
-            Ok(false) => error,
-            placed => {
-                tracing::error!(%error, revision, ?placed, "a bulk publication's outcome is unknown until the engine is reopened");
-                EngineError::CommitUnsettled { revision }
-            }
+        if !self.named.get() {
+            return error;
         }
+        let revision = self.revision;
+        tracing::error!(%error, revision, "a bulk publication's outcome is unknown until the engine is reopened");
+        EngineError::CommitUnsettled { revision }
     }
 
     fn installed(&mut self) {
@@ -1176,10 +1178,7 @@ impl Drop for CommitImage<'_> {
         if self.pending.is_some()
             && !self.retained_map
             && !std::thread::panicking()
-            && matches!(
-                checkpoint::placed(self.durable.root(), self.revision),
-                Ok(false)
-            )
+            && !self.named.get()
         {
             say(&self.told, Outcome::NotApplied);
             self.installed();

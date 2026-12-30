@@ -22,6 +22,12 @@ use crate::quad::{EncodedQuad, Key, Permutation};
 /// Deltas at least this large are sorted with all of the layout's permutations in parallel.
 const PARALLEL_BUILD_THRESHOLD: usize = 16 * 1024;
 
+/// Commits that delete nothing and insert at least this many statements are built as a load
+/// builds ([`Run::from_commit`]). Many graphs decided it: past 256 of them the orders that
+/// can't be derived are sorted one after another, which below this costs more time than
+/// the delta's orders sorted side by side.
+pub(crate) const COMMIT_LOAD_THRESHOLD: usize = 200_000;
+
 #[derive(Debug, Default, Clone)]
 pub(crate) struct PermutationRun {
     pub(crate) keys: PackedKeys,
@@ -335,6 +341,21 @@ impl Run {
         )
     }
 
+    /// A commit's run: [`Self::from_delta`], or, where it deletes nothing and inserts at
+    /// least [`COMMIT_LOAD_THRESHOLD`] statements, [`Self::from_quads`], as a load builds: one
+    /// sort, the other orders derived where they can be, rather than one list of entries for
+    /// each order at once.
+    pub(crate) fn from_commit(
+        layout: Layout,
+        inserts: &[EncodedQuad],
+        deletes: &[EncodedQuad],
+    ) -> Self {
+        match deletes.is_empty() && inserts.len() >= COMMIT_LOAD_THRESHOLD {
+            true => Self::from_quads(layout, inserts.to_vec()),
+            false => Self::from_delta(layout, inserts, deletes),
+        }
+    }
+
     /// Whether [`super::IndexVersion::with_change_within`] builds a delta of `n` entries
     /// charged array by array ([`Self::from_delta_within_parallel`]: at or above the parallel
     /// threshold, where those charges are noise against the build and a bound's slack would
@@ -425,7 +446,8 @@ impl Run {
     }
 
     /// Builds a tombstone-free run from arbitrary quads, removing duplicates. Used for bulk
-    /// replacement and checkpoint loading. O(n log n), parallel over permutations and within
+    /// replacement, checkpoint loading and large commits that delete nothing
+    /// ([`Self::from_commit`]). O(n log n), parallel over permutations and within
     /// each sort.
     pub(crate) fn from_quads(layout: Layout, quads: Vec<EncodedQuad>) -> Self {
         let mut builder = PermutationBuilder::planned(quads, layout.permutations());
