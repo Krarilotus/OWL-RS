@@ -26,7 +26,8 @@ use nrese_xsd::{
 use super::calendar;
 use super::numeric::{Numeric, Operator};
 use super::pattern::{
-    Matcher, Pattern, PatternError, PatternLimits, Patterns, names_a_group, xpath_replacement,
+    Matcher, Pattern, PatternError, PatternLimits, Patterns, Wanted, names_a_group,
+    refused_as_written, xpath_replacement,
 };
 use super::value::{
     Value, boolean_term, canonical, compare_rel, effective_boolean, equals, is_lang_string,
@@ -61,6 +62,7 @@ pub(crate) fn supported(expr: &Expression) -> bool {
         // evaluator can't answer either.
         Expression::FunctionCall(function, args) => {
             args.iter().all(supported)
+                && refused_as_written(expr).is_none()
                 && (matches!(
                     function,
                     Function::Str
@@ -324,7 +326,7 @@ impl Evaluator {
         &self,
         pattern: &str,
         flags: &str,
-        capture: bool,
+        wanted: Wanted,
         written: [Option<&Expression>; 2],
     ) -> Option<Arc<Pattern>> {
         if self.refusal().is_some() {
@@ -335,12 +337,12 @@ impl Evaluator {
             true => SHARED_PATTERNS,
             false => 0,
         };
-        match self.patterns().find(pattern, flags, capture, sharing) {
+        match self.patterns().find(pattern, flags, wanted, sharing) {
             Ok(pattern) => return Some(pattern),
             Err(PatternError::Limit(limit)) => self.refuse(Refused::Pattern(limit)),
             Err(PatternError::Memory(refused)) => self.refuse(Refused::Memory(refused)),
             Err(PatternError::Stopped) => self.refuse(Refused::Stopped),
-            Err(PatternError::Invalid) => {}
+            Err(PatternError::Invalid | PatternError::Construct(_)) => {}
         }
         None
     }
@@ -591,8 +593,11 @@ impl Evaluator {
                     String::new()
                 };
                 let literal = flags.contains('q');
-                let capture = !literal && names_a_group(&replacement);
-                let regex = self.pattern(&pattern, &flags, capture, [args.get(1), args.get(3)])?;
+                let wanted = match !literal && names_a_group(&replacement) {
+                    true => Wanted::Groups,
+                    false => Wanted::Place,
+                };
+                let regex = self.pattern(&pattern, &flags, wanted, [args.get(1), args.get(3)])?;
                 // A pattern that matches the empty string is an error (FORX0003).
                 if regex.is_match("") {
                     return None;
@@ -758,7 +763,8 @@ impl Evaluator {
                     Some(_) => untagged(&arg(2)?)?,
                     None => String::new(),
                 };
-                let regex = self.pattern(&pattern, &flags, false, [args.get(1), args.get(2)])?;
+                let written = [args.get(1), args.get(2)];
+                let regex = self.pattern(&pattern, &flags, Wanted::Match, written)?;
                 Some(boolean_term(regex.is_match(&text)))
             }
             Function::IsIri => arg(0).map(|t| boolean_term(t.is_named_node())),
