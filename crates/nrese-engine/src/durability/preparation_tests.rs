@@ -10,7 +10,7 @@ use super::fault::{self, CheckpointCut};
 use super::tests::{commit, config, contents, quad};
 use crate::{
     BulkLoad, BulkMode, Certificate, EncodedQuad, EncodedTriple, Engine, EngineConfig, EngineError,
-    Prepared, QuadPattern, ReadModel, TermId,
+    Outcome, OutcomeCell, Prepared, QuadPattern, ReadModel, TermId,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -178,7 +178,9 @@ fn adoption_installs_the_supplied_certificate() {
             .map(|quad| snapshot.decode_quad(quad).unwrap())
             .collect::<HashSet<_>>();
 
-        prepared.adopt(Some(final_certificate.clone())).unwrap();
+        prepared
+            .adopt(Some(final_certificate.clone()), None)
+            .unwrap();
         let live = engine.snapshot();
         assert!(
             Arc::ptr_eq(live.certificate().unwrap(), &final_certificate),
@@ -190,7 +192,7 @@ fn adoption_installs_the_supplied_certificate() {
 }
 
 /// Spec: adopting an unchanged load drops its new certificate, preserves the
-/// published revision and leaves the publication note uncalled.
+/// published revision and says "unchanged".
 #[test]
 fn unchanged_load_adoption_keeps_the_published_certificate() {
     let dir = tempfile::tempdir().unwrap();
@@ -203,10 +205,11 @@ fn unchanged_load_adoption_keeps_the_published_certificate() {
 
     let load = engine.bulk_load(BulkMode::Append);
     load.add(&[quad(1)]);
-    let mut noted = false;
-    let mut prepared = load.prepare().unwrap();
-    prepared.note_publication(Box::new(|_| noted = true));
-    prepared.adopt(Some(Arc::new(18_u64))).unwrap();
+    let told = Arc::<OutcomeCell>::default();
+    let prepared = load.prepare().unwrap();
+    prepared
+        .adopt(Some(Arc::new(18_u64)), Some(Arc::clone(&told)))
+        .unwrap();
 
     let live = engine.snapshot();
     assert!(
@@ -214,7 +217,7 @@ fn unchanged_load_adoption_keeps_the_published_certificate() {
         "unchanged adoption must retain the published certificate"
     );
     assert_eq!(live.revision(), revision);
-    assert!(!noted);
+    assert_eq!(told.read(), Outcome::Unchanged { revision });
 }
 
 fn temporary_count(root: &Path) -> usize {
@@ -285,7 +288,7 @@ fn prepared_completion_budget_refusal_leaves_revision_reusable() {
     let mut competing = Reservation::new(&budget);
     competing.charge(admission.remaining() - (1 << 20)).unwrap();
 
-    let result = prepared.adopt(None).map(|_| ());
+    let result = prepared.adopt(None, None).map(|_| ());
     assert_eq!(
         (engine.snapshot().revision(), contents(&engine)),
         (1, HashSet::from([quad(1)])),
@@ -323,7 +326,7 @@ fn prepared_bytes_match_a_single_write() {
             })
             .unwrap();
         fault::CLOCK.set(Some(20));
-        prepared.adopt(None).unwrap();
+        prepared.adopt(None, None).unwrap();
         fault::CLOCK.set(None);
         let placed = dir.path().join(original.file_name().unwrap());
         assert!(
@@ -394,7 +397,7 @@ fn prepared_completion_errors_leave_revision_reusable() {
                 }
                 Ok(())
             })));
-            let result = prepared.adopt(None);
+            let result = prepared.adopt(None, None);
             fault::CHECKPOINT_CUT.set(None);
             assert_eq!(
                 (engine.snapshot().revision(), contents(&engine)),
@@ -448,7 +451,7 @@ fn prepared_prefix_checks_terms_by_kind_and_freezes_its_length() {
         .prepare(vec![inline], None, Some(certificate.clone()))
         .unwrap();
     let asserted = prepared.snapshot().asserted_identity();
-    prepared.adopt(Some(certificate.clone())).unwrap();
+    prepared.adopt(Some(certificate.clone()), None).unwrap();
     assert_eq!(
         contents(&engine),
         HashSet::from([quad(1), quad(10), quad(11), inferred.clone()])
@@ -496,7 +499,7 @@ fn prepared_retained_map_fences_both_adoption_and_drop() {
         let held = prepared.snapshot().clone();
         if adopt {
             assert!(matches!(
-                prepared.adopt(None),
+                prepared.adopt(None, None),
                 Err(EngineError::WalPoisoned)
             ));
         } else {
@@ -695,10 +698,10 @@ fn crash(route: Route, root: &Path, cut: &str, point: Option<CheckpointCut>) -> 
         }
         Ok(())
     })));
-    let mut prepared = route.prepare(&engine, inference(&engine, 9876));
+    let prepared = route.prepare(&engine, inference(&engine, 9876));
     if cut == "note" {
-        prepared.note_publication(Box::new(|_| std::process::exit(CRASHED + 1)));
+        fault::AFTER_OUTCOME.set(Some(Box::new(|_| std::process::exit(CRASHED + 1))));
     }
-    prepared.adopt(None).unwrap();
+    prepared.adopt(None, Some(Arc::default())).unwrap();
     panic!("the process cut was not reached: {route:?} {cut}");
 }

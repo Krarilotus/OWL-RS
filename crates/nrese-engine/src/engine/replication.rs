@@ -497,7 +497,7 @@ impl Engine {
                 certificate,
                 None,
                 None,
-                None,
+                &None,
             )
             .map(|_| ())
     }

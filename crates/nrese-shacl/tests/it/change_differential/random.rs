@@ -3,8 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::case::{Case, Evaluation};
-use super::gaps::{Allowances, Gap, Kind, Location};
-use super::observe::{Deviation, compare, difference};
+use super::gaps::{Allowances, EntryPoint, Gap, Kind, Location};
+use super::observe::{Deviation, clean_deviation, compare, difference};
 use super::stops::Outcome;
 use super::{draw, matrix, shrink, witnesses};
 
@@ -13,9 +13,13 @@ use super::{draw, matrix, shrink, witnesses};
 const DRAWS: u64 = 128;
 
 pub(super) enum Verdict {
-    /// With the numbers of evaluations whose change introduces a result, and a focus-node
-    /// failure: draws that never do test little.
-    Pass { introducing: usize, failing: usize },
+    /// With the numbers of evaluations whose change introduces a result, introduces a focus-node
+    /// failure, and starts from a state that conforms: draws that never do test little.
+    Pass {
+        introducing: usize,
+        failing: usize,
+        from_clean: usize,
+    },
     /// The first deviation, stop or error: its step, entry point and delta.
     Fail(String),
 }
@@ -56,6 +60,7 @@ pub(super) fn check(case: &Case, location: &str, gaps: &[Gap]) -> Verdict {
     Verdict::Pass {
         introducing: evaluations.iter().filter(introduces).count(),
         failing: evaluations.iter().filter(fails).count(),
+        from_clean: (evaluations.iter().filter(|e| e.before.conforms())).count(),
     }
 }
 
@@ -68,6 +73,11 @@ fn against_full(evaluations: &[Evaluation], location: &str, gaps: &[Gap]) -> Res
         let Outcome::Report(actual) = &evaluation.actual else {
             return Err(format!("{at}: unexpected stop {:?}", evaluation.actual));
         };
+        let whole = evaluation.entry == EntryPoint::Shapes;
+        let said = clean_deviation(&evaluation.before, &evaluation.after, actual, whole);
+        if let Some(wrong) = said {
+            return Err(format!("{at}: {wrong}"));
+        }
         let deviation = compare(&evaluation.before, &evaluation.after, actual);
         let here = Location {
             case: location,
@@ -191,10 +201,10 @@ pub(super) fn run() {
         Vec::new()
     };
     let (mut equality, mut shapes_edits, mut inferred_edits, mut introducing) = (0, 0, 0, 0);
-    let (mut count, mut controls, mut failing) = (0, 0, 0);
+    let (mut count, mut controls, mut failing, mut from_clean) = (0, 0, 0, 0);
     let mut failures = Vec::new();
     for draw in draws {
-        if !replaying && count >= DRAWS && introducing > 0 && failing > 0 {
+        if !replaying && count >= DRAWS && introducing > 0 && failing > 0 && from_clean > 0 {
             break;
         }
         count += 1;
@@ -218,9 +228,11 @@ pub(super) fn run() {
             Verdict::Pass {
                 introducing: results,
                 failing: brought,
+                from_clean: conforming,
             } => {
                 introducing += results;
                 failing += brought;
+                from_clean += conforming;
             }
             Verdict::Fail(signature) => {
                 let replay = replay("seeded_random_changes", &outer, selector);
@@ -266,7 +278,8 @@ pub(super) fn run() {
     println!(
         "{count} draws: {equality} with equality, {shapes_edits} shapes edits, {controls} \
          ordinary edits of the shapes graph, {inferred_edits} inferred edits, {introducing} \
-         evaluations introducing results, {failing} introducing focus-node failures"
+         evaluations introducing results, {failing} introducing focus-node failures, \
+         {from_clean} from a state that conforms"
     );
     if let Some(first) = failures.first() {
         panic!("{first}\n{} of {count} draws deviate", failures.len());
@@ -278,5 +291,9 @@ pub(super) fn run() {
     assert!(
         replaying || failing > 0,
         "no draw of {count} introduced a focus-node failure: the batch compared none"
+    );
+    assert!(
+        replaying || from_clean > 0,
+        "no draw of {count} started from a state that conforms: the batch compared none"
     );
 }

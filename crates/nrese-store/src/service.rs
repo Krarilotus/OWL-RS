@@ -34,7 +34,7 @@ pub(crate) use claim::{Evidence, RulesEntailment};
 
 mod receipt;
 mod system_store;
-pub(crate) use receipt::severity;
+pub(crate) use receipt::{Install, severity};
 pub use receipt::{Publication, Receipt, ReceiptKind, RecordPublication, ShaclCause, WriteEffect};
 pub use system_store::SystemStore;
 
@@ -659,6 +659,16 @@ impl Certificate {
         }
         *cell
     }
+
+    /// [`Self::ill_typed`] as far as a need before has found it out: no search, and no wait for
+    /// one that runs (`None` then too).
+    pub(crate) fn known_ill_typed(&self) -> IllTyped {
+        match self.ill_typed.as_ref()?.try_lock() {
+            Ok(cell) => *cell,
+            Err(std::sync::TryLockError::Poisoned(cell)) => *cell.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
 }
 
 /// The memory stop of one operation ([`StoreService::memory_stop`]).
@@ -1043,9 +1053,10 @@ impl StoreService {
                     None,
                 );
             }
-            None => tx.install(
+            None => tx.install_telling(
                 None,
                 Some(service.read_basis(None, generation, None, None, receipt)),
+                None,
             ),
         }
         drop(tx);
@@ -1121,10 +1132,10 @@ impl StoreService {
             PublicationBasis::of(tx.base()),
             receipt,
         );
-        tx.install_noted(
+        tx.install_telling(
             reading,
             Some(basis),
-            publication.map(|record| record.note(receipt)),
+            publication.map(|record| record.cell(receipt)),
         );
     }
 
@@ -1141,7 +1152,7 @@ impl StoreService {
         let reading = tx.reading();
         let Some(base) = record.filter(|c| c.exact) else {
             let receipt = self.republication_receipt(reading, reading);
-            tx.install_noted(
+            tx.install_telling(
                 reading,
                 Some(self.read_basis(
                     Self::without_verdict(record),
@@ -1150,7 +1161,7 @@ impl StoreService {
                     None,
                     receipt,
                 )),
-                publication.map(|record| record.note(receipt)),
+                publication.map(|record| record.cell(receipt)),
             );
             return;
         };
@@ -2055,7 +2066,7 @@ impl StoreService {
             self.republication_receipt(tx.reading(), reading)
         };
         let withheld = self.invalidate_held(writer, receipt)?;
-        tx.install(reading, withheld);
+        tx.install_telling(reading, withheld, None);
         Ok(())
     }
 
@@ -2146,7 +2157,7 @@ impl StoreService {
         publication: Option<&RecordPublication>,
     ) -> StoreResult<u64> {
         self.refuse_on_replica()?;
-        let mut rematerialisation = self.engine.try_rematerialisation()?;
+        let rematerialisation = self.engine.try_rematerialisation()?;
         self.forget_marker(rematerialisation.writer())?;
         #[cfg(test)]
         hooks::run(&hooks::BEFORE_CLEAR_PUBLICATION);
@@ -2154,18 +2165,17 @@ impl StoreService {
         let record = publication.unwrap_or(&own);
         let base = rematerialisation.base();
         let bare = Certificate::bare(base, false) && !self.dl.active();
-        let basis: Option<nrese_engine::Certificate> =
-            if bare && base.shares_equality(&base.stored()) {
-                base.certificate().cloned()
-            } else {
-                let receipt = self.rebuild_receipt();
-                rematerialisation.note_publication(record.note(receipt));
-                let generation = self.supports.generation();
-                let basis = self.read_basis(None, generation, None, None, receipt);
-                Some(basis.under((false, false)))
-            };
+        let (basis, told) = if bare && base.shares_equality(&base.stored()) {
+            (base.certificate().cloned(), None)
+        } else {
+            let receipt = self.rebuild_receipt();
+            let generation = self.supports.generation();
+            let basis = self.read_basis(None, generation, None, None, receipt);
+            let basis: nrese_engine::Certificate = basis.under((false, false));
+            (Some(basis), Some(record.cell(receipt)))
+        };
         let finished = (rematerialisation.prepare(Vec::new(), None, basis.clone()))
-            .and_then(|prepared| prepared.adopt(basis));
+            .and_then(|prepared| prepared.adopt(basis, told));
         let finished = record.told(finished.map_err(StoreError::from))?;
         self.dl.set_active(false, false);
         Ok(finished.summary().inferred_deleted)
@@ -3991,7 +4001,7 @@ impl StoreService {
         if let Some(withheld) = withheld {
             tx.vouch(withheld);
         }
-        tx.note_publication(publication.note(receipt));
+        tx.tell(publication.cell(receipt));
         let summary = tx.commit()?;
         #[cfg(test)]
         hooks::run(&hooks::AFTER_WRITE_PUBLICATION);
@@ -4237,8 +4247,9 @@ impl StoreService {
     /// minimal sets of asserted statements it follows from, as `mode` asks
     /// ([`crate::reasoning::justify_fact`]). `None` if the rules don't hold it;
     /// [`StoreError::Incomplete`] if they do and the search found none within its limits. Under
-    /// `owl2-dl` OWL 2 DL may have justifications the rules don't know, so only [`One`] can be
-    /// complete. `Core` and `Union` aren't sound there, nor where a limit cut the search. Whether
+    /// `owl2-dl` OWL 2 DL may have justifications the rules don't know: only [`One`] can be
+    /// complete then, and `Core` and `Union` aren't sound; nor where a limit cut the search. Of a
+    /// membership on the rules' route they know every one (`why_not_every_reason`). Whether
     /// OWL 2 DL entails the statement is [`Self::explain_held`]'s to say.
     /// Requires a grant to read every graph.
     ///
@@ -4252,20 +4263,22 @@ impl StoreService {
     ) -> StoreResult<Option<StatementJustification>> {
         scope.require_explanation_access()?;
         let program = program.into();
-        let (under_dl, _) = self.dl().mode_of(&program);
+        let dl = self.dl().mode_of(&program);
         let snapshot = self.explanation_snapshot();
-        self.justify_statement_at(&snapshot, under_dl, program, statement, mode)
+        self.justify_statement_at(&snapshot, dl, program, statement, mode)
     }
 
-    /// [`Self::justify_statement`] at `snapshot`, for a reader of every graph.
+    /// [`Self::justify_statement`] at `snapshot`, for a reader of every graph; whether the
+    /// statement is asked under `owl2-dl`, and beside user rules.
     pub(crate) fn justify_statement_at(
         &self,
         snapshot: &Snapshot,
-        under_dl: bool,
+        (under_dl, user_rules): (bool, bool),
         program: nrese_reasoner::RuleProgram,
         statement: [nrese_rdf::TermRef<'_>; 3],
         mode: crate::reasoning::JustificationMode,
     ) -> StoreResult<Option<StatementJustification>> {
+        use crate::dl::explain::{PART, stands_alone, why_not_every_reason};
         let envelope = self.explanation_envelope();
         self.view_of(snapshot, None, || envelope.clone(), None)?;
         let regime = nrese_sparql::Regime::of_ruleset(&program.name());
@@ -4273,19 +4286,30 @@ impl StoreService {
         let Some(fact) = Self::fact_of(snapshot, statement) else {
             return Ok(None);
         };
+        // `one` asks for no more than it gets.
+        let of_all = under_dl && mode != crate::reasoning::JustificationMode::One;
+        let beyond = of_all
+            .then(|| why_not_every_reason(snapshot, user_rules, statement))
+            .flatten();
         let found = self.proof_within(|stop| {
-            nrese_reasoner::engine::justify_fact_until(&program, snapshot, fact, mode, None, stop)
+            let stands = |set: &[[u64; 3]]| stands_alone(snapshot, set, stop);
+            let stands =
+                (of_all && beyond.is_none()).then_some(&stands as &dyn Fn(&[[u64; 3]]) -> bool);
+            nrese_reasoner::engine::justify_fact_until(
+                &program, snapshot, fact, mode, None, stands, stop,
+            )
         })?;
         let found = (found.transpose())
             .map_err(|exhausted| self.unexplained(snapshot, regime, "rules", exhausted))?;
         Ok(found.map(|answer| {
+            let beyond = beyond.or_else(|| (!answer.stand).then(|| PART.to_owned()));
             let claim = self.assess(
                 Revision::Committed(snapshot),
                 Evidence::Justified {
                     regime,
                     mode,
                     cut: !answer.complete,
-                    under_dl,
+                    beyond,
                     open: Vec::new(),
                 },
             );
@@ -4591,7 +4615,7 @@ impl StoreService {
         self.refuse_on_replica()?;
         let rules = &self.program(program.into());
         let started = std::time::Instant::now();
-        let mut rematerialisation = self.engine.try_rematerialisation()?;
+        let rematerialisation = self.engine.try_rematerialisation()?;
         let asserted = rematerialisation
             .base()
             .len_in(nrese_engine::ReadModel::Asserted);
@@ -4748,9 +4772,8 @@ impl StoreService {
         let record = record.under(mode);
         let own = RecordPublication::default();
         let publication = publication.unwrap_or(&own);
-        rematerialisation.note_publication(publication.note(receipt));
         let finished = (rematerialisation.prepare(closure.inferred, reading, Some(record.clone())))
-            .and_then(|prepared| prepared.adopt(Some(record)));
+            .and_then(|prepared| prepared.adopt(Some(record), Some(publication.cell(receipt))));
         let finished = publication.told(finished.map_err(StoreError::from))?;
         self.dl.set_active(mode.0, mode.1);
         let summary = finished.summary();

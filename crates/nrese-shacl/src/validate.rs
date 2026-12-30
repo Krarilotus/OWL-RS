@@ -795,9 +795,13 @@ impl<'a, V: ReadView> Validator<'a, V> {
         matches.index(keys, self.resources)
     }
 
-    /// Whether a stop was met: the results made are then dropped before the validator (and
-    /// with it their charge) goes.
+    /// Whether a stop was met, or a read of the view ended early (recorded as the stop): the
+    /// results made are then dropped before the validator (and with it their charge) goes.
+    /// Asked once the reading is done, so that no report is made of an incomplete one.
     pub(crate) fn has_stopped(&self) -> bool {
+        if let Some(cut) = self.graph.cut_short() {
+            let _ = self.stop.set(cut);
+        }
         self.stop.get().is_some()
     }
 
