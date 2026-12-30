@@ -176,30 +176,10 @@ fn what_rdf_xml_cant_hold_is_an_error() {
     assert!(write(&parse("<http://e/s> <http://e/p> \"fine\" .")[0]).is_ok());
 }
 
-/// The names RDF/XML gives another meaning than a property's (RDF 1.1 XML Syntax §6.2.2 to
-/// §6.2.6): the syntax's own, `rdf:Description`, the withdrawn ones, and `rdf:li`, which an
-/// element has to stand for the next `rdf:_n`.
-const NO_PROPERTIES: [&str; 12] = [
-    "RDF",
-    "ID",
-    "about",
-    "parseType",
-    "resource",
-    "nodeID",
-    "datatype",
-    "Description",
-    "aboutEach",
-    "aboutEachPrefix",
-    "bagID",
-    "li",
-];
-
-/// The statement `ex:s rdf:NAME ex:o`, and one whose object is a triple term of it, `depth`
-/// terms deep.
-fn with_predicate(name: &str, depth: usize) -> Quad {
+/// The statement `ex:s PREDICATE ex:o`, inside `depth` triple terms.
+fn with_predicate(predicate: &str, depth: usize) -> Quad {
     let ex = |local: &str| NamedNode::new_unchecked(format!("http://e/{local}"));
-    let predicate = NamedNode::new_unchecked(format!("{}{name}", rdf::NAMESPACE));
-    let mut statement = Triple::new(ex("s"), predicate, ex("o"));
+    let mut statement = Triple::new(ex("s"), NamedNode::new_unchecked(predicate), ex("o"));
     for _ in 0..depth {
         statement = Triple::new(ex("t"), ex("says"), Term::from(statement));
     }
@@ -215,27 +195,44 @@ fn written(quad: &Quad) -> std::io::Result<Vec<u8>> {
     writer.finish()
 }
 
-/// A statement whose predicate can't be a property element is an error that names the
-/// predicate, also inside a triple term: written, it would read back as another statement or
-/// not at all.
+/// A statement whose predicate RDF/XML can't preserve is an error that names the predicate, also
+/// inside a triple term. RDF 1.1 XML Syntax reserves the names of its syntax, `rdf:Description`
+/// and the withdrawn ones (§7.2.2 to §7.2.6), and an `rdf:li` element stands for the next
+/// `rdf:_n` (§7.4).
 #[test]
-fn a_predicate_that_can_not_be_a_property_element_is_an_error() {
-    for name in NO_PROPERTIES {
+fn a_reserved_predicate_is_an_error_that_names_it() {
+    for name in [
+        "RDF",
+        "ID",
+        "about",
+        "parseType",
+        "resource",
+        "nodeID",
+        "datatype",
+        "Description",
+        "aboutEach",
+        "aboutEachPrefix",
+        "bagID",
+        "li",
+    ] {
+        let predicate = format!("{}{name}", rdf::NAMESPACE);
         for depth in 0..3 {
-            let error = written(&with_predicate(name, depth)).expect_err(name);
+            let error = written(&with_predicate(&predicate, depth)).expect_err(name);
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{name}");
-            let named = format!("<{}{name}>", rdf::NAMESPACE);
             let message = error.to_string();
-            assert!(message.contains(&named), "{name}, {depth} deep: {message}");
+            assert!(
+                message.contains(&format!("<{predicate}>")),
+                "{name}, {depth} deep: {message}"
+            );
         }
     }
 }
 
-/// Every other name of the RDF namespace is a property like any: it goes out and comes back the
-/// same, also inside a triple term. No name comes back as another.
+/// Any other name of the RDF namespace is a predicate like any, and so is a reserved name in
+/// another namespace: it goes out and comes back the same, also inside a triple term.
 #[test]
-fn a_name_of_the_rdf_namespace_comes_back_the_same_or_is_an_error() {
-    let others = [
+fn allowed_predicates_round_trip() {
+    let of_rdf = [
         "type",
         "value",
         "first",
@@ -268,23 +265,18 @@ fn a_name_of_the_rdf_namespace_comes_back_the_same_or_is_an_error() {
         "version",
         "lis",
         "abouts",
-    ];
-    for name in others.into_iter().chain(NO_PROPERTIES) {
+    ]
+    .map(|name| format!("{}{name}", rdf::NAMESPACE));
+    let of_another = ["http://e/li", "http://e/about"].map(str::to_owned);
+    for predicate in of_rdf.iter().chain(&of_another) {
         for depth in 0..3 {
-            let quad = with_predicate(name, depth);
-            let back = written(&quad).map(|text| {
-                let parser = RdfParser::from_format(RdfFormat::RdfXml).for_slice(&text);
-                parser.collect::<Result<Vec<_>, _>>().expect(name)
-            });
-            match back {
-                Ok(back) => assert_eq!(back, [quad], "{name}, {depth} deep"),
-                Err(error) => {
-                    assert!(
-                        NO_PROPERTIES.contains(&name),
-                        "{name}, {depth} deep: {error}"
-                    );
-                }
-            }
+            let quad = with_predicate(predicate, depth);
+            let text = written(&quad).expect(predicate);
+            let back: Vec<Quad> = RdfParser::from_format(RdfFormat::RdfXml)
+                .for_slice(&text)
+                .collect::<Result<_, _>>()
+                .expect(predicate);
+            assert_eq!(back, [quad], "{predicate}, {depth} deep");
         }
     }
 }

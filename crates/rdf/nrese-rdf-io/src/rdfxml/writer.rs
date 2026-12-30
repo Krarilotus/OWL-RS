@@ -5,9 +5,9 @@
 //! that is an XML name. Namespaces declared with prefixes go on `rdf:RDF`; others are
 //! declared on the property element itself. Blank nodes whose labels aren't XML names get
 //! names that are (an injective encoding). What XML 1.0 can't hold is an error rather than
-//! a silent loss: a statement in a named graph, a predicate with no XML name at its end or one
-//! that can't be a property element (`rdf:li`, `rdf:about` and the like), a character XML 1.0
-//! doesn't allow.
+//! a silent loss: a statement in a named graph, a character XML 1.0 doesn't allow, and a
+//! predicate RDF/XML can't preserve: one with no XML name at its end, a name RDF/XML reserves
+//! (`rdf:about` and the like), or `rdf:li`, whose element stands for the next `rdf:_n`.
 //!
 //! RDF 1.2 (only where the data needs it): a triple term is a property element with
 //! `rdf:parseType="Triple"` holding one description, and a directional literal carries
@@ -85,10 +85,10 @@ impl RdfXmlWriter {
             )));
         }
         let prefix = if namespace == RDF {
-            // An `rdf:li` element stands for the next `rdf:_n`.
+            // An `rdf:li` element is legal, but stands for the next `rdf:_n` (§7.4).
             if local == "li" || reserved_as_property(local) {
                 return Err(invalid(format!(
-                    "the predicate <{predicate}> can't be a property element in RDF/XML"
+                    "the predicate <{predicate}> can't be preserved in RDF/XML"
                 )));
             }
             Some("rdf")
@@ -290,8 +290,8 @@ pub(super) fn is_nc_name(name: &str) -> bool {
     chars.next().is_some_and(name_start) && chars.all(name_char)
 }
 
-/// Whether `rdf:local` can't be a property element's name (RDF 1.1 XML Syntax §6.2.2 to
-/// §6.2.6; the reader's check too).
+/// Whether `rdf:local` can't be a property element's name (RDF 1.1 XML Syntax §7.2.2 to
+/// §7.2.6; the reader's check too).
 pub(super) fn reserved_as_property(local: &str) -> bool {
     matches!(
         local,
