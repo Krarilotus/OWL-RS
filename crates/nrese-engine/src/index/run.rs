@@ -23,9 +23,10 @@ use crate::quad::{EncodedQuad, Key, Permutation};
 const PARALLEL_BUILD_THRESHOLD: usize = 16 * 1024;
 
 /// Commits that delete nothing and insert at least this many statements are built as a load
-/// builds ([`Run::from_commit`]); below it, into a named graph above all, the one sort and
-/// the derivations cost more time than the orders sorted side by side.
-pub(crate) const COMMIT_LOAD_THRESHOLD: usize = 100_000;
+/// builds ([`Run::from_commit`]). Many graphs decided it: past 256 of them the orders that
+/// can't be derived are sorted one after another, which below this costs more time than
+/// the delta's orders sorted side by side.
+pub(crate) const COMMIT_LOAD_THRESHOLD: usize = 200_000;
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct PermutationRun {
