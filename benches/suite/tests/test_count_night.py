@@ -140,10 +140,11 @@ class Job(unittest.TestCase):
                 self.assertEqual(("--cache-bytes" in args, "--empty-cache" in args), ("cache" in cache, emptied))
 
     def test_the_data_files_names_have_one_length_however_many_there_are(self):
-        with mock.patch.object(night.subprocess, "run"):
-            files = night.generate(night.listed(), Path("work"))
-        self.assertGreater(len(files), 10)
-        self.assertEqual((len({file.stem for file in files.values()}), len({len(file.stem) for file in files.values()})), (len(files), 1))
+        for rows in (night.listed(), {str(n): {"data": f"social people={n}"} for n in range(60)}):
+            with mock.patch.object(night.subprocess, "run"):
+                files = night.generate(rows, Path("work"))
+            self.assertGreater(len(files), 10)
+            self.assertEqual((len({file.stem for file in files.values()}), len({len(file.stem) for file in files.values()})), (len(files), 1))
 
     def test_a_load_says_how_many_statements_of_its_file_can_t_be_read(self):
         """night.toml: `quarantined` has at least so many in `data`, and twice as many in `twice`."""

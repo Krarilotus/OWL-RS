@@ -162,6 +162,12 @@ two-searches = { case = "two-searches", crates = "query", query = "two-searches/
 replace-short = { case = "replace-short", crates = "query", query = "replace-short/replace", data = "labels rows=5000", calls = 1, compare = "bag", rows = 1, value = "272626", route = ["group"], bound = -0.95 }
 fits = { case = "fits", crates = "query", query = "fits/both", data = "pages rows=0 both=131072", args = ["--reason", "rdfs"], after = "one", fits = 2760000, compare = "bag", rows = 131072, route = ["scan"] }
 geo-within = { case = "geo4-relations", crates = "query", query = "geo4-relations/graphvar-tp", data = "geo4 points=10000", calls = 500, compare = "bag", rows = 1, value = "34", route = ["graph", "bgp"] }
+# Queries that hold much of a small store at once, on one thread: each has to be answered under its limit.
+room-search-sorted = { case = "room", crates = "query", query = "room/search-sorted", data = "room texts=4000", fits = 132000, compare = "answers", rows = 3, route = ["text search", "sideways"] }
+room-search-joined = { case = "room", crates = "query", query = "room/search-joined", data = "room texts=4000", fits = 361000, compare = "bag", rows = 4000, route = ["text search", "join"] }
+room-lateral-after-group = { case = "room", crates = "query", query = "room/lateral-after-group", data = "room rows=2000", fits = 225000, compare = "bag", rows = 1, value = "2000", route = ["lateral", "group"] }
+room-constructed = { case = "room", crates = "query", query = "room/constructed", data = "room rows=1100 long=20000", fits = 770000, compare = "bag", rows = 1100, route = ["union", "bind"] }
+room-grouped = { case = "room", crates = "query", query = "room/grouped", data = "room rows=12000 long=60000", fits = 1462000, compare = "bag", rows = 5, route = ["union", "group"] }
 rules-commit = { crates = "reason", landing = "commit" }
 request = { crates = "request", landing = "request" }
 lookup = { crates = "request", landing = "lookup" }
