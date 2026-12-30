@@ -77,7 +77,7 @@ pub(super) struct Shape {
 
 /// What a triple pattern or a path step reads, as [`Analysis::reads`] keeps it, in the query's
 /// own strings.
-type Read<'a> = (Option<&'a str>, Option<&'a str>);
+pub(crate) type Read<'a> = (Option<&'a str>, Option<&'a str>);
 
 pub(super) fn owned((predicate, class): Read<'_>) -> (Option<String>, Option<String>) {
     (predicate.map(str::to_owned), class.map(str::to_owned))
@@ -969,15 +969,11 @@ fn denied_path(path: &PropertyPathExpression) -> Option<String> {
     }
 }
 
-/// The predicates `query` reads, by [`analyse`]'s steps but its own walk (no shape built),
-/// each once, `None` for any (a variable predicate, a negated property set, DESCRIBE),
-/// `rdf:type` aside: no annotation is a class assertion.
-pub(super) fn predicates(query: &Query) -> Vec<Option<String>> {
+/// What the patterns and paths in `pattern` read, those in `EXISTS` and subqueries included: the
+/// predicate (`None`: any), and the class of an `rdf:type` read that names one.
+pub(crate) fn reads_of(pattern: &GraphPattern) -> Vec<Read<'_>> {
     let mut reads = Vec::new();
-    if matches!(query, Query::Describe { .. }) {
-        reads.push((None, None));
-    }
-    pattern_of(query).find(&mut |node| {
+    pattern.find(&mut |node| {
         match node {
             Node::Pattern(GraphPattern::Bgp { patterns }) => {
                 reads.extend(patterns.iter().map(pattern_reads));
@@ -987,6 +983,18 @@ pub(super) fn predicates(query: &Query) -> Vec<Option<String>> {
         }
         false
     });
+    reads
+}
+
+/// The predicates `query` reads, by [`analyse`]'s steps but its own walk (no shape built),
+/// each once, `None` for any (a variable predicate, a negated property set, DESCRIBE),
+/// `rdf:type` aside: no annotation is a class assertion.
+pub(super) fn predicates(query: &Query) -> Vec<Option<String>> {
+    let mut reads = Vec::new();
+    if matches!(query, Query::Describe { .. }) {
+        reads.push((None, None));
+    }
+    reads.extend(reads_of(pattern_of(query)));
     let reads = reads.into_iter().map(|(p, _)| p);
     let mut reads: Vec<_> = reads.filter(|p| *p != Some(RDF_TYPE)).collect();
     reads.sort_unstable();

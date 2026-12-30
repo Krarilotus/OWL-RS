@@ -22,6 +22,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import signal
 import statistics
@@ -291,8 +292,8 @@ def passes(records_of=None, blocks=2, layouts=None, sides=SIDES, order_of=None):
 
 def round_layouts(k, blocks=2):
     """The layouts round K's blocks ran, as passes() takes them: round 1 (k 0) the plain build, a
-    confirmation every side's layout-2 build (benches/PROTOCOL.md §5, confirmation rounds)."""
-    return [2] * blocks if k else None
+    confirmation every side's build in a link order of its own (benches/PROTOCOL.md §5, confirmation rounds)."""
+    return [k + 1] * blocks if k else None
 
 
 def run_gate(ps, sides=("cand", "base", "main"), require=("base", "main"), **kw):
@@ -579,8 +580,7 @@ class Rounds(unittest.TestCase):
     GUARDS = {"passed": True, "errors": [], "guards": 81}
 
     def round_(self, factor, k=0, **kw):
-        if k:  # a confirmation round times every side's layout-2 build (PROTOCOL.md §5)
-            kw.setdefault("layouts", [2, 2])
+        kw.setdefault("layouts", round_layouts(k))
         return run_gate(passes(slower(factor), **kw), context={**CONTEXT, "round": k})
 
     def test_a_loss_needs_two_rounds_and_the_family_s_holm(self):
@@ -660,6 +660,11 @@ class Rounds(unittest.TestCase):
                         job = gate_module.confirm_job([summary], "C:/repo", measure=measure)
                     n = len([s for s in job["steps"] if s[2] == "block"])
                     self.assertEqual(n % sides, 0, (cand, main, calibrated, n))
+                    rotating = {**summary, "context": {**summary["context"], "layouts": 3}}
+                    with patch.object(gate_module, "checkout_rev", return_value="x"):
+                        steps = gate_module.confirm_job([rotating], "C:/repo", measure=measure)["steps"]
+                    run = [s[5] for s in steps if s[2] == "block"]
+                    self.assertEqual((set(run), len(run) % sides), ({"1", "2", "3"}, 0), "SPEC layouts: every one, whatever the sides")
                     self.assertGreaterEqual(n, calibrated or gate_module.CONFIRM_BLOCKS[0])
 
     def test_a_hypothesis_no_round_compared_is_never_a_pass(self):
@@ -752,27 +757,131 @@ class Rounds(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 gate_module.confirm_job([hostless], "C:/repo")
 
-    def test_a_one_layout_gate_confirms_on_each_side_s_layout_2_build(self):
+    def test_each_confirmation_round_builds_and_times_a_link_order_of_its_own(self):
         """Spec (benches/PROTOCOL.md §5, confirmation rounds): a gate of one layout times round 1 on
-        the plain build and its confirmation on every side's layout-2 build, which the confirmation
-        builds first, after its run's attempt is recorded (plan-cases) and before any block."""
+        the plain build and each confirmation on every side's build in one link order drawn for that round,
+        which the round builds first, after its run's attempt is recorded (plan-cases) and before any block."""
+        def planned(rounds):
+            with patch.object(gate_module, "checkout_rev", lambda checkout, cand, harness: harness):
+                steps = gate_module.confirm_job(rounds, "C:/repo")["steps"]
+            builds = [s for s in steps if s[:2] == ["bash", "-c"] and "release-gate.sh build" in s[2]]
+            blocks = [s for s in steps if s[2] == "block"]
+            self.assertEqual(sorted(s[-1] for s in builds), sorted({REVS["cand"], REVS["base"], REVS["main"]}))
+            self.assertEqual(steps[0][2], "plan-cases")
+            self.assertLess(max(steps.index(s) for s in builds), min(steps.index(s) for s in blocks))
+            (order,) = {re.search(r"GATE_ORDERS=(\d+) ", s[2])[1] for s in builds}
+            self.assertEqual({s[5] for s in blocks}, {order}, "SPEC fresh-order: every block of every side")
+            return int(order)
         first = self.round_(1.08)
+        self.assertEqual(gate_module.orders_of(first["verified_binary_hashes"]), {"1"}, "SPEC fresh-order: round 1 is the plain build")
+        order = planned([first])
+        self.assertEqual(planned([json.loads(json.dumps(first))]), order, "SPEC fresh-order: read back from its file, the same")
+        self.assertGreater(order, 1)
+        self.assertEqual(planned([first]), order, "SPEC fresh-order: the same rounds, the same order: a job written again draws no second time")
+        self.assertNotEqual(planned([self.round_(1.08, blocks=3)]), order, "SPEC fresh-order: another gate, another order")
+
+    def test_a_confirmation_has_its_host_alone_only_from_its_first_block(self):
+        """Spec (benches/PROTOCOL.md §5, confirmation rounds): "The builds run beside other work; the round has its host
+        alone from its first block." """
         with patch.object(gate_module, "checkout_rev", lambda checkout, cand, harness: harness):
-            steps = gate_module.confirm_job([first], "C:/repo")["steps"]
-        builds = [s for s in steps if s[:2] == ["bash", "-c"] and "GATE_LAYOUTS=2 " in s[2]
-                  and "release-gate.sh build" in s[2]]
-        self.assertEqual(sorted(s[-1] for s in builds), sorted({REVS["cand"], REVS["base"], REVS["main"]}))
-        blocks = [s for s in steps if s[2] == "block"]
-        self.assertEqual({s[5] for s in blocks}, {"2"})
-        self.assertEqual(steps[0][2], "plan-cases")
-        self.assertLess(max(steps.index(s) for s in builds), min(steps.index(s) for s in blocks))
+            job = gate_module.confirm_job([self.round_(1.08)], "C:/repo")
+        alone = [s for k, s in enumerate(job["steps"]) if k not in job["untimed_steps"]]
+        self.assertEqual((job["class"], alone[0][2:4]), ("exclusive", ["block", "1"]))
+        self.assertEqual(alone, job["steps"][len(job["untimed_steps"]):], "SPEC alone: every step from there on")
+        self.assertEqual([s for s in alone if "release-gate.sh build" in s[2]], [])
+        self.assertEqual(len(job["step_needs"]), len(job["untimed_steps"]))
+        for needs in job["step_needs"]:
+            self.assertGreater(needs["ram_gb"], 4.2)  # what a build took (paired looks, 26 December 2026)
+            self.assertLess(needs["cores"], job["requires"]["cores"], "SPEC beside other work")
+            self.assertEqual(int(job["env"]["CARGO_BUILD_JOBS"]), needs["cores"], "it takes no more than it asks")
+
+    def test_a_harness_that_knows_order_2_alone_gets_no_job_in_another(self):
+        with tempfile.TemporaryDirectory(dir=isolation.SCRATCH, ignore_cleanup_errors=True) as tmp:
+            gate_file = Path(tmp, "benches/fast/release_gate.py")
+            gate_file.parent.mkdir(parents=True)
+            gate_file.write_text("import x\nCONFIRM_LAYOUT = 2\n", encoding="utf-8")
+            (older,) = isolation.repo(Path(tmp), 1)
+            with patch.object(gate_module, "checkout_rev", lambda checkout, cand, harness: harness), \
+                    self.assertRaisesRegex(SystemExit, "link order 2 alone"):
+                gate_module.confirm_job([{**self.round_(1.08), "harness": older}], tmp)
+
+    def test_no_link_order_of_an_earlier_round_is_drawn_again(self):
+        # Two orders to draw from: with one of them used, the other is drawn, whatever the rounds hold.
+        with patch.object(gate_module.paired, "SEEDS", 3):
+            for used, left in ((2, 3), (3, 2)):
+                for factor in (1.07, 1.08, 1.09, 1.1):
+                    rounds = [self.round_(factor), self.round_(factor, 1, layouts=[used, used])]
+                    self.assertEqual(gate_module.fresh_order(rounds), left)
+
+    def test_a_round_given_twice_neither_confirms_itself_nor_pushes_a_later_one_out(self):
+        first = self.round_(1.08)
+        second, third = self.round_(1.08, 1), self.round_(1.08, 2)
+        landed = {**self.round_(1.08, 1, layouts=[1, 1]), "landing": True}
+        self.assertNotIn("not each one from 0 on once", gate_module.verdict([landed], self.W3C, self.GUARDS)[1], "a landing's one report")
+        for given in ([first, first], [first, first, second, third], [first, third], [second, third], [landed, landed]):
+            with self.subTest(rounds=[r["context"]["round"] for r in given]):
+                word, text = gate_module.verdict(given, self.W3C, self.GUARDS)
+                self.assertEqual(("confirmed loss" in text, "not each one from 0 on once" in text, word), (False, True, False), text)
+
+    def test_the_printed_command_names_only_rows_that_a_look_can_time(self):
+        # Each refused row alone would make the paired look refuse the whole command (paired_plan()).
+        catalog = gate_module.cases_registry.load()
+        listed = [f"base|{row}" for row in ("lab-olympics|time/q06-text-filter", "lab-olympics|time/q99", "dl-transitive|time/saturate", "el-classify-endpoint|time/request",
+                                            "commits-disk|time/--store {scratch}/store", "no-such-case|time/_")]
+        part = [{"candidate": {"revision": REVS["cand"]}, "baselines": {"base": REVS["base"]}, "harness": HARNESS, "family": listed,
+                 "context": {"host": "timed-host"}, "case_seconds": {"commits-disk": {"cand": 1.25, "base": 0.5}}}]
+        policy = gate_module.load_policy((ROOT / gate_module.POLICY_FILE).read_text(encoding="utf-8"))
+        *out, line = gate_module.look_lines([part], listed, policy)
+        self.assertEqual([re.search(r"no such look at: ([\w-]+): ", x)[1] for x in out], ["lab-olympics", "dl-transitive", "el-classify-endpoint", "no-such-case"])
+        argv = shlex.split(re.search("`(.*)`", line)[1])
+        with patch.object(sys, "argv", ["release_gate.py", *argv[2:]]), patch.object(gate_module, "paired_command", return_value=0) as taken:
+            self.assertEqual(gate_module.main(), 0)
+        args = taken.call_args.args[0]
+        self.assertEqual(args.row, ["lab-olympics=time/q06-text-filter", "commits-disk=time/--store {scratch}/store"])
+        self.assertEqual(args.seconds, ["lab-olympics=60.0", "commits-disk=1.2"], "SPEC look: no calibration is asked for")
+        controls = [{"case": c, "rows": [r.partition("=")[2] for r in args.row if r.startswith(f"{c}=")], "skips": "x", "changes": []} for c in args.control]
+        planned = gate_module.paired_plan({"reference": REVS["base"], "controls": controls, "failing": []}, catalog)
+        self.assertEqual([c["rows"] for c in planned["controls"]], [["time/q06-text-filter"], ["time/--store {scratch}/store"]])
+        self.assertEqual(len(gate_module.look_lines([part], listed[1:2], policy)), 1, "no command without a row")
+
+    def test_a_row_that_moves_with_the_build_is_said_to_and_a_lean_to_a_loss_gets_more_orders(self):
+        """Spec (benches/PROTOCOL.md §5, confirmation rounds): a row slower on one build and faster on another is no
+        confirmed loss, and none shown to be none. Where its rounds lean to a loss together it is called undecided and
+        the verdict gives the command that times it in more link orders; so it does for a confirmed loss."""
+        def said(*factors, **kw):
+            rounds = [self.round_(f, k, blocks=4, layouts=round_layouts(k, 4), **kw) for k, f in enumerate(factors)]
+            word, text = gate_module.verdict(rounds, self.W3C, self.GUARDS)
+            looks = [shlex.split(re.search("`(.*)`", line)[1]) for line in text.splitlines() if "in more link orders" in line]
+            return word, text, [{(a[k + 1]) for k in range(len(a)) if a[k] == "--row"} for a in looks], looks
+        row = {"lab-olympics=time/q06"}  # a fixture's row: the catalogue's case has none of that name
+        self.enterContext(patch.object(gate_module.paired, "required", lambda case, family, named: named))
+        for factors, lean in (((1.25, 0.9), True), ((0.9, 1.25, 1.0), True), ((1.1, 0.8), False)):
+            with self.subTest(factors):
+                word, text, rows, _ = said(*factors)
+                line = next(x for x in text.splitlines() if "moves with the build: lab-olympics against base: time/q06" in x)
+                self.assertEqual(("**undecided**" in line, rows), (lean, [row, row] if lean else []), f"SPEC moves\n{line}")
+                self.assertRegex(line, r"the plain build x\S+ \[.*; link order 2 x")
+                self.assertNotIn("confirmed loss", text)
+                self.assertIsNone(word, "SPEC moves: it blocks nothing by itself")
+        word, text, rows, looks = said(1.1, 1.1)
+        self.assertEqual((word, rows), (False, [row, row]), "SPEC look: a confirmed loss")
+        self.assertNotIn("moves with the build", text)
+        self.assertRegex(text, r"\*\*confirmed loss\*\*: .*the plain build x1\.\d+ \[.*; link order 2 x1\.")
+        self.assertEqual(sorted(a[a.index("--base") + 1] for a in looks), sorted([REVS["base"], REVS["main"]]))
+        self.assertEqual({(a[a.index("--host") + 1], a[a.index("--orders") + 1], a[a.index("--within") + 1]) for a in looks}, {("timed-host", "11", "3")})
+        # The gate's own parser takes the command as it stands.
+        with patch.object(sys, "argv", ["release_gate.py", *looks[0][2:]]), patch.object(gate_module, "paired_command", return_value=0) as taken:
+            self.assertEqual(gate_module.main(), 0)
+        self.assertEqual((taken.call_args.args[0].control, taken.call_args.args[0].row), (["lab-olympics"], ["lab-olympics=time/q06"]))
+        self.assertNotIn("moves with the build", said(1.1, 1.0)[1], "one round that shows nothing is no move")
 
     def test_the_verdict_takes_no_confirmation_from_a_plain_build_round(self):
         """Spec (benches/PROTOCOL.md §5, confirmation rounds): the verdict refuses a confirmation round
-        whose passes didn't verify every side's layout-2 build before any round is combined, whatever
-        its own report said: a round 2 timed on the plain builds (its report's check off), one whose
-        report records no builds (a harness from before the check), one whose layout 2 kept one of round
-        1's timed binaries (a build script that copied it), one missing a timed side, and one declaring a
+        whose passes didn't verify every side's build in one link order of its own before any round is combined,
+        whatever its own report said: a round 2 timed on the plain builds (its report's check off), one whose
+        report records no builds (a harness from before the check), one whose build kept one of round
+        1's timed binaries (a build script that copied it), one missing a timed side, one whose sides ran two
+        link orders, and one declaring a
         side round 1 timed apart as another's build confirm no loss; a round 2 that moved every timed
         binary of every side does."""
         tools = [f"release/examples/{t}" for t in ("perf_lab", "tableau_consistency", "context_classify", "classify")]
@@ -795,15 +904,25 @@ class Rounds(unittest.TestCase):
         kept = recorded(self.round_(1.08, 1), built(2, kept=("release/examples/classify",)))
         missing = recorded(self.round_(1.08, 1), built(2, sides=("cand", "base")))
         folded = {**missing, "baselines": {**missing["baselines"], "main": REVS["base"]}}
+        apart = recorded(self.round_(1.08, 1), {**built(2, sides=("cand", "base")), **built(3, sides=("main",))})
         # The correct round 2, only declaring a gate of two layouts, which rotates and so would ask nothing here.
         rotating = {**moved, "context": {**moved["context"], "layouts": 2}}
         for name, second in (("plain", plain), ("older", older), ("server copied", copied), ("classifier copied", kept),
-                             ("side missing", missing), ("side folded", folded), ("layouts changed", rotating)):
+                             ("side missing", missing), ("side folded", folded), ("two orders", apart), ("layouts changed", rotating)):
             with self.subTest(name):
                 word, text = gate_module.verdict([first, second], self.W3C, self.GUARDS)
                 self.assertNotIn("confirmed loss", text)
                 self.assertIs(word, False)
                 self.assertIn("confirmation round 1", text)
+        with self.subTest("a third round"):  # in a link order of its own, with no program of an earlier round's
+            third = recorded(self.round_(1.08, 2), built(3))
+            self.assertIn("**confirmed loss**", gate_module.verdict([first, moved, third], self.W3C, self.GUARDS)[1])
+            again = recorded(self.round_(1.08, 2), built(2))
+            of_second = {s: {"3": {**tools_, "release/nrese-server": f"{s}-release/nrese-server-l2"}} for s, by in built(3).items() for tools_ in by.values()}
+            for third, said in ((again, "link order 2 is an earlier round's"), (recorded(self.round_(1.08, 2), of_second), "release/nrese-server is an earlier round's build")):
+                word, text = gate_module.verdict([first, moved, third], self.W3C, self.GUARDS)
+                self.assertIn(said, text)
+                self.assertIs(word, False)
         with self.subTest("no valid layout count"):  # both rounds declaring one, a copied server behind it
             def invalid(r):
                 return {**r, "context": {**r["context"], "layouts": -1}}
@@ -813,12 +932,12 @@ class Rounds(unittest.TestCase):
 
     def test_a_confirmation_round_that_timed_the_plain_build_is_refused(self):
         """Spec (benches/PROTOCOL.md §5, confirmation rounds): a release gate's confirmation round
-        (round 1 or later of a one-layout gate) counts only when every side's passes verified its
-        layout-2 build: decided by the builds' recorded layout and hashes, not by the time. Round 1
+        (round 1 or later of a one-layout gate) counts only when every side's passes verified its build
+        in the round's link order: decided by the builds' recorded layout and hashes, not by the time. Round 1
         (round 0) runs the plain build."""
         plain = run_gate(passes(slower(1.0)), context={**CONTEXT, "round": 1}, confirm_layout=True)
         self.assertEqual([e for e in plain["errors"] if e.startswith("confirmation round")],
-                         [f"confirmation round 1: {side} ran its builds of layout 1, not its layout-2 build"
+                         [f"confirmation round 1: {side} ran its plain build, not one in the round's link order"
                           for side in ("base", "cand", "main")])
         self.assertFalse(plain["passed"])
         shuffled = run_gate(passes(slower(1.0), layouts=[2, 2]), context={**CONTEXT, "round": 1}, confirm_layout=True)
@@ -1448,7 +1567,7 @@ class Verdicts(unittest.TestCase):
         passed, text = gate_module.verdict([here], w3c, ok)
         self.assertFalse(passed)
         self.assertIn("NOT timed anywhere: bsbm-bi-100m", text)
-        big = {**here, "planned": ["bsbm-bi-100m"], "elsewhere": {}, "context": {**CONTEXT, "host": "dev-a-wsl"}}
+        big = {**here, "planned": ["bsbm-bi-100m"], "elsewhere": {}, "context": {**CONTEXT, "host": "dev-a-wsl", "prefix": "rg-cccccccc-big"}}
         self.assertIsNone(gate_module.verdict([here, big], w3c, ok)[0])  # nothing blocks: undecided
 
     def test_a_series_the_candidate_lost_blocks(self):

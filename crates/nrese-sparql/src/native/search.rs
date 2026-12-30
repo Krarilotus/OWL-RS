@@ -78,9 +78,12 @@ use nrese_exec::{IdTable, Reservation, UNDEF};
 
 use crate::dataset::GraphSet;
 
+use partners::Partners;
+
 use super::{Context, GraphScope, NativeResult, Solutions};
 
 mod names;
+mod partners;
 
 pub(super) use names::{held_apart, held_names, hold, holds, settle, unmark};
 
@@ -201,6 +204,14 @@ pub(super) fn names_call(iri: &str) -> bool {
 /// Whether `triple` is a statement's though it names an option: no search gives its score to a blank node.
 pub(super) fn is_stated(triple: &TriplePattern) -> bool {
     luc(triple) == Some("score") && matches!(triple.object, TermPattern::BlankNode(_))
+}
+
+/// Whether a pattern with the predicate `iri` may be computed, not read as statements: a text or
+/// vector search's, or a GeoSPARQL relation (answered from the geometries too).
+pub fn may_be_computed(iri: &str) -> bool {
+    names_search(iri)
+        || iri.starts_with(nrese_engine::vector::NAMESPACE)
+        || iri.starts_with(super::spatial::GEO)
 }
 
 /// Whether a pattern with the predicate `iri` finds a literal as its subject: a text search's
@@ -374,6 +385,43 @@ fn owned(triples: &[TriplePattern], call: fn(&TriplePattern) -> bool) -> HashMap
         }
     }
     owned
+}
+
+/// Whether the text of `triples` says what each search asks for, whatever values come from outside: no word, limit or property is
+/// a name; and in each vocabulary all searches and their scores and options are on one node, or there are none of one of both,
+/// for two names may be one node, which decides whose an option is. A predicate from outside may be a search's.
+pub(super) fn one_node(triples: &[TriplePattern]) -> bool {
+    let written =
+        |term: &TermPattern| !matches!(term, TermPattern::Variable(_) | TermPattern::BlankNode(_));
+    // A score or a rank is what a search gives, whatever its name.
+    let asks = |t: &TriplePattern| match (luc(t), bds(t)) {
+        (Some("score" | "snippet"), _) | (_, Some("relevance" | "rank")) => false,
+        (luc, bds) => luc.is_some() || bds.is_some() || is_jena(t),
+    };
+    let whole = |t: &TriplePattern| match list(&t.object, triples) {
+        Some((items, _)) => items.iter().all(written),
+        None => written(&t.object),
+    };
+    triples.iter().all(|t| !asks(t) || whole(t))
+        && [true, false].into_iter().all(|lucene| {
+            let option = |t: &TriplePattern| match (&t.predicate, luc(t), bds(t)) {
+                (NamedNodePattern::Variable(_), ..) => Some(false),
+                (_, Some(name), _) => (lucene && name != "snippet").then_some(name == "score"),
+                (_, _, Some(name)) => (!lucene).then_some(name != "search"),
+                _ => (lucene && is_jena(t)).then_some(false),
+            };
+            let on = |options: bool| {
+                let lists: &[TriplePattern] = if options { &[] } else { triples };
+                triples
+                    .iter()
+                    .filter(move |t| option(t) == Some(options))
+                    .map(move |t| node(t, lists))
+            };
+            let Some(search) = on(false).next() else {
+                return true;
+            };
+            on(true).next().is_none() || on(false).chain(on(true)).all(|node| node == search)
+        })
 }
 
 /// Puts each option right behind its search: a value put in may give two nodes one name, and then only the order says
@@ -750,16 +798,10 @@ impl Context<'_> {
         }
         let full = |tables: &[Solutions]| tables.iter().all(|t| !t.table.is_empty());
         if !full(&tables) {
-            // No row comes of it, whatever the triples hold: they aren't read, nor is a condition asked.
             filters.clear();
-            if self.trace.is_some() {
-                let detail = format!("{} pattern(s): a table before them is empty", triples.len());
-                self.note("not read", detail, None, 0, std::time::Instant::now());
-            }
-            let mut vars: Vec<Variable> = tables.iter().flat_map(|t| t.vars.clone()).collect();
-            vars.extend(triples.iter().flat_map(super::triple_variables));
-            tables.into_iter().for_each(|table| self.consumed(table));
-            return Ok(super::none_over(vars, &private));
+            let vars = triples.iter().flat_map(super::triple_variables).collect();
+            let why = "a table before them is empty";
+            return Ok(self.unread(tables, triples.len(), vars, why, &private));
         }
         let named = names::one_name(&mut triples, &tables, filters);
         // One table meets no other: its triples are read as they stand.
@@ -777,6 +819,13 @@ impl Context<'_> {
             for (order, _, triple, scan) in &mut patterns {
                 *scan = self.scan_pattern(triple);
                 order.1 = scan.as_ref().map_or(0, |s| self.counted(s));
+            }
+            if patterns.iter().any(|((_, count), ..)| *count == 0) {
+                filters.clear();
+                let held = patterns.iter().flat_map(|(_, vars, ..)| vars.clone());
+                let vars = held.chain(named.into_iter().map(|(x, _)| x)).collect();
+                let why = "one matches no statement";
+                return Ok(self.unread(tables, patterns.len(), vars, why, &private));
             }
             // Beside them: at most one variable is a table's or another pattern's between them.
             // Each variable with how many hold it, a table as two, a pattern once; and the places
@@ -833,29 +882,36 @@ impl Context<'_> {
         // An empty table first, then those that share the most variables, the fewest pairs. While
         // a third can restrict them, two are joined only for no more rows than the larger has;
         // where none can be, for twice as many, and so on: the least growth first.
-        let mut times = 1usize;
+        let rank = |tables: &[Solutions], a: usize, b: usize| {
+            let (one, other) = (&tables[a], &tables[b]);
+            // The few names of one looked up in the many of the other, which the join grew.
+            let (few, many) = if one.vars.len() < other.vars.len() {
+                (one, other)
+            } else {
+                (other, one)
+            };
+            let shared = few.vars.iter().filter(|v| many.column(v).is_some());
+            let (rows, others) = (one.table.len(), other.table.len());
+            let all = rows.saturating_mul(others);
+            let key = (all > 0, std::cmp::Reverse(shared.count()), all);
+            (key, rows.max(others))
+        };
+        let pairs = |tables: &[Solutions]| Partners::new(tables.len(), |a, b| rank(tables, a, b));
+        let (mut partners, mut times) = (pairs(&tables), 1usize);
         while tables.len() > 1 {
-            let two = (1..tables.len()).flat_map(|b| (0..b).map(move |a| (a, b)));
-            let mut pairs: Vec<_> = two
-                .map(|(a, b)| {
-                    let shared = super::shared_columns(&tables[a], &tables[b]).0.len();
-                    let (rows, others) = (tables[a].table.len(), tables[b].table.len());
-                    let (all, larger) = (rows.saturating_mul(others), rows.max(others));
-                    ((all > 0, std::cmp::Reverse(shared), all), larger, a, b)
-                })
-                .collect();
-            pairs.sort_unstable();
-            let mut met = false;
-            for &((_, _, all), larger, a, b) in &pairs {
-                let most = larger.saturating_mul(times);
-                let bound = pairs.len() > 1 && all > most;
-                let most = if bound { most } else { usize::MAX };
-                if self.meet(&mut tables, a, b, most)? {
-                    met = true;
-                    break;
-                }
+            let Some((((_, _, all), larger), a, b)) = partners.next(|a, b| rank(&tables, a, b))
+            else {
+                (partners, times) = (pairs(&tables), times.saturating_mul(2));
+                continue;
+            };
+            let most = larger.saturating_mul(times);
+            let bound = tables.len() > 2 && all > most;
+            if self.meet(&mut tables, a, b, if bound { most } else { usize::MAX })? {
+                partners.joined(a, b, |a, b| rank(&tables, a, b));
+                times = 1;
+            } else {
+                partners.refused(b, |a, b| rank(&tables, a, b));
             }
-            times = if met { 1 } else { times.saturating_mul(2) };
         }
         let last = tables.pop().expect("a search's table");
         let mut scans = Vec::with_capacity(patterns.len());
@@ -890,6 +946,25 @@ impl Context<'_> {
             .cloned()
             .collect();
         self.project(result, &named)
+    }
+
+    /// No row comes of `tables` and the `patterns` beside them over `vars`, whatever the others hold: they
+    /// aren't read, nor is a condition asked.
+    fn unread(
+        &self,
+        tables: Vec<Solutions>,
+        patterns: usize,
+        vars: Vec<Variable>,
+        why: &str,
+        private: &[Variable],
+    ) -> Solutions {
+        if self.trace.is_some() {
+            let detail = format!("{patterns} pattern(s): {why}");
+            self.note("not read", detail, None, 0, std::time::Instant::now());
+        }
+        let own: Vec<Variable> = tables.iter().flat_map(|t| t.vars.clone()).collect();
+        tables.into_iter().for_each(|table| self.consumed(table));
+        super::none_over(own.into_iter().chain(vars), private)
     }
 
     /// Joins the table at `b` to the one at `a`, before it, if that makes no more than `most`

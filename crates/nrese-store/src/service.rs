@@ -3997,7 +3997,8 @@ impl StoreService {
         )?;
         let cancellation = CancellationToken::new();
         let context = self.update_context(self.envelope(None), &cancellation);
-        let report = command.apply(&mut tx, requester, &context)?;
+        // No rules run with this write, so no inferred statement follows its operations.
+        let report = command.apply(&mut tx, requester, &context, &mut |_, _, _| Ok(()))?;
         if let Some(withheld) = withheld {
             tx.vouch(withheld);
         }

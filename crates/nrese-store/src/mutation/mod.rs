@@ -13,6 +13,7 @@ pub(crate) mod command;
 pub(crate) mod disposition;
 #[cfg(test)]
 mod dl_gate_memory_tests;
+mod early;
 mod error;
 pub(crate) mod evidence;
 mod pipeline;

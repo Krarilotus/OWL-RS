@@ -66,7 +66,7 @@ use super::{
     QueryEvaluationError, Solutions, unsupported,
 };
 
-const GEO: &str = "http://www.opengis.net/ont/geosparql#";
+pub(super) const GEO: &str = "http://www.opengis.net/ont/geosparql#";
 
 /// The properties from a geometry to its literals.
 const SERIALISATIONS: [&str; 3] = ["asWKT", "asGeoJSON", "asGML"];

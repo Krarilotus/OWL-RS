@@ -716,6 +716,8 @@ fn both_mount_readings_name_the_mount_a_handle_is_on() {
         assert_eq!(cgroup::mount_filled(basic, 7), None);
         assert_eq!(cgroup::mount_filled(libc::STATX_MNT_ID, 7), Some(7));
         assert_eq!(cgroup::mount_filled(basic | libc::STATX_MNT_ID, 7), Some(7));
+        // The bit without the field, as under QEMU's user-mode emulation: `fdinfo` is asked.
+        assert_eq!(cgroup::mount_filled(basic | libc::STATX_MNT_ID, 0), None);
     }
 }
 

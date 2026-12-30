@@ -23,6 +23,59 @@ fn engine_of(turtle: &str) -> Engine {
     engine
 }
 
+/// Spec: searches beside a statement that nothing in the data matches have no solution, over the same names as
+/// where something does (SPARQL 1.1 §18.3, a basic graph pattern): also beside rows found before, and where a
+/// condition holds one of their names to another. `:p` isn't in the data, or stands on another node only.
+#[test]
+fn searches_beside_a_statement_without_a_match_keep_their_names() {
+    let labels = ":a :label \"alpha\" . :b :label \"beta\" . :c :label \"alpha\" ; :q :a .";
+    let text = format!(
+        "PREFIX : <{E}> PREFIX text: <http://jena.apache.org/text#> SELECT * {{ VALUES ?x {{ :a :c }}
+         ?x text:query \"alpha\" . ?y text:query \"beta\" . ?x :p ?m . ?y :p ?n . ?n :of ?o }}"
+    );
+    let query = crate::compat::parse_query(&text, None).unwrap();
+    let pattern = crate::native::pattern_and_form(&query).0;
+    let bgp = pattern.find_local(|node| match node {
+        Node::Pattern(GraphPattern::Bgp { patterns }) => Some(patterns.clone()),
+        _ => None,
+    });
+    let bgp = bgp.expect("the group's triples");
+    let values = pattern.find_local(|node| match node {
+        Node::Pattern(values @ GraphPattern::Values { .. }) => Some(values.clone()),
+        _ => None,
+    });
+    let values = values.expect("the rows before");
+    let (m, n) = (Variable::new_unchecked("m"), Variable::new_unchecked("n"));
+    let same = names::hold(&n, Expression::Variable(m.clone()));
+    let found = |stated: &str, seeded: bool, held: bool| {
+        let engine = engine_of(&format!("@prefix : <{E}> . {labels} {stated}"));
+        let (snapshot, options) = (engine.snapshot(), crate::QueryOptions::default());
+        let ctx = Context::new(&snapshot, &options, None, None);
+        let read = |rows: NativeResult<Solutions>| rows.map_err(crate::QueryEvaluationError::from);
+        let seed = seeded.then(|| read(ctx.eval(&values)).unwrap());
+        let mut filters = Vec::from_iter(held.then(|| (&same, vec![n.clone(), m.clone()])));
+        let parts = split(&bgp).expect("two searches");
+        let found = read(ctx.searched(parts, seed, &mut filters)).unwrap();
+        assert!(filters.is_empty(), "each condition is done");
+        let mut names: Vec<String> = found.vars.iter().map(|v| v.as_str().to_owned()).collect();
+        names.sort();
+        (found.table.len(), names)
+    };
+    let all = ":a :p :m . :b :p :m . :m :of :o .";
+    for (seeded, held) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (rows, names) = found(all, seeded, held);
+        assert_eq!(rows, 1, "stated, seeded={seeded}, held={held}");
+        for less in ["", ":a :p :m . :b :p :m .", ":c :p :m . :m :of :o ."] {
+            let got = found(less, seeded, held);
+            assert_eq!(
+                got,
+                (0, names.clone()),
+                "{less:?}, seeded={seeded}, held={held}"
+            );
+        }
+    }
+}
+
 /// Whether `pattern` has a triple pattern with a variable predicate.
 fn variable_predicate(pattern: &GraphPattern) -> bool {
     pattern.find(&mut |node| {

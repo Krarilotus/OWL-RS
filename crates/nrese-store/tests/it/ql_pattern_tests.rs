@@ -3382,3 +3382,104 @@ fn a_value_put_in_leaves_two_searches_the_scores_they_have_with_it_written() {
     let first = &wrong[..wrong.len().min(6)];
     assert!(wrong.is_empty(), "{} of {asked}: {first:#?}", wrong.len());
 }
+
+/// Spec: docs/design/ql-rewriting.md §7: an answer that may miss rows says so. In an `EXISTS` the values from outside decide
+/// what a search asks for and whose a score is, unless the text says so; and as an `EXISTS` may stand under a negation, such an
+/// answer is `unsound`.
+#[test]
+fn an_exists_with_a_score_that_isnt_written_on_its_search_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("data.trig");
+    let data = ":a a :C ; :label \"alpha\" . :b :label \"beta\" .";
+    let trig = format!("{TRIG_PREFIXES}{}{data}", restrictions(AXIOMS));
+    std::fs::write(&file, trig).unwrap();
+    let config = StoreConfig {
+        ql_rewriting: nrese_store::QlRewritingMode::On,
+        ..StoreConfig::in_memory()
+    };
+    let store = loaded(&file, config, Ruleset::Owl2Rl);
+    store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
+    let read = "BIND(STR(?z) AS ?zz) FILTER(?zz != \"http://e/b\")";
+    let example = format!("?y :p _:m . ?z :p _:m ; luc:idx \"alpha\" . ?x luc:score ?r {read}");
+    // The pattern of an `EXISTS`, and whether the answer says so; it may have other reasons, a list's or a number's.
+    let (told, kept) = (true, false);
+    let cases = [
+        (example.clone(), told),
+        (format!("?w luc:idx \"beta\" . {example}"), told),
+        // A score on an IRI, or on a name that something else reads or that stands beside a node of its own.
+        ("?z luc:idx \"alpha\" . :a luc:score ?r".to_owned(), told),
+        (example.replace("STR(?z)", "CONCAT(STR(?z), STR(?x))"), told),
+        (
+            format!(":a :p _:m . ?x :p _:m ; luc:score ?r . ?y :p _:n . ?z :p _:n ; luc:idx \"alpha\" {read}"),
+            told,
+        ),
+        // Two searches, which may be of one node: the score is the last one's.
+        (":a luc:idx \"alpha\" . ?z luc:idx \"beta\" . ?x luc:score ?r FILTER(?r = 1)".to_owned(), told),
+        ("?z luc:idx \"alpha\" . ?y luc:idx \"beta\" . ?x luc:score ?r , ?t".to_owned(), told),
+        ("?z luc:idx \"alpha\" ; luc:score ?r . ?x luc:idx \"alpha\" ; luc:score ?t".to_owned(), told),
+        // One name from each of two levels.
+        (
+            "VALUES ?v { :b } FILTER EXISTS { :a luc:idx \"alpha\" . :b luc:idx \"beta\" . ?x luc:score ?r . ?v luc:score ?t }".to_owned(),
+            told,
+        ),
+        // Under a grouping, and on the right of a `MINUS`.
+        (
+            "{ SELECT ?z ?x { ?z luc:idx \"alpha\" . ?x luc:score ?r } GROUP BY ?z ?x HAVING(COUNT(*) = 1) }".to_owned(),
+            told,
+        ),
+        ("?z :label ?l MINUS { ?z luc:idx \"alpha\" . ?x luc:score ?r }".to_owned(), told),
+        // The other vocabularies, and a predicate that a value may make a search's.
+        ("(?z ?s) text:query \"alpha\" . ?x luc:score ?r".to_owned(), told),
+        ("?l bds:search \"alpha\" . ?z :label ?l . ?x bds:relevance ?r".to_owned(), told),
+        ("?l bds:search \"alpha\" ; bds:rank ?r . ?m bds:search \"beta\" . ?z :label ?l , ?m".to_owned(), told),
+        ("?z ?q \"alpha\" . ?x luc:score ?r".to_owned(), told),
+        // A search whose word, limit or property is a name.
+        (
+            "?y :p _:m . ?z :p _:m ; luc:idx ?w ; luc:score ?r . BIND(STR(?z) AS ?zz) FILTER(?zz = STR(:a) && BOUND(?r))".to_owned(),
+            told,
+        ),
+        ("?z luc:idx ?w".to_owned(), told),
+        ("?z text:query ?w".to_owned(), told),
+        ("?z text:query (:label ?w 10)".to_owned(), told),
+        ("?z text:query (?q \"alpha\")".to_owned(), told),
+        ("?l bds:search ?w . ?z :label ?l".to_owned(), told),
+        ("?l bds:search \"alpha\" ; bds:maxRank ?k . ?z :label ?l".to_owned(), told),
+        ("?z text:query (:label \"alpha\" 10)".to_owned(), kept),
+        ("(?z ?s ?l) text:query (:label \"alpha\" 10 \"lang:en\") . ?z :label ?l".to_owned(), kept),
+        ("?l bds:search \"alpha\" ; bds:maxRank 5 ; bds:matchAllTerms \"true\" . ?z :label ?l".to_owned(), kept),
+        // On one node, or without a search or a score.
+        ("?l bds:search \"alpha\" ; bds:relevance ?r ; bds:rank ?t . ?z :label ?l".to_owned(), kept),
+        ("(?z ?s) text:query \"alpha\" . ?z :label ?l".to_owned(), kept),
+        ("?l bds:search \"alpha\" . ?z :label ?l ; luc:idx \"alpha\" ; luc:score ?r".to_owned(), kept),
+        ("?z luc:idx \"alpha\" ; luc:score ?r".to_owned(), kept),
+        ("?z luc:idx \"alpha\" ; luc:idx \"beta\" ; luc:score ?r , ?t".to_owned(), kept),
+        ("_:b luc:idx \"alpha\" ; luc:score ?r . ?z :label ?l".to_owned(), kept),
+        ("?z luc:idx \"alpha\" . ?x luc:idx \"alpha\"".to_owned(), kept),
+        ("?x luc:score ?r".to_owned(), kept),
+    ];
+    let mut wrong = Vec::new();
+    let mut ask = |text: String, right: bool| {
+        let result = store.execute_query(&SparqlQueryRequest::all(format!("{PREFIXES}{text}")));
+        let told = result.unwrap().completeness.expect("a status").header();
+        let says = told.contains("an EXISTS leaves to the values from outside");
+        if says != right || says && !told.starts_with("unsound") {
+            wrong.push(format!("told {says}, not {right}: {text}: {told}"));
+        }
+    };
+    for (pattern, right) in cases {
+        for frame in ["EXISTS", "NOT EXISTS"] {
+            ask(
+                format!(
+                    "SELECT * {{ VALUES (?x ?y ?z) {{ (:a :a :a) }} FILTER {frame} {{ {pattern} }} }}"
+                ),
+                right,
+            );
+        }
+    }
+    // Outside an `EXISTS` no value comes from further out.
+    ask(
+        "SELECT * { ?z luc:idx \"alpha\" . ?x luc:score ?r }".to_owned(),
+        kept,
+    );
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+}

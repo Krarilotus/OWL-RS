@@ -13,6 +13,10 @@
 //! therefore only fails (without `SILENT`) on a non-empty graph and otherwise stores
 //! nothing; `CLEAR`/`DROP` of a named graph fail (without `SILENT`) if it's empty.
 //!
+//! What a `WHERE` clause reads of the inferred statements is the caller's to keep in line with the
+//! request's earlier operations: it is called before each clause that reads them
+//! ([`BeforeWhere`]).
+//!
 //! Graph-level access control: `WHERE` clauses read only what [`UpdateOptions::access`]
 //! allows, `CLEAR`/`DROP`/`CREATE` see only those graphs (the others are absent), and an
 //! operation that would insert or delete a quad in a graph outside
@@ -31,7 +35,7 @@ use nrese_exec::Budget;
 use nrese_rdf::{
     BlankNode, GraphName as OxGraphName, GraphNameRef, NamedNode, NamedOrBlankNode, Quad, Term,
 };
-use nrese_sparql_syntax::algebra::GraphTarget;
+use nrese_sparql_syntax::algebra::{GraphPattern, GraphTarget};
 use nrese_sparql_syntax::term::{GraphName, GroundQuad, Quad as DataQuad};
 use nrese_sparql_syntax::{GraphUpdateOperation, TransferOp, Update};
 use thiserror::Error;
@@ -181,6 +185,12 @@ pub fn graph_label(graph: &OxGraphName) -> String {
     }
 }
 
+/// Called before each `DELETE`/`INSERT … WHERE` operation whose clause reads inferred statements:
+/// the transaction, the budget its pending snapshots are made against, and the clause. An error
+/// ends the update.
+pub type BeforeWhere<'a, T> =
+    dyn FnMut(&mut T, &Arc<Budget>, &GraphPattern) -> Result<(), UpdateError> + 'a;
+
 /// Applies all operations of `update` to `tx`, a write transaction or a private one. On
 /// error, `tx` may hold part of the request; the caller must drop it (abort) rather than
 /// commit. A refused write or `WHERE` snapshot (a private transaction's charges) fails the
@@ -190,7 +200,8 @@ pub fn apply_update<T: UpdateTarget>(
     update: &Update,
     options: &UpdateOptions,
 ) -> Result<(), UpdateError> {
-    apply_update_with_writes(tx, update, options, &options.resources.memory)
+    let writes = &options.resources.memory;
+    apply_update_with_writes(tx, update, options, writes, &mut |_, _, _| Ok(()))
 }
 
 /// [`apply_update`], what the update copies and what its templates make charged to `writes`
@@ -202,6 +213,7 @@ pub fn apply_update_with_writes<T: UpdateTarget>(
     update: &Update,
     options: &UpdateOptions,
     writes: &nrese_exec::Envelope,
+    before_where: &mut BeforeWhere<'_, T>,
 ) -> Result<(), UpdateError> {
     // What a `WHERE` clause's snapshot of the pending state is charged to: one budget for the
     // request, drawn from `writes`, the envelope it is kept on with the changes it shows, so an
@@ -211,6 +223,11 @@ pub fn apply_update_with_writes<T: UpdateTarget>(
     for operation in &update.operations {
         if options.resources.check().is_err() {
             return Err(UpdateError::Cancelled);
+        }
+        if let GraphUpdateOperation::DeleteInsert { pattern, .. } = operation
+            && options.read_model != ReadModel::Asserted
+        {
+            before_where(tx, &budget, pattern)?;
         }
         apply_operation(tx, operation, update, options, &budget, writes)?;
     }

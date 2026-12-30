@@ -346,7 +346,7 @@ impl Rules<'_> {
     }
 
     /// Whether `fact` feeds the ground program: a schema or list fact.
-    fn is_program_fact(&self, fact: Triple) -> bool {
+    pub(crate) fn is_program_fact(&self, fact: Triple) -> bool {
         self.schema.is_schema_fact(fact) || self.is_list_fact(fact)
     }
 
