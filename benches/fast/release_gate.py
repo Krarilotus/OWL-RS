@@ -851,12 +851,12 @@ def deciding(report: dict) -> dict:
 
 def role_errors(reports: list[dict]) -> list[str]:
     """Why the roles REPORTS were read with don't hold: two of them disagree, or RELEASES gives others now."""
-    def roles(r: dict) -> str:
-        return json.dumps([{s: (r.get("baselines") or {}).get(s) for s in r.get("releases") or {}}, r.get("releases") or {},
-                           r.get("tells") or []], sort_keys=True)
-    # A confirmation leaves out what only told in its part's round 1, and nothing else.
-    seen = {roles(rounds[0] if k and roles(r) == roles(deciding(rounds[0])) else r)
-            for rounds in rounds_of(reports) for k, r in enumerate(rounds)}
+    def said(r: dict) -> list:
+        return [r.get("baselines") or {}, r.get("releases") or {}, r.get("tells") or []]
+    # A confirmation leaves out what only told in its part's round 1, its name with its build, and nothing else.
+    seen = {json.dumps([{s: baselines.get(s) for s in releases}, releases, tells], sort_keys=True)
+            for rounds in rounds_of(reports) for r in rounds
+            for baselines, releases, tells in [said(rounds[0] if said(r) == said(deciding(rounds[0])) else r)]}
     return ([f"the reports name different releases, or roles: {' | '.join(sorted(seen))}"] if len(seen) > 1 else []) + [
         f"{', '.join(r['tells'])} only told in a report, but decides by its release" for r in reports
         if r.get("tells") and not set(r["tells"]) <= set(cases_registry.only_tell(r.get("releases") or {}))]
@@ -1398,10 +1398,10 @@ def confirmation_round_errors(parts: list[list[dict]]) -> list[str]:
             if layouts_of(report) != mode:
                 errors.append(f"confirmation round {ctx['round']}: its layout count is not round 1's")
                 continue
-            if mode > 1:  # several layouts rotate; nothing is asked of a confirmation here
-                continue
             if sides_of(report) not in (sides_of(rounds[0]), sides_of(deciding(rounds[0]))):
                 errors.append(f"confirmation round {ctx['round']}: its candidate and baselines are not round 1's")
+                continue
+            if mode > 1:  # several layouts rotate; nothing more is asked of a confirmation here
                 continue
             timed, seen = ["cand"], set()
             for side, rev in (report.get("baselines") or {}).items():
@@ -4091,7 +4091,7 @@ def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) 
     """The next round's fleet job for one timed part: the cases of its pending hypotheses, each
     for its calibrated blocks (measure.toml), layouts rotating, against the baselines that decide; None when
     nothing is pending."""
-    if errors := round_input_errors([rounds]) + confirmation_round_errors([rounds]):
+    if errors := round_input_errors([rounds]) + confirmation_round_errors([rounds]) + role_errors(rounds):
         raise SystemExit("confirmation refused: " + ", ".join(errors))
     pending = decide([rounds])["pending"]
     if not pending:
@@ -4106,13 +4106,14 @@ def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) 
         raise SystemExit("confirmation refused: its overlay or floor differs from round 1")
     cases = sorted({h.split("|")[1] for h in pending})
     low, high = CONFIRM_BLOCKS
-    baselines, releases = (deciding(first)[key] for key in ("baselines", "releases"))
+    decides, layouts = deciding(first), int(ctx.get("layouts", 1) or 1)
+    baselines, releases = decides["baselines"], decides["releases"]
     revs = {"cand": first["candidate"]["revision"], **baselines}
-    # In whole Latin squares of the timed sides: the candidate always, and each baseline that isn't
+    # Every layout, in whole Latin squares of the timed sides: the candidate always, and each baseline that isn't
     # an earlier one's build (gate()'s aliases; release-gate.sh skips only such a main).
     # Counting revisions dropped a candidate that shares base's, so three timed sides got 2.
     timed = 1 + len(set(baselines.values()))
-    n = whole_squares(min(high, max([low, *(int((measure or {}).get(c, {}).get("blocks", low)) for c in cases)])), timed)
+    n = whole_squares(max(layouts, min(high, max([low, *(int((measure or {}).get(c, {}).get("blocks", low)) for c in cases)]))), timed)
     harness = first["harness"]
     k = len(rounds)
     prefix = ctx.get("prefix") or f"rg-{revs['cand'][:8]}"
@@ -4125,7 +4126,6 @@ def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) 
                + sum(first.get("case_seconds", {}).get(c, {}).get(side, 60) for c in cases if c in named
                      for side in timed_sides))
     gate_ = ["bash", "scripts/release-gate.sh"]
-    layouts = int(ctx.get("layouts", 1) or 1)
     # One layout in round 1: this round draws a link order, builds each timed revision in it there (the plain build is
     # there from round 1) and times every block on it. Several layouts: they keep rotating.
     timed_revs = list(dict.fromkeys(revs.values()))
@@ -4205,7 +4205,8 @@ def second_base(timed: list[dict], policy: Policy) -> list[dict]:
         release, revision = next((r["releases"][side], r["baselines"][side]) for r in timed if side in (r.get("tells") or []))
         names, rows, lost, readings = cases_registry.entry_names(revision, release), {}, {}, 0
         what = {c: w for r in timed for c, w in (r.get("catalogue") or {}).items()}
-        for k, report, family in ((k, r, set(rounds[0]["family"])) for rounds in rounds_of(timed) for k, r in enumerate(rounds, 1)):
+        for k, report, family in ((k, r, set(rounds[0]["family"])) for rounds in rounds_of(timed)
+                                  for k, r in enumerate(rounds, 1) if side in r["baselines"]):
             for h, why in report["not_compared"].items():
                 if h.split("|", 1)[0] == side:
                     lost.setdefault(tuple(h.split("|", 2)[1:]), why)

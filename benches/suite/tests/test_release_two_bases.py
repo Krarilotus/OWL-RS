@@ -244,11 +244,28 @@ class Roles(Bases):
         first = self.rounds(slow, n=1)[0]
         for left_out, releases, sides, said in (
                 ("the one that decides", {"main": OLD}, ("main",), "its candidate and baselines are not round 1's"),
-                ("the release's name", {}, ("base",), "the reports name different releases, or roles")):
+                ("the release's name", {}, ("base",), "the reports name different releases, or roles"),
+                ("the name of the one that only tells, which it times", {"base": NEW}, ("base", "main"),
+                 "the reports name different releases, or roles")):
             with self.subTest(left_out=left_out):
-                word, text = self.verdict([first, self.rounds(slow, releases, sides=sides)[1]])
+                later = self.rounds(slow, releases, sides=sides)[1]
+                word, text = self.verdict([first, later])
                 self.assertIs(word, False)
                 self.assertIn(said, text)
+                with self.assertRaisesRegex(SystemExit, "confirmation refused"):  # nor is a third round planned on it
+                    rg.confirm_job([first, later], "C:/repo")
+
+    def test_the_list_of_the_earlier_release_reads_only_the_rounds_that_timed_it(self):
+        # Spec: "in any round that timed it": what a confirmation without it lost is no gap in its list.
+        def refused(side, r):
+            if side == "cand":
+                r.update(status="failed", notes=["Error: unknown argument --x"])
+        first = self.rounds(against({"base": 1.2}), n=1)[0]
+        later = self.rounds(against({}, refused), {"base": NEW}, sides=("base",))[1]
+        word, text = self.verdict([first, later])
+        self.assertIs(word, False)
+        self.assertIn("the candidate fails", text, "SPEC: it blocks by itself")
+        self.assertIn(f"## Slower than {OLD}\n\n- nothing", text)
 
     def test_a_release_is_named_by_its_tree_and_a_false_name_is_refused(self):
         # Spec: "The planner names a baseline's release by its commit's tree, and the verdict checks it."

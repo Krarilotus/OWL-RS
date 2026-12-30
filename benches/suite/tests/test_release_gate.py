@@ -660,6 +660,11 @@ class Rounds(unittest.TestCase):
                         job = gate_module.confirm_job([summary], "C:/repo", measure=measure)
                     n = len([s for s in job["steps"] if s[2] == "block"])
                     self.assertEqual(n % sides, 0, (cand, main, calibrated, n))
+                    rotating = {**summary, "context": {**summary["context"], "layouts": 3}}
+                    with patch.object(gate_module, "checkout_rev", return_value="x"):
+                        steps = gate_module.confirm_job([rotating], "C:/repo", measure=measure)["steps"]
+                    run = [s[5] for s in steps if s[2] == "block"]
+                    self.assertEqual((set(run), len(run) % sides), ({"1", "2", "3"}, 0), "SPEC layouts: every one, whatever the sides")
                     self.assertGreaterEqual(n, calibrated or gate_module.CONFIRM_BLOCKS[0])
 
     def test_a_hypothesis_no_round_compared_is_never_a_pass(self):
@@ -782,6 +787,7 @@ class Rounds(unittest.TestCase):
             job = gate_module.confirm_job([self.round_(1.08)], "C:/repo")
         alone = [s for k, s in enumerate(job["steps"]) if k not in job["untimed_steps"]]
         self.assertEqual((job["class"], alone[0][2:4]), ("exclusive", ["block", "1"]))
+        self.assertEqual(alone, job["steps"][len(job["untimed_steps"]):], "SPEC alone: every step from there on")
         self.assertEqual([s for s in alone if "release-gate.sh build" in s[2]], [])
         self.assertEqual(len(job["step_needs"]), len(job["untimed_steps"]))
         for needs in job["step_needs"]:
