@@ -17,6 +17,19 @@ pub struct Reach {
     moved: HashMap<u64, Option<HashSet<u64>>>,
     /// The rules followed.
     rules: HashSet<usize>,
+    /// Which terms have an equal one in the state before the changes: another state takes a new
+    /// `Reach`.
+    pub(crate) names: EqualNames,
+}
+
+/// What is known so far of which terms another is equal to.
+#[derive(Debug, Default)]
+pub(crate) struct EqualNames {
+    /// `true`: it has an equal one.
+    pub(crate) known: HashMap<u64, bool>,
+    /// How many statements of equality were read for it, and whether these are all there are.
+    pub(crate) read: usize,
+    pub(crate) whole: bool,
 }
 
 /// What the rules' own index doesn't say.

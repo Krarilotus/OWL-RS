@@ -27,7 +27,6 @@ mod maintain;
 mod materialise;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use nrese_engine::{
@@ -161,6 +160,7 @@ impl Program {
 
     /// Adds to `reach` what `changes` of `tx` may move of its inferred statements, by `ground`,
     /// the rules of the state `before` them, whose own inferences are right but for `reach`.
+    /// Another state takes a new `reach`.
     pub fn moved_by(
         &self,
         ground: &GroundProgram,
@@ -190,31 +190,40 @@ impl Program {
             };
             before.quads_for_pattern_in(ReadModel::Materialised, &pattern)
         };
-        // The terms asked for and whether another is equal to one, remembered up to a bound. Where
-        // fewer statements say so than there are changes to ask for, these are read instead.
+        // The terms asked for and whether another is equal to one, remembered up to a bound, also for
+        // the next changes of the same state. Where fewer statements say so than there are changes to
+        // ask for, these are read instead.
         const REMEMBERED: usize = 1 << 16;
         let most = changes.size_hint().0.min(REMEMBERED / 2);
-        let mut known = HashMap::new();
-        let mut rest = false;
-        if let Some(same_as) = self.same_as {
+        let mut names = std::mem::take(&mut reach.names);
+        if let Some(same_as) = self.same_as
+            && !names.whole
+            && names.read < most
+        {
+            names.known.clear();
             let mut all = stated(None, same_as, None);
             for quad in all.by_ref().take(most) {
                 if quad.subject != quad.object {
-                    known.extend([(quad.subject.raw(), true), (quad.object.raw(), true)]);
+                    let both = [(quad.subject.raw(), true), (quad.object.raw(), true)];
+                    names.known.extend(both);
                 }
             }
-            rest = all.next().is_some();
+            names.read = most;
+            names.whole = all.next().is_none();
         }
-        let some_equal = rest || !known.is_empty();
-        let known = RefCell::new(known);
+        let whole = names.whole;
+        let some_equal = !whole || !names.known.is_empty();
+        let names = RefCell::new(names);
         let equal = self.same_as.map(|same_as| {
+            let names = &names;
             move |term: u64| {
-                let mut known = known.borrow_mut();
-                if !rest {
-                    return known.contains_key(&term);
-                }
+                let mut names = names.borrow_mut();
+                let known = &mut names.known;
                 if let Some(&equal) = known.get(&term) {
                     return equal;
+                }
+                if whole {
+                    return false;
                 }
                 let equal = (stated(Some(term), same_as, None))
                     .chain(stated(None, same_as, Some(term)))
@@ -243,6 +252,7 @@ impl Program {
             (fact, !added || goes)
         });
         ground.reached_by(&around, changes, reach);
+        reach.names = names.into_inner();
     }
 
     /// Compiles `program` against the engine dictionary; `intern` gives ids to the
