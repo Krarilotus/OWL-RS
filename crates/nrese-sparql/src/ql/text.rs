@@ -230,7 +230,7 @@ mod tests {
                 &pattern,
                 &tbox,
                 &snapshot,
-                &Limits::default(),
+                (&Limits::default(), Default::default()),
                 None,
                 false,
                 None,
