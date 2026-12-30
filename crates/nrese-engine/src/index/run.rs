@@ -342,8 +342,8 @@ impl Run {
 
     /// A commit's run: [`Self::from_delta`], or, where it deletes nothing and inserts at
     /// least [`COMMIT_LOAD_THRESHOLD`] statements, [`Self::from_quads`], as a load builds: one
-    /// sort, the other orders derived from it, rather than one list of entries for each order
-    /// at once.
+    /// sort, the other orders derived where they can be, rather than one list of entries for
+    /// each order at once.
     pub(crate) fn from_commit(
         layout: Layout,
         inserts: &[EncodedQuad],
@@ -445,7 +445,8 @@ impl Run {
     }
 
     /// Builds a tombstone-free run from arbitrary quads, removing duplicates. Used for bulk
-    /// replacement and checkpoint loading. O(n log n), parallel over permutations and within
+    /// replacement, checkpoint loading and large commits that delete nothing
+    /// ([`Self::from_commit`]). O(n log n), parallel over permutations and within
     /// each sort.
     pub(crate) fn from_quads(layout: Layout, quads: Vec<EncodedQuad>) -> Self {
         let mut builder = PermutationBuilder::planned(quads, layout.permutations());

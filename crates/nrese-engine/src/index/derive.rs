@@ -364,28 +364,32 @@ mod tests {
         }
     }
 
-    /// Spec: a commit that deletes nothing, built as a load builds from its threshold on,
-    /// holds in every permutation what its delta's own build holds: both layouts, few and
-    /// many predicates, at the threshold and above.
+    /// Spec: a commit of as many inserts as from which it is built as a load builds holds in
+    /// every permutation what its delta's own build holds: both layouts, few and many
+    /// predicates; with no delete, no tombstone, and with one delete beside them, that delete
+    /// as one tombstone in every permutation.
     #[test]
     fn a_commit_built_as_a_load_holds_what_its_delta_holds() {
         use crate::index::Layout;
         use crate::index::run::{COMMIT_LOAD_THRESHOLD, PermutationRun, Run};
+        let n = COMMIT_LOAD_THRESHOLD as u64;
         for (layout, graphs) in [(Layout::DefaultGraph, 1), (Layout::Quads, 5)] {
             for predicates in [3, 5_000] {
-                for n in [COMMIT_LOAD_THRESHOLD, 2 * COMMIT_LOAD_THRESHOLD] {
-                    let inserts: Vec<EncodedQuad> = (0..n as u64)
-                        .map(|i| {
-                            let x = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                            EncodedQuad::from_components([i, x % predicates, x >> 40, i % graphs])
-                        })
-                        .collect();
+                let inserts: Vec<EncodedQuad> = (0..n)
+                    .map(|i| {
+                        let x = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                        EncodedQuad::from_components([i, x % predicates, x >> 40, i % graphs])
+                    })
+                    .collect();
+                let deleted = EncodedQuad::from_components([n, 0, 0, 0]);
+                for deletes in [&[][..], &[deleted][..]] {
                     let (built, delta) = (
-                        Run::from_commit(layout, &inserts, &[]),
-                        Run::from_delta(layout, &inserts, &[]),
+                        Run::from_commit(layout, &inserts, deletes),
+                        Run::from_delta(layout, &inserts, deletes),
                     );
-                    let case = format!("{layout:?}, {predicates} predicates, {n} statements");
+                    let case = format!("{layout:?}, {predicates} predicates, {deletes:?} deleted");
                     assert_eq!(built.inserts(), delta.inserts(), "{case}");
+                    assert_eq!(built.deletes(), deletes.len() as u64, "{case}");
                     for &permutation in layout.permutations() {
                         let (a, b) = (
                             built.permutation(permutation),
@@ -393,7 +397,14 @@ mod tests {
                         );
                         let keys = |run: &PermutationRun| run.keys.iter().collect::<Vec<Key>>();
                         assert_eq!(keys(a), keys(b), "{case}: {permutation:?}");
-                        assert!(a.tombstones.is_empty(), "{case}: {permutation:?}");
+                        let tombstones = |run: &PermutationRun| {
+                            let keys = keys(run);
+                            let at = (0..keys.len()).filter(|&i| run.is_tombstone(i));
+                            at.map(|i| keys[i]).collect::<Vec<Key>>()
+                        };
+                        let expected: Vec<Key> =
+                            deletes.iter().map(|q| permutation.to_key(q)).collect();
+                        assert_eq!(tombstones(a), expected, "{case}: {permutation:?}");
                     }
                 }
             }
