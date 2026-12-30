@@ -5194,6 +5194,9 @@ pub(crate) mod hooks {
         pub(crate) static QUERY_VIEW: RefCell<Option<QueryView>> = const { RefCell::new(None) };
         /// An open has converted the store and closed it, and is about to open it again.
         pub(crate) static BETWEEN_OPENS: Hook = const { RefCell::new(None) };
+        /// An open has made the names of its ontology file's nodes and is about to read the file
+        /// again.
+        pub(crate) static BETWEEN_READINGS: Hook = const { RefCell::new(None) };
         /// A bulk load holds the writer slot and is about to read its files.
         pub(crate) static BEFORE_LOAD_READS: Hook = const { RefCell::new(None) };
         /// A bulk load has cleared the reasoning certificate and is about to publish.

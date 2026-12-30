@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufReader, Cursor, Read};
+use std::io::{self, BufReader, Read, Seek};
 use std::path::PathBuf;
 
 use nrese_engine::Engine;
@@ -12,6 +12,29 @@ use crate::config::StoreConfig;
 use crate::error::{StoreError, StoreResult};
 use crate::rdf_io::{each_graph_quad_once, file_base_iri, file_format};
 use crate::repairs::Repairs;
+
+/// A reader that hashes what is read through it, where it has a digest.
+struct Digesting<R>(R, Option<Sha256>);
+
+impl<R: Read> Read for Digesting<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let read = self.0.read(out)?;
+        if let Some(digest) = &mut self.1 {
+            digest.update(&out[..read]);
+        }
+        Ok(read)
+    }
+
+    /// A file makes room for all of it at once here; the usual way would double a buffer.
+    fn read_to_end(&mut self, out: &mut Vec<u8>) -> io::Result<usize> {
+        let before = out.len();
+        let read = self.0.read_to_end(out)?;
+        if let Some(digest) = &mut self.1 {
+            digest.update(&out[before..]);
+        }
+        Ok(read)
+    }
+}
 
 /// Loads the configured ontology file into the default graph, if one is configured. A
 /// configured but missing file is an error. Idempotent: the file's own blank-node labels
@@ -38,20 +61,24 @@ pub(crate) fn preload_ontology(
     }
     let format = file_format(&ontology_path)?;
     let base_iri = file_base_iri(&ontology_path)?;
-    let mut file: Box<dyn Read> = Box::new(BufReader::new(File::open(&ontology_path)?));
+    let mut file = File::open(&ontology_path)?;
     let mut key = Sha256::new().chain_update(format!("{base_iri} {} ", format.media_type()));
     // In these the nodes without a label are named from the key: where the file is, how it is read
     // and what it says. So in one store no two files share a name, nor a file before and after an
     // edit. The other formats' names need no key.
-    if matches!(
+    let keyed = matches!(
         format,
         RdfFormat::Turtle | RdfFormat::TriG | RdfFormat::N3 | RdfFormat::RdfXml
-    ) {
-        let mut content = Vec::new();
-        file.read_to_end(&mut content)?;
-        key.update(&content);
-        file = Box::new(Cursor::new(content));
+    );
+    let again = keyed.then(|| key.clone());
+    if keyed {
+        // Read twice, not held: it can be a good part of what the store takes.
+        io::copy(&mut BufReader::with_capacity(1 << 17, &file), &mut key)?;
+        file.rewind()?;
+        #[cfg(test)]
+        crate::service::hooks::run(&crate::service::hooks::BETWEEN_READINGS);
     }
+    let mut file = Digesting(BufReader::new(file), again);
     let digest = key.finalize();
     let key = u128::from_be_bytes(*digest.first_chunk().expect("a digest has 32 bytes"));
     // Each statement into the transaction as it is read, in one pass; committed only once
@@ -62,7 +89,7 @@ pub(crate) fn preload_ontology(
     each_graph_quad_once(
         format,
         Some(&base_iri),
-        file,
+        &mut file,
         GraphName::DefaultGraph,
         key,
         (&repairs, &ontology_path.display().to_string()),
@@ -72,6 +99,11 @@ pub(crate) fn preload_ontology(
             Ok(())
         },
     )?;
+    // The names are made from what was read first: they are no names for anything else.
+    if file.1.is_some_and(|again| again.finalize() != digest) {
+        let what = format!("{} changed while it was read", ontology_path.display());
+        return Err(io::Error::other(what).into());
+    }
     // A preload that adds statements drops the reasoning certificate before it publishes them,
     // as a bulk load does: an open that fails after this commit leaves none for data it never
     // described.
@@ -89,4 +121,42 @@ pub(crate) fn preload_ontology(
     );
 
     Ok(Some(ontology_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::service::hooks::BETWEEN_READINGS;
+
+    /// Spec (docs/spec/02, blank nodes): a node's name comes from what its file says. A file
+    /// that says something else by the time its statements are read fails the opening, and
+    /// leaves nothing in the store: here one byte, in Turtle, and in RDF/XML far behind its end.
+    #[test]
+    fn a_file_that_changes_while_it_is_read_fails_the_opening() {
+        let root = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/>"#;
+        let xml = format!("{root}{}<!--A-->", " ".repeat(1 << 18));
+        for (name, before) in [
+            ("o.ttl", "[] <http://e/p> \"A\" ."),
+            ("o.rdf", xml.as_str()),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let file = temp.path().join(name);
+            std::fs::write(&file, before).unwrap();
+            let data = crate::StoreConfig::on_disk(temp.path().join("data"));
+            let config = data.clone().with_ontology(&file);
+            let after = before.replace('A', "B");
+            let change = move || std::fs::write(&file, after).unwrap();
+            BETWEEN_READINGS.set(Some(Box::new(change)));
+            let Err(failed) = crate::StoreService::new(config) else {
+                panic!("{name}: opened")
+            };
+            assert!(
+                failed.to_string().contains("changed while"),
+                "{name}: {failed}"
+            );
+            let store = crate::StoreService::new(data).unwrap();
+            let all = crate::StatementPattern::default();
+            let left = store.statements(&crate::ReadContext::all(), &all).unwrap();
+            assert!(left.is_empty(), "{name}: {left:?}");
+        }
+    }
 }
