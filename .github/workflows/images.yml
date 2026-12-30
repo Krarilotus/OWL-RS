@@ -21,6 +21,10 @@ permissions:
   contents: read
   packages: write
 
+# One run at a time for a tag: of two, the later one's images stay.
+concurrency:
+  group: images-${{ inputs.tag }}
+
 jobs:
   image:
     name: Server image (linux/amd64, linux/arm64)
@@ -67,4 +71,5 @@ jobs:
         run: |
           image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/nrese:$TAG
           docker buildx imagetools create --tag "$image" "localhost:5000/nrese@$BUILT"
-          [ "$(docker buildx imagetools inspect --format "{{.Manifest.Digest}}" "$image")" = "$BUILT" ]
+          # What is public now, by its own bytes: --format prints other things from one buildx to the next.
+          [ "$(docker buildx imagetools inspect --raw "$image" | sha256sum)" = "${BUILT#sha256:}  -" ]
