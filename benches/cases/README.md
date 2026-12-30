@@ -92,6 +92,8 @@ Paths in a perf-lab result: `reason.inferred`, `reason.rounds`, `reason.p50_ms`,
 `whole_ms`, their telemetry's counters (`branch_points`, `clauses`, `nodes_created`, ...),
 `hash`.
 
+- `load_spilled`: whether the load's statements went to disk in chunks (`budgets.bulk_load_memory`), as the engine
+  says it when it publishes the load.
 - `commits.statements_after_adding`: without reasoning, the asserted statements before the first commit that
   doesn't insert, by the store's own number. The commits' data are added and removed again, so a lost insert
   and its lost delete leave no trace at the end: only this number shows them.
