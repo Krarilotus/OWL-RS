@@ -2749,34 +2749,109 @@ fn a_readers_status_doesnt_follow_what_they_cant_read() {
 /// Joins of nodes: a chain, whose variable is an object and a subject, and two subjects.
 const NODE_JOINS: [&str; 2] = [CHAIN, "SELECT ?b { ?b :next ?c . ?b :next ?d }"];
 
-/// No literal is a subject, so a join there compares no data value, whoever reads. Spec: under
-/// `owl2-rl` with the rewriting on, a reader of some graphs is told `complete` of each of
-/// [`NODE_JOINS`]. Under `owl2-ql` such a reader is told `sound-only` at best, and under compact
-/// equality, which shows them no inferences (config-reference, "Graph-level access control"),
-/// `not-certified`. None is told that literal evidence could not be checked.
+/// Spec: reasoning-semantics, "Marked lower on purpose": where the QL rewriting answers, a reader of
+/// some graphs is told `sound-only` of any join, [`NODE_JOINS`] too, for literal evidence that wasn't
+/// checked. Under compact equality, which shows them no inferences (config-reference, "Graph-level
+/// access control"), they are told `not-certified`, and no reason.
 #[test]
-fn a_reader_of_some_graphs_is_told_complete_of_a_join_of_nodes() {
+fn a_reader_of_some_graphs_is_told_sound_only_of_a_join_where_the_rewriting_answers() {
     let readable = ":a1 :link :b1 . :b1 :next :c1 .";
     let mut wrong = Vec::new();
     for (regime, reading) in READERS {
         for read in NODE_JOINS {
             let told = told_a_reader_of_some_graphs(reading, readable, "", read);
             eprintln!("{regime}, {read}: {told:#?}");
-            let word = match regime {
-                "owl2-ql" => "sound-only;",
-                "owl2-rl rewriting on" => "complete;",
-                _ => "not-certified ",
+            let word = match reading.2 {
+                false => "sound-only;",
+                true => "not-certified ",
             };
-            let unchecked = told.iter().any(|t| t.contains("could not be checked"));
+            let unchecked = told[1].contains("could not be checked");
             if told[0].matches("\"type\":\"uri\"").count() == 0
                 || !told[1].starts_with(word)
-                || unchecked
+                || unchecked == reading.2
             {
                 wrong.push(format!("{regime}, {read}: {told:#?}"));
             }
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: `complete` says that no certain answer is missing. Each of these answers is wrong: OWL 2 gives
+/// the first `:i` (its class has some `:p`), the `MINUS` one `:a`, and those with an `OFFSET` no row, as
+/// their subquery has one solution. A reader of some graphs isn't told `complete` of any.
+#[test]
+fn a_reader_of_some_graphs_is_told_complete_of_no_wrong_answer_of_the_rewriting() {
+    let axiom = ":C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom owl:Thing ] . \
+                 :C a owl:Class . :p a owl:ObjectProperty .";
+    let stored = ":a a :C ; :p :c . :z a :C .";
+    let cases = [
+        ("GRAPH :open { :i a :C }", "SELECT DISTINCT ?x { ?x :p ?y }"),
+        (
+            ":a a :C . :s :q :b .",
+            "SELECT ?i { ?i :p ?g MINUS { ?i :q ?y FILTER(BOUND(?g)) } }",
+        ),
+        (
+            stored,
+            "SELECT ?x { VALUES ?x { :a } FILTER EXISTS { SELECT ?x { ?x :p ?y } OFFSET 1 } }",
+        ),
+        (
+            stored,
+            "SELECT DISTINCT ?x { { SELECT ?x { ?x :p ?y FILTER(?x = :a) } OFFSET 1 } }",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (data, read) in cases {
+        let reading = (Ruleset::Owl2Rl, QlRewritingMode::On, false);
+        let told = told_a_reader_of_some_graphs(reading, &format!("{axiom} {data}"), "", read);
+        if told.iter().any(|t| t.starts_with("complete")) {
+            wrong.push(format!("{read}: {told:#?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: docs/design/ql-rewriting.md §8: a printed query answers on a store with the same statements and
+/// nothing inferred, and carries the status of those answers. Its text reads the default graph, so it
+/// lacks `:i`, whom NRESE has by an inference from a named graph's statement: it isn't `complete`.
+/// Where every statement is in the default graph, it is.
+#[test]
+fn a_query_printed_beside_named_graphs_is_not_told_complete() {
+    use nrese_sparql::ql::{PrintForm, Printed};
+
+    use crate::support::Writes;
+
+    let schema = ":B a owl:Class ; rdfs:subClassOf :A . :A a owl:Class .";
+    let read = format!("{PREFIXES}SELECT ?x {{ ?x a :A }}");
+    for (data, words) in [
+        (":i a :B .", ["complete", "complete"]),
+        ("GRAPH :g { :i a :B }", ["complete", "sound-only"]),
+    ] {
+        let store = StoreService::new(StoreConfig {
+            ql_rewriting: QlRewritingMode::On,
+            ..StoreConfig::in_memory()
+        })
+        .unwrap();
+        store
+            .execute_update(&nrese_store::SparqlUpdateRequest::new(format!(
+                "{PREFIXES}INSERT DATA {{ {schema} {data} }}"
+            )))
+            .unwrap();
+        store.rematerialise(Ruleset::Owl2Rl).unwrap();
+        store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
+        let answered = store
+            .execute_query(&SparqlQueryRequest::all(read.clone()))
+            .unwrap();
+        let answered = answered.completeness.unwrap();
+        for form in [PrintForm::Paths, PrintForm::Values] {
+            let Printed::Query { completeness, .. } = store.print_query(&read, form).unwrap()
+            else {
+                panic!("{data}: not printed");
+            };
+            let told = [answered.as_str(), completeness.as_str()];
+            assert_eq!(told, words, "{data}: {completeness:?}");
+        }
+    }
 }
 
 /// An equality can give a joined node a literal's name. Spec: a reader of some graphs who may read

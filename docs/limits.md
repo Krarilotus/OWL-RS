@@ -233,8 +233,10 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
 - Without the OWL 2 QL rewriting, every answer over a
   ruleset's closure is `sound-only`. The rewriting runs by default under `owl2-ql` only;
   under `owl2-rl`, `reasoner.ql_rewriting = "on"` checks each query as under `owl2-ql`.
-  This is experimental in v1.5.1: a read's `complete` there assumes the data is
-  consistent, which the `owl2-rl` rules don't fully check.
+  This is experimental there and has known faults: a read's `complete` can be wrong where
+  data stand in named graphs, and for queries with paths, `EXISTS`, `BIND` or subqueries.
+  It also assumes the data is consistent, which the `owl2-rl` rules don't fully check.
+  Don't rely on it where a wrong or missing row would cost you.
   Under `owl2-dl`, budgets and undecided candidates give `sound-only` (raise the `dl.*`
   budgets, or ask `dl-answers=exact` to get an error instead); candidates are decided only
   in a query that is one basic graph pattern with filters, so under a `UNION`, for one, they

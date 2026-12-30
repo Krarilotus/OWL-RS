@@ -261,6 +261,8 @@ pub(crate) enum RulesEntailment {
 
 const QL_NOT_ASSESSED: &str = "consistency-not-assessed";
 const UNSTATED: &str = "nothing states why every answer is there";
+const PRINTED: &str = "the store holds named graphs: what follows from their statements may be \
+                       missing from the printed query's answers";
 
 impl StoreService {
     pub(crate) fn assess(&self, at: Revision<'_>, evidence: Evidence<'_>) -> Claim {
@@ -423,6 +425,9 @@ impl StoreService {
                         }),
                 );
                 let reads = crate::dl::query::Reads::default();
+                if snapshot.named_graphs().next().is_some() {
+                    status.incomplete("ql", PRINTED.to_owned());
+                }
                 crate::dl::query::certify_report(
                     Some(&mut status),
                     (query, &reads),
