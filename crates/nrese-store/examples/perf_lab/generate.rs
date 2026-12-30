@@ -1227,13 +1227,17 @@ fn room(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
 }
 
 /// `things`, each with a number (`id`) and a class out of a tree of 39 (`K1` its top). The even ones are in `C` too, the odd ones have
-/// a `p`, so none has both. An axiom says that whatever is in `C` has some `other`, which no thing states.
+/// a `p`, so none has both. An axiom says that whatever is in `C` has some `other`, which no thing states; with `reached=1` one more
+/// says that whatever has a `p` is in `C`.
 fn classed(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     let (kind, sub) = (rdf("type"), rdfs("subClassOf"));
     nt.t("_:r", &kind, &owl("Restriction"))?;
     nt.t("_:r", &owl("onProperty"), &ex("other"))?;
     nt.t("_:r", &owl("someValuesFrom"), &owl("Thing"))?;
     nt.t(&ex("C"), &sub, "_:r")?;
+    if p.get("reached", 0) == 1 {
+        nt.t(&ex("p"), &rdfs("domain"), &ex("C"))?;
+    }
     for k in 2..40 {
         nt.t(&ex(format!("K{k}")), &sub, &ex(format!("K{}", k / 2)))?;
     }
@@ -2722,6 +2726,11 @@ mod page_text_and_document_tests {
         let with_p = of(super::ex("p"), None);
         assert_eq!((things.len(), in_c.len(), with_p.len()), (78, 39, 39));
         assert!(in_c.is_disjoint(&with_p));
+        let (_, mut reached) = answered(super::classed, &[("things", 78), ("reached", 1)]);
+        let domain = [super::ex("p"), super::rdfs("domain"), super::ex("C")];
+        assert!(!all.contains(&domain) && reached.contains(&domain));
+        reached.retain(|line| *line != domain);
+        assert_eq!(reached, all);
         for k in 1..40 {
             let members = of(super::rdf("type"), Some(super::ex(format!("K{k}"))));
             assert_eq!(members.len(), 2);
