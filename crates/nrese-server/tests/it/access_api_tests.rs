@@ -876,3 +876,184 @@ async fn settings_changes_at_once_keep_each_other() {
         lost.len()
     );
 }
+
+/// A request with `authorization` (`Bearer …` or `Basic …`) and its answer.
+async fn sent_as(
+    app: &axum::Router,
+    authorization: &str,
+    (method, uri): (Method, &str),
+    (content_type, accept): (&str, &str),
+    body: &str,
+) -> (StatusCode, String) {
+    let request = Request::builder()
+        .uri(uri)
+        .method(method)
+        .header("authorization", authorization)
+        .header("content-type", content_type)
+        .header("accept", accept)
+        .body(Body::from(body.to_owned()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    (status, body_text(response).await.unwrap())
+}
+
+/// Spec: a user set up as the client page says (a role, a user with a password and that
+/// role, enforcement on), whose role reads and writes `*`, logs in with Basic credentials and
+/// sees in a repository made with a ruleset what an administrator sees: the same rows of a
+/// `SELECT`, stated and inferred, the same count and the same export; and writes into a named
+/// graph and the default one. The same user with a role of the prefixes `http:*`, `https:*`
+/// and `urn:*` (with the default graph) doesn't see the inferred row.
+#[tokio::test]
+async fn a_role_for_every_graph_sees_what_an_administrator_sees() {
+    let app = app();
+    let admin = format!("Bearer {}", token(ADMIN));
+    let ada = basic("ada", "a long enough secret");
+    let (query, update, rows) = (
+        "application/sparql-query",
+        "application/sparql-update",
+        "application/sparql-results+json",
+    );
+    let config = crate::rest_repositories_tests::config("kb", "graphdb:ruleset \"rdfs\" ;", "kb");
+    let (status, body) = sent_as(
+        &app,
+        &admin,
+        (Method::PUT, "/repositories/kb"),
+        ("text/turtle", "*/*"),
+        &config,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let data = "INSERT DATA { <urn:C> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:D> . \
+                <urn:x> a <urn:C> . GRAPH <http://example.org/g> { <urn:y> <urn:p> <urn:z> } }";
+    let statements = (Method::POST, "/repositories/kb/statements");
+    let (status, body) = sent_as(&app, &admin, statements.clone(), (update, "*/*"), data).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let role = |graphs: Value, default_graph: &str| json!({ "read": graphs.clone(), "write": graphs, "default_graph": default_graph, "reason": "a client's user" });
+    let (status, body) = put(
+        &app,
+        ADMIN,
+        "/api/v1/access/roles/client",
+        role(json!(["*"]), "none"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let user = json!({ "password": "a long enough secret", "roles": ["client"], "reason": "a client's user" });
+    let (status, body) = put(&app, ADMIN, "/api/v1/access/users/ada", user).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = put(
+        &app,
+        ADMIN,
+        "/api/v1/access/settings",
+        json!({ "enforced": true, "reason": "go live" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // What one requester sees: the rows of every graph, the count, the export.
+    let seen = async |authorization: &str| {
+        let select = "SELECT ?g ?s ?p ?o WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }";
+        let (status, body) = sent_as(
+            &app,
+            authorization,
+            (Method::POST, "/repositories/kb"),
+            (query, rows),
+            select,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        let mut found: Vec<String> = answer["results"]["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(Value::to_string)
+            .collect();
+        found.sort();
+        let (status, count) = sent_as(
+            &app,
+            authorization,
+            (Method::GET, "/repositories/kb/size"),
+            ("text/plain", "text/plain"),
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{count}");
+        let (status, export) = sent_as(
+            &app,
+            authorization,
+            (Method::GET, "/repositories/kb/statements"),
+            ("text/plain", "application/n-quads"),
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{export}");
+        let mut export: Vec<String> = export.lines().map(str::to_owned).collect();
+        export.sort();
+        (found, count, export)
+    };
+    // A row by its subject, its object and its graph (`None`: the default graph).
+    let row_of = |subject: &str, object: &str, graph: Option<&str>| {
+        let uri = |name: &str, iri: &str| format!(r#""{name}":{{"type":"uri","value":"{iri}"}}"#);
+        let (s, o, g) = (
+            uri("s", subject),
+            uri("o", object),
+            graph.map(|g| uri("g", g)),
+        );
+        move |row: &String| {
+            let in_graph = g
+                .as_ref()
+                .map_or(!row.contains(r#""g":"#), |g| row.contains(g));
+            row.contains(&s) && row.contains(&o) && in_graph
+        }
+    };
+    // `<urn:x> a <urn:D>`, inferred, and `<urn:x> a <urn:C>`, stated.
+    let (inferred, stated) = (
+        row_of("urn:x", "urn:D", None),
+        row_of("urn:x", "urn:C", None),
+    );
+    let by_admin = seen(&admin).await;
+    assert!(
+        by_admin.0.iter().any(&inferred),
+        "the set-up: {:?}",
+        by_admin.0
+    );
+    assert_eq!(seen(&ada).await, by_admin, "ada with every graph");
+    for (graph, write) in [
+        (
+            "a named graph",
+            "INSERT DATA { GRAPH <http://example.org/h> { <urn:a> <urn:p> <urn:b> } }",
+        ),
+        (
+            "the default graph",
+            "INSERT DATA { <urn:a> <urn:p> <urn:c> }",
+        ),
+    ] {
+        let (status, body) = sent_as(&app, &ada, statements.clone(), (update, "*/*"), write).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "ada writes {graph}: {body}");
+    }
+    let (read_back, _, _) = seen(&ada).await;
+    for (graph, object, named) in [
+        ("a named graph", "urn:b", Some("http://example.org/h")),
+        ("the default graph", "urn:c", None),
+    ] {
+        let written = row_of("urn:a", object, named);
+        assert!(
+            read_back.iter().any(written),
+            "ada reads back {graph}: {read_back:?}"
+        );
+    }
+
+    let prefixes = json!(["http:*", "https:*", "urn:*"]);
+    let (status, body) = put(
+        &app,
+        ADMIN,
+        "/api/v1/access/roles/client",
+        role(prefixes, "write"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (by_prefixes, _, _) = seen(&ada).await;
+    assert!(by_prefixes.iter().any(&stated), "{by_prefixes:?}");
+    assert!(!by_prefixes.iter().any(&inferred), "{by_prefixes:?}");
+}

@@ -8,12 +8,13 @@
 //!   each an owner, an editor or a viewer ([`Level`]). Owners manage the members; editors
 //!   write the graphs; viewers read them.
 //! - **Every user has a personal space**, the workspace `~name`: graphs under its own
-//!   prefix that only the user writes, readable by whoever the user shares it with (as
-//!   viewers). It exists for every named user, recorded or not.
+//!   prefix that only the user writes (and whoever has a role that covers the prefix: `*`,
+//!   `urn:*`), readable by whoever the user shares it with (as viewers). It exists for every
+//!   named user, recorded or not.
 //! - **Roles** carry organisation-wide rules: graphs (IRIs, or prefixes ending in `*`) a
-//!   role reads, writes or is denied, and its right on the default graph. A user's rights
-//!   are the union of its roles' and its memberships'; what it may write it may read; an
-//!   explicit deny in any of its roles wins.
+//!   role reads, writes or is denied, and its right on the default graph; `*` alone reads or
+//!   writes every graph. A user's rights are the union of its roles' and its memberships';
+//!   what it may write it may read; an explicit deny in any of its roles wins.
 //! - **Users** recorded in the state add roles or the administrator's right to whoever
 //!   logs in under their name, and hold the password of a local login.
 //!
@@ -82,7 +83,11 @@ pub enum DefaultGraphRight {
     Deny,
 }
 
-/// A role's graphs: entries are IRIs, or IRI prefixes ending in `*`.
+/// A role's entry for every graph, the default graph too: in its `read` and `write` only.
+pub const EVERY_GRAPH: &str = "*";
+
+/// A role's graphs: entries are IRIs, or IRI prefixes ending in `*`; in `read` and `write`
+/// also `*` alone, every graph.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -429,6 +434,19 @@ fn valid_role_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
 }
 
+/// Checks a role's entries: IRIs and prefixes ([`GraphPatterns::check`]), and [`EVERY_GRAPH`]
+/// in `read` and `write`. A `deny` refuses a bare `*`, as before.
+fn check_role(rule: &RoleRule) -> Result<(), AccessError> {
+    let granted = rule.read.iter().chain(&rule.write);
+    for entry in granted
+        .filter(|entry| *entry != EVERY_GRAPH)
+        .chain(&rule.deny)
+    {
+        GraphPatterns::check(entry).map_err(AccessError::Invalid)?;
+    }
+    Ok(())
+}
+
 /// Graph entries sorted, each once (as their statements are a set).
 fn normalise(entries: &mut Vec<String>) {
     entries.sort();
@@ -619,6 +637,17 @@ impl AccessState {
         if rules.is_empty() && !shared && self.settings.fallback == Fallback::Allow {
             return AccessView::unrestricted();
         }
+        // `*` (every graph), where none of the rules denies anything: that side unrestricted,
+        // each side judged apart. Where one does, `*` is the empty prefix: every named graph.
+        let denies = rules
+            .iter()
+            .any(|rule| !rule.deny.is_empty() || rule.default_graph == DefaultGraphRight::Deny);
+        let every = |entries: &[String]| entries.iter().any(|entry| entry == EVERY_GRAPH);
+        let writes_every = !denies && rules.iter().any(|rule| every(&rule.write));
+        let reads_every = !denies && rules.iter().any(|rule| every(&rule.read));
+        if writes_every {
+            return AccessView::unrestricted();
+        }
         let (mut read, mut write) = (GraphAccess::default(), GraphAccess::default());
         for rule in &rules {
             for entry in rule.read.iter().chain(&rule.write) {
@@ -665,7 +694,7 @@ impl AccessState {
         read.inferred_by_support = self.settings.inferred == Inferred::Supported;
         read.service = rules.iter().any(|rule| rule.service);
         AccessView {
-            read: Some(Arc::new(read)),
+            read: (!reads_every).then(|| Arc::new(read)),
             write: Some(Arc::new(write)),
             origin: None,
             rights: None,
@@ -749,9 +778,7 @@ impl AccessState {
                         rule.name
                     )));
                 }
-                for entry in rule.read.iter().chain(&rule.write).chain(&rule.deny) {
-                    GraphPatterns::check(entry).map_err(AccessError::Invalid)?;
-                }
+                check_role(&rule)?;
                 let summary = format!("role {} set", rule.name);
                 self.roles.insert(rule.name.clone(), rule);
                 Ok(summary)
@@ -971,9 +998,7 @@ impl AccessState {
                             rule.name
                         )));
                     }
-                    for entry in rule.read.iter().chain(&rule.write).chain(&rule.deny) {
-                        GraphPatterns::check(entry).map_err(AccessError::Invalid)?;
-                    }
+                    check_role(rule)?;
                 }
                 let summary = format!(
                     "policy imported: {} roles, fallback {:?}, inferred {:?}",

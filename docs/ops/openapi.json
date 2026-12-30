@@ -2072,7 +2072,7 @@
       },
       "RoleRule": {
         "additionalProperties": false,
-        "description": "A role's graphs: entries are IRIs, or IRI prefixes ending in `*`.",
+        "description": "A role's graphs: entries are IRIs, or IRI prefixes ending in `*`; in `read` and `write`\nalso `*` alone, every graph.",
         "properties": {
           "default_graph": {
             "$ref": "#/components/schemas/DefaultGraphRight"
