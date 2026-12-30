@@ -3,8 +3,9 @@
 //! Blank nodes: request payloads get fresh blank nodes ([`BlankNodes::Fresh`]), so labels
 //! are scoped to one payload and two documents that both use `_:b0` never merge. Within a
 //! payload labels stay consistent, so a restore reproduces the dump's structure. The startup
-//! ontology preload keeps the document's labels ([`BlankNodes::AsWritten`]) so that
-//! re-preloading the same file on every restart of a durable store is idempotent.
+//! ontology preload keeps the document's labels ([`BlankNodes::AsWritten`]) and gives its other
+//! nodes the same names each time ([`RdfParser::with_preload_names`]), so that re-preloading the same
+//! file on every restart of a durable store is idempotent.
 
 use std::io::Read;
 use std::path::Path;
@@ -96,19 +97,19 @@ pub(crate) fn each_graph_quad(
     each_of(quads, each)
 }
 
-/// [`each_graph_quad`] in one pass, from a reader: for a consumer whose interned terms go
-/// with its engine when it fails (the startup preload: a store that fails to open drops its
-/// engine).
+/// [`each_graph_quad`] in one pass, from a reader, with the preload's names: for a consumer whose
+/// interned terms go with its engine when it fails (the startup preload: a store that fails to open
+/// drops its engine).
 pub(crate) fn each_graph_quad_once(
     format: RdfFormat,
     base_iri: Option<&str>,
     payload: impl Read,
     graph: GraphName,
-    blank_nodes: BlankNodes,
+    unnamed_key: u128,
     (repairs, file): (&Repairs, &str),
     each: impl FnMut(QuadRef<'_>) -> StoreResult<()>,
 ) -> StoreResult<()> {
-    let parser = parser(format, base_iri, blank_nodes)?.with_preload_names();
+    let parser = parser(format, base_iri, BlankNodes::AsWritten)?.with_preload_names(unnamed_key);
     let quads = (repairs.of(parser, false, file).without_named_graphs())
         .with_default_graph(graph)
         .for_reader(payload);
