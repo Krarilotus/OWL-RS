@@ -240,17 +240,17 @@ class Roles(Bases):
                 self.assertNotIn("the reports name different", text)
 
     def test_a_confirmation_may_leave_out_nothing_else(self):
-        slow = against({"base": 1.2})
-        first = self.rounds(slow, n=1)[0]
+        same = against({})  # nothing else blocks: the refusal alone makes the word
+        first = self.rounds(same, n=1)[0]
         for left_out, releases, sides, said in (
                 ("the one that decides", {"main": OLD}, ("main",), "its candidate and baselines are not round 1's"),
                 ("the release's name", {}, ("base",), "the reports name different releases, or roles"),
                 ("the name of the one that only tells, which it times", {"base": NEW}, ("base", "main"),
                  "the reports name different releases, or roles")):
             with self.subTest(left_out=left_out):
-                later = self.rounds(slow, releases, sides=sides)[1]
+                later = self.rounds(same, releases, sides=sides)[1]
                 word, text = self.verdict([first, later])
-                self.assertIs(word, False)
+                self.assertIs(word, False, "SPEC roles: refused, not undecided")
                 self.assertIn(said, text)
                 with self.assertRaisesRegex(SystemExit, "confirmation refused"):  # nor is a third round planned on it
                     rg.confirm_job([first, later], "C:/repo")

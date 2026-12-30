@@ -854,9 +854,8 @@ def role_errors(reports: list[dict]) -> list[str]:
     def said(r: dict) -> list:
         return [r.get("baselines") or {}, r.get("releases") or {}, r.get("tells") or []]
     # A confirmation leaves out what only told in its part's round 1, its name with its build, and nothing else.
-    seen = {json.dumps([{s: baselines.get(s) for s in releases}, releases, tells], sort_keys=True)
-            for rounds in rounds_of(reports) for r in rounds
-            for baselines, releases, tells in [said(rounds[0] if said(r) == said(deciding(rounds[0])) else r)]}
+    seen = {json.dumps(said(rounds[0] if said(r) == said(deciding(rounds[0])) else r), sort_keys=True)
+            for rounds in rounds_of(reports) for r in rounds}
     return ([f"the reports name different releases, or roles: {' | '.join(sorted(seen))}"] if len(seen) > 1 else []) + [
         f"{', '.join(r['tells'])} only told in a report, but decides by its release" for r in reports
         if r.get("tells") and not set(r["tells"]) <= set(cases_registry.only_tell(r.get("releases") or {}))]
