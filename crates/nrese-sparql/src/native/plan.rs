@@ -63,6 +63,13 @@ const GREEDY_STARTS: usize = 16;
 /// test profile, 12 October 2026).
 const GREEDY_EFFORT: usize = 1 << 19;
 
+/// The candidates all searches of one query estimate together, about, where the OWL 2 QL rewriting
+/// gathered its patterns: into longer ones than were written, and in each branch of a union. As
+/// many as two patterns of seven and six triples take searched exhaustively once each: one can be
+/// searched up to three times (for what counting its overlaps may cost, then its plain order, then
+/// with the characteristic sets). One of up to four takes none of them.
+pub(super) const GATHERED_EFFORT: usize = 640;
+
 /// The characteristic-set work one planning may do, in entries: the sets its star estimates
 /// read (a predicate's sets for a star's first pattern, then the sets the star still
 /// matches), the links its chain estimates read times the predicates looked up per link, and
@@ -384,13 +391,15 @@ fn note_statistics(_reads: usize, _steps: usize) {
 /// The cheapest order for `inputs`; `probe_factor` is the executor's threshold for index
 /// nested loops (the pattern is at least this many times larger than the running result).
 /// Stopped once `stop` says so (the query's cancellation, asked at every step), or where the
-/// characteristic sets would pass `budget` ([`budget_for`]).
-pub(super) fn order(
+/// characteristic sets would pass `budget` ([`budget_for`]). The candidates it estimates are taken
+/// from `effort`, the query's: past it, the search is greedy from fewer starts, at least one.
+pub(super) fn within(
     inputs: &[Input],
     variables: usize,
     probe_factor: u64,
     sets: Option<&CharacteristicSets>,
     budget: usize,
+    effort: &Cell<usize>,
     stop: &dyn Fn() -> bool,
 ) -> Result<Plan, Stopped> {
     #[cfg(test)]
@@ -402,11 +411,35 @@ pub(super) fn order(
         });
         stop()
     };
-    search(inputs, variables, probe_factor, sets, budget, None, stop)
+    let fixed = None;
+    search(
+        inputs,
+        variables,
+        probe_factor,
+        sets,
+        budget,
+        fixed,
+        effort,
+        stop,
+    )
+}
+
+/// [`within`] an effort without an end.
+#[cfg(test)]
+pub(super) fn order(
+    inputs: &[Input],
+    variables: usize,
+    probe_factor: u64,
+    sets: Option<&CharacteristicSets>,
+    budget: usize,
+    stop: &dyn Fn() -> bool,
+) -> Result<Plan, Stopped> {
+    let effort = Cell::new(usize::MAX);
+    within(inputs, variables, probe_factor, sets, budget, &effort, stop)
 }
 
 /// The estimates of joining `inputs` in the given `order` (all of them, each once), by the
-/// same model as [`order`]: for BGPs whose order the executor fixes itself. Stopped only
+/// same model as [`within`]: for BGPs whose order the executor fixes itself. Stopped only
 /// where the characteristic sets would pass `budget` ([`budget_for`]).
 pub(super) fn along(
     inputs: &[Input],
@@ -423,12 +456,14 @@ pub(super) fn along(
         sets,
         budget,
         Some(order),
+        &Cell::new(usize::MAX),
         &|| false,
     )
 }
 
 /// O(starts · n² · s) for n patterns and s characteristic sets a star still matches: each
 /// step estimates every candidate from the state as it is, and builds only the chosen one.
+#[allow(clippy::too_many_arguments)]
 fn search(
     inputs: &[Input],
     variables: usize,
@@ -436,6 +471,7 @@ fn search(
     sets: Option<&CharacteristicSets>,
     budget: usize,
     fixed: Option<&[usize]>,
+    effort: &Cell<usize>,
     stop: &dyn Fn() -> bool,
 ) -> Result<Plan, Stopped> {
     let work = Work {
@@ -677,7 +713,15 @@ fn search(
         }
         return Ok(finish(state));
     }
-    if n > DP_PATTERNS {
+    // What the greedy search estimates from one start, and the exhaustive one: half the patterns for
+    // each of 2^n subsets. A search of up to four patterns, 32 candidates, is free: one made again
+    // for each row outside keeps its order.
+    let (left, each) = (effort.get(), (n * n / 2).max(1));
+    let every = match n {
+        0..=4 => 0,
+        _ => n << (n.min(DP_PATTERNS) - 1),
+    };
+    if n > DP_PATTERNS || every > left {
         // Greedy: the cheapest start, then the cheapest extension each time.
         let mut starts: Vec<State> = (0..n).map(start).collect();
         work.check()?;
@@ -685,7 +729,8 @@ fn search(
             true => GREEDY_STARTS,
             false => n,
         };
-        let kept = kept.min((GREEDY_EFFORT / (n * n / 2)).max(1));
+        let kept = kept.min((GREEDY_EFFORT.min(left) / each).max(1));
+        effort.set(left.saturating_sub(kept * each));
         if kept < n {
             starts.sort_by(|a, b| a.cost.total_cmp(&b.cost).then(a.order.cmp(&b.order)));
             starts.truncate(kept);
@@ -714,6 +759,7 @@ fn search(
         }
         return Ok(finish(best.expect("inputs are not empty")));
     }
+    effort.set(left - every);
     let mut best: Vec<Option<State>> = vec![None; 1 << n];
     for j in 0..n {
         best[1 << j] = Some(start(j));
@@ -947,6 +993,42 @@ mod tests {
                 steps <= GREEDY_EFFORT.max(n * n / 2) + n,
                 "{n} patterns: {steps}"
             );
+        }
+    }
+
+    /// Spec: the searches of one query keep to one effort together, each with one start's n²/2 at
+    /// least; within it a search is the exhaustive one, with its plan, as one of up to four
+    /// patterns always is.
+    #[test]
+    fn the_searches_of_a_query_keep_to_one_effort() {
+        let star = |n: usize| -> Vec<Input> {
+            (0..n)
+                .map(|i| input(1_000 - i as u64, &[(0, 900), (i + 1, 500)]))
+                .collect()
+        };
+        let searched = |n: usize, effort: &Cell<usize>| {
+            STATISTICS.with(|c| c.set((0, 0)));
+            let plan = within(&star(n), n + 1, 32, None, 0, effort, &|| false).unwrap();
+            assert_eq!(plan.order.len(), n);
+            (plan.order, STATISTICS.with(|c| c.get()).1)
+        };
+        let effort = Cell::new(GATHERED_EFFORT);
+        let steps: usize = [12, 12, 11, 40]
+            .map(|n| searched(n, &effort).1)
+            .iter()
+            .sum();
+        assert!(
+            steps <= GATHERED_EFFORT + 12 * 6 + 11 * 6 + 40 * 20,
+            "{steps}"
+        );
+        assert_eq!(effort.get(), 0);
+        for n in [3, 4] {
+            let free = searched(n, &Cell::new(usize::MAX));
+            assert_eq!(searched(n, &effort), free, "{n} patterns, no effort left");
+        }
+        let (effort, open) = (Cell::new(GATHERED_EFFORT), Cell::new(usize::MAX));
+        for n in [7, 6] {
+            assert_eq!(searched(n, &effort), searched(n, &open), "{n} patterns");
         }
     }
 

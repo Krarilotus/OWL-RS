@@ -21,12 +21,13 @@ use crate::native::stopped;
 /// none do): a label on both sides of a path, a `VALUES` or a `BIND` is one existential (SPARQL
 /// 1.1 Query's erratum query-17: a label may be reused across property paths), so the triples
 /// connected with it are brought into one basic graph pattern, one conjunctive query. The query
-/// returns `returned`, or what `pattern` binds. `stop` is the request's, asked at each step.
+/// returns `returned`, or what `pattern` binds. `stop` is the request's, asked at each step. With it, where it
+/// brought any together, how many patterns with a blank node `pattern` has, else 0.
 pub(crate) fn gathered(
     pattern: &GraphPattern,
     returned: Option<&[Variable]>,
     stop: Option<&CancellationToken>,
-) -> Option<GraphPattern> {
+) -> Option<(GraphPattern, usize)> {
     let (_, outside, blanks) = holds(pattern);
     (blanks > 1).then_some(())?;
     let open = outside.then(|| opened(pattern, stop));
@@ -39,13 +40,10 @@ pub(crate) fn gathered(
     }
     let read = read(pattern, returned);
     // A call in a `BIND` is made for the solutions before it: no triple crosses one then.
-    let calls = pattern.find(&mut |n| {
-        matches!(n, Node::Pattern(GraphPattern::Service { name, .. })
-            if !crate::native::vectors::is_search(name))
-    });
+    let calls = crate::native::passing::calls_endpoint(pattern);
     // What is evaluated anew for each solution, a copy too.
     let mut anew = |n: Node<'_>| calls || super::pushdown::draw(n);
-    let mut copy = pattern.clone();
+    let (mut copy, mut joined) = (pattern.clone(), false);
     // Each with whether it is asked for a set, in which nothing tells copies apart.
     let mut stack = vec![(NodeMut::Pattern(&mut copy), false)];
     while let Some((node, set)) = stack.pop() {
@@ -64,10 +62,10 @@ pub(crate) fn gathered(
                     if !calls {
                         across_bind(inputs, &labels, &read, open, stop);
                     }
-                    gather(inputs, &labels, open, stop);
+                    joined |= gather(inputs, &labels, open, stop);
                     *p = GraphPattern::join_all(std::mem::take(inputs));
                 }
-                let set = set && !matches!(p, GraphPattern::Slice { .. });
+                let set = set && super::blind(p);
                 let minus =
                     matches!(p, GraphPattern::Minus { right, .. } if !right.find(&mut anew));
                 let children = p.children_mut().into_iter().enumerate();
@@ -79,7 +77,7 @@ pub(crate) fn gathered(
             }
         }
     }
-    Some(copy)
+    Some((copy, if joined { blanks } else { 0 }))
 }
 
 /// The variables of `pattern` that somebody may read: `returned` ([`gathered`]) or mentioned twice.
@@ -318,18 +316,18 @@ fn taken(
 /// The triples of a group's `inputs` that are connected with one of `labels` made one basic
 /// graph pattern, after the input the first of them stands in: none enters a pattern whose
 /// search could take it. Triples no variable connects with it stay where they are: no cross
-/// product is added. A variable that two inputs mention as written isn't existential in the
+/// product is added. Whether any moved. A variable that two inputs mention as written isn't existential in the
 /// pattern it is moved to: [`written`] keeps it mentioned beside it.
 fn gather(
     inputs: &mut Vec<GraphPattern>,
     labels: &HashSet<Variable>,
     open: &HashSet<TriplePattern>,
     stop: Option<&CancellationToken>,
-) {
+) -> bool {
     let (mut seen, mut twice) = (HashSet::new(), HashSet::new());
     for input in inputs.iter() {
         if stopped(stop) {
-            return;
+            return false;
         }
         let mentions: HashSet<Variable> = mentioned(input).into_iter().collect();
         twice.extend(mentions.into_iter().filter(|v| !seen.insert(v.clone())));
@@ -360,7 +358,8 @@ fn gather(
             _ => one.entry(root).or_default().push(t),
         }
     }
-    let more = (!one.is_empty()).then(|| written(twice));
+    let joined = !one.is_empty();
+    let more = joined.then(|| written(twice));
     let mut after: HashMap<usize, Vec<GraphPattern>> = HashMap::new();
     for (root, patterns) in one {
         let patterns = GraphPattern::Bgp { patterns };
@@ -371,6 +370,7 @@ fn gather(
         inputs.extend(after.remove(&i).into_iter().flatten());
     }
     inputs.extend(more);
+    joined
 }
 
 /// One solution that binds nothing and mentions `variables`: a join's identity, which
@@ -607,7 +607,7 @@ fn shared_among(
     (shared, lowered)
 }
 
-fn blank_nodes(term: &TermPattern, out: &mut Vec<BlankNode>) {
+pub(super) fn blank_nodes(term: &TermPattern, out: &mut Vec<BlankNode>) {
     match term {
         TermPattern::BlankNode(b) => out.push(b.clone()),
         TermPattern::Triple(t) => {

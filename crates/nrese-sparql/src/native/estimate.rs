@@ -43,7 +43,8 @@ impl Context<'_> {
     /// the side's triple patterns, the keys taken as independent). Unknown estimates leave
     /// the plan as written.
     pub(super) fn pre_aggregation_pays(&self, side: &Plan, keys: &[Variable]) -> bool {
-        let Some(rows) = self.estimate_plan(side, 0, &mut Vec::new()) else {
+        let rows = self.unspent(|| self.estimate_plan(side, 0, &mut Vec::new()));
+        let Some(rows) = rows else {
             return false;
         };
         let Plan::Join(inputs) = side else {
@@ -310,8 +311,17 @@ impl Context<'_> {
     /// The estimate of `pattern`'s rows ([`Self::estimate_plan`]): what EXPLAIN shows
     /// beside the rows each operator gave.
     pub(super) fn estimate_rows(&self, pattern: &GraphPattern) -> Option<u64> {
-        self.estimate_plan(&Plan::of(pattern), 0, &mut Vec::new())
+        self.unspent(|| self.estimate_plan(&Plan::of(pattern), 0, &mut Vec::new()))
             .map(|rows| rows.max(0.0).round() as u64)
+    }
+
+    /// What `estimate` gives, the query's effort as before it: what is only estimated takes
+    /// nothing from the searches that order what runs.
+    fn unspent<T>(&self, estimate: impl FnOnce() -> T) -> T {
+        let left = self.effort.get();
+        let estimated = estimate();
+        self.effort.set(left);
+        estimated
     }
 
     /// The rows of a path pattern ([`Self::path_size`]); from `bound` values of one of its

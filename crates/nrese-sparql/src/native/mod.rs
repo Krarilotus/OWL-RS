@@ -879,6 +879,9 @@ fn native_pattern<'q>(
     let (_, form) = pattern_and_form(query);
     let mut rewrites = Vec::new();
     let (mut pattern, ql_report) = semantic_pattern(&ctx.snapshot, query, options, &mut rewrites)?;
+    if ql_report.as_ref().is_some_and(|report| report.gathered) {
+        ctx.effort.set(plan::GATHERED_EFFORT);
+    }
     let template_supported = match &form {
         Form::Construct(template) => template.iter().all(supported_template_triple),
         _ => true,
@@ -1826,6 +1829,8 @@ struct Context<'a> {
     stream_rows: Option<usize>,
     /// [`QueryOptions::index_joins`].
     index_joins: Option<bool>,
+    /// The candidates its searches for a join order may still estimate ([`plan::within`]).
+    effort: Cell<usize>,
     /// With a dataset of several default graphs (`FROM <a> FROM <b>`), the graphs whose
     /// merge the default graph is; the scope is then [`GraphScope::Union`].
     merge_set: Option<crate::dataset::GraphSet>,
@@ -2049,6 +2054,10 @@ impl<'a> Context<'a> {
             cross_chunk_rows: options.cross_chunk_rows.unwrap_or(CROSS_CHUNK_ROWS).max(1),
             stream_rows: options.stream_rows,
             index_joins: options.index_joins,
+            effort: Cell::new(match options.gathered {
+                true => plan::GATHERED_EFFORT,
+                false => usize::MAX,
+            }),
             late: match options.equality_canonical || options.equality_early_expansion {
                 true => None,
                 false => snapshot.expand_late(options.read_model),
@@ -4806,15 +4815,25 @@ impl<'a> Context<'a> {
     /// with the query: the orderer asks at every step, so a large pattern's planning ends at
     /// the deadline.
     fn order_inputs(&self, inputs: &[plan::Input], variables: usize) -> NativeResult<plan::Plan> {
-        let cancelled = || {
-            self.cancellation
-                .as_ref()
-                .is_some_and(CancellationToken::is_cancelled)
-        };
         let order = |sets: Option<&CharacteristicSets>, budget: usize| {
-            plan::order(inputs, variables, PROBE_FACTOR, sets, budget, &cancelled)
+            self.plan_within(inputs, variables, sets, budget)
         };
         self.with_sets(inputs, &order)
+    }
+
+    /// The search for the order of `inputs` ([`plan::within`]), within the query's effort and
+    /// cancelled with it.
+    fn plan_within(
+        &self,
+        inputs: &[plan::Input],
+        variables: usize,
+        sets: Option<&CharacteristicSets>,
+        budget: usize,
+    ) -> Result<plan::Plan, plan::Stopped> {
+        let token = self.cancellation.as_ref();
+        let stop = || token.is_some_and(CancellationToken::is_cancelled);
+        let effort = &self.effort;
+        plan::within(inputs, variables, PROBE_FACTOR, sets, budget, effort, &stop)
     }
 
     /// `planning` of `inputs`: the plain plan (without the characteristic sets) first, and a
@@ -4961,14 +4980,8 @@ impl<'a> Context<'a> {
         // The plain plan's cost: these inputs ordered on their counts alone, without the
         // characteristic sets (as `with_sets` first plans them). `None` if cancelled.
         let plain_cost = || {
-            let cancelled = || {
-                self.cancellation
-                    .as_ref()
-                    .is_some_and(CancellationToken::is_cancelled)
-            };
-            plan::order(&inputs, vars.len(), PROBE_FACTOR, None, 0, &cancelled)
-                .ok()
-                .map(|plain| plain.cost)
+            let plain = self.plan_within(&inputs, vars.len(), None, 0);
+            plain.ok().map(|plain| plain.cost)
         };
         let (overlaps, reads) = self.overlaps(scans, &own, counts, read, plain_cost);
         for (input, overlaps) in inputs.iter_mut().zip(overlaps) {

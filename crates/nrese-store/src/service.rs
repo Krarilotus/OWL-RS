@@ -4957,6 +4957,7 @@ fn ql_claim(
 ) -> nrese_sparql::ql::QlReport<Claim> {
     nrese_sparql::ql::QlReport {
         patterns: report.patterns,
+        gathered: report.gathered,
         realised: report.realised,
         checks: report.checks,
         witnesses: report.witnesses,

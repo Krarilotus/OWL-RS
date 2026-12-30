@@ -168,24 +168,24 @@ fn ql_stage(
         },
     });
     // Labels are gathered before a triple term's parts wrap the pattern that holds it.
-    let gathered = ql::gathered(
+    let (gathered, joined) = ql::gathered(
         pattern_and_form(query).0,
         needed.as_deref(),
         options.resources.cancellation.as_ref(),
     )
-    .map(|p| {
-        if triple_terms::has_open(&p) {
-            triple_terms::rewrite(&p)
-        } else {
-            p
-        }
-    });
+    .map(|(p, joined)| match triple_terms::has_open(&p) {
+        true => (triple_terms::rewrite(&p), joined),
+        false => (p, joined),
+    })
+    .unzip();
+    let joined = joined.unwrap_or_default();
+    let set = set && !matches!(form, Form::Construct(t) if !ql::counts_none(t, joined));
     let pattern = gathered.as_ref().unwrap_or(pattern);
     let (out, mut report) = ql::rewrite_query(
         pattern,
         &tbox,
         snapshot,
-        ql.limits(),
+        (ql.limits(), joined),
         needed,
         set,
         data.as_ref(),
@@ -195,6 +195,7 @@ fn ql_stage(
     );
     report.completeness.regime = Some(regime);
     let changed = report.patterns > 0;
+    report.gathered = changed && joined > 0;
     (changed.then_some(out), Some(report))
 }
 
