@@ -1,7 +1,8 @@
-# The server image for x86-64 and arm64 (Dockerfile): built on request, pushed to the
+# The server image for x86-64 and arm64 (Dockerfile): built on request into a registry of the runner's own, each
+# platform's started and checked there (scripts/check-image.sh), and the checked images copied, byte for byte, to the
 # GitHub container registry only when asked (publishing is a release decision).
-#   gh workflow run images.yml --ref refactor/engine-v2                  (build both, push nothing)
-#   gh workflow run images.yml --ref main -f push=true -f tag=1.5.2      (build and push)
+#   gh workflow run images.yml --ref refactor/engine-v2                  (build and check both, push nothing)
+#   gh workflow run images.yml --ref main -f push=true -f tag=1.5.2      (build, check and push)
 name: Images
 
 on:
@@ -20,16 +21,40 @@ permissions:
   contents: read
   packages: write
 
+# One run at a time for a tag.
+concurrency:
+  group: images-${{ inputs.tag }}
+
 jobs:
   image:
     name: Server image (linux/amd64, linux/arm64)
     runs-on: ubuntu-latest
+    services:
+      registry:
+        image: registry:2
+        ports: ["5000:5000"]
     steps:
       - uses: actions/checkout@v4
-      # The Rust build cross-compiles on the runner; emulation only runs the final stage's
-      # package installation for arm64.
+      # The Rust build cross-compiles on the runner; emulation runs the final stage's package
+      # installation for arm64, and that image's check.
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: network=host  # the builder reaches the runner's registry
+      - uses: docker/build-push-action@v6
+        id: build
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          build-args: NRESE_BUILD_REVISION=${{ github.sha }}
+          push: true
+          tags: localhost:5000/nrese:built
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: check the x86-64 image
+        run: scripts/check-image.sh "localhost:5000/nrese@${{ steps.build.outputs.digest }}" linux/amd64 "$GITHUB_SHA"
+      - name: check the arm64 image
+        run: scripts/check-image.sh "localhost:5000/nrese@${{ steps.build.outputs.digest }}" linux/arm64 "$GITHUB_SHA"
       - name: log in to ghcr.io
         if: inputs.push
         uses: docker/login-action@v3
@@ -38,14 +63,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       # Image names are lower case; the owner's name may not be.
-      - name: image name
-        id: image
-        run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/nrese" >> "$GITHUB_OUTPUT"
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: ${{ inputs.push }}
-          tags: ${{ steps.image.outputs.name }}:${{ inputs.tag }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: publish the checked images
+        if: inputs.push
+        env:
+          BUILT: ${{ steps.build.outputs.digest }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/nrese:$TAG
+          docker buildx imagetools create --tag "$image" "localhost:5000/nrese@$BUILT"
+          # What is public now, by its own bytes: --format prints other things from one buildx to the next.
+          [ "$(docker buildx imagetools inspect --raw "$image" | sha256sum)" = "${BUILT#sha256:}  -" ]
