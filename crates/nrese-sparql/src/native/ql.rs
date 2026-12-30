@@ -539,6 +539,14 @@ impl Rewriter<'_> {
                     ),
                 );
             }
+            let apart = |n: Node<'_>| matches!(n, Node::Pattern(GraphPattern::Bgp { patterns }) if !search::one_node(patterns)).then_some(());
+            if this.searches && pattern.find_local(apart).is_some() {
+                // On the right of a MINUS a row too few there is one too many.
+                let minus = pattern.find(&mut |n| matches!(n, Node::Pattern(GraphPattern::Minus { .. })));
+                let polarity = if minus { Polarity::Both } else { Polarity::Positive };
+                let why = "an EXISTS leaves to the values from outside what a search asks for, or whose a score or option is: rows may be missing";
+                this.negated(polarity, "MINUS", |this| this.report.completeness.incomplete("ql", why.to_owned()));
+            }
             out
         })
     }

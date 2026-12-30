@@ -376,6 +376,43 @@ fn owned(triples: &[TriplePattern], call: fn(&TriplePattern) -> bool) -> HashMap
     owned
 }
 
+/// Whether the text of `triples` says what each search asks for, whatever values come from outside: no word, limit or property is
+/// a name; and in each vocabulary all searches and their scores and options are on one node, or there are none of one of both,
+/// for two names may be one node, which decides whose an option is. A predicate from outside may be a search's.
+pub(super) fn one_node(triples: &[TriplePattern]) -> bool {
+    let written =
+        |term: &TermPattern| !matches!(term, TermPattern::Variable(_) | TermPattern::BlankNode(_));
+    // A score or a rank is what a search gives, whatever its name.
+    let asks = |t: &TriplePattern| match (luc(t), bds(t)) {
+        (Some("score" | "snippet"), _) | (_, Some("relevance" | "rank")) => false,
+        (luc, bds) => luc.is_some() || bds.is_some() || is_jena(t),
+    };
+    let whole = |t: &TriplePattern| match list(&t.object, triples) {
+        Some((items, _)) => items.iter().all(written),
+        None => written(&t.object),
+    };
+    triples.iter().all(|t| !asks(t) || whole(t))
+        && [true, false].into_iter().all(|lucene| {
+            let option = |t: &TriplePattern| match (&t.predicate, luc(t), bds(t)) {
+                (NamedNodePattern::Variable(_), ..) => Some(false),
+                (_, Some(name), _) => (lucene && name != "snippet").then_some(name == "score"),
+                (_, _, Some(name)) => (!lucene).then_some(name != "search"),
+                _ => (lucene && is_jena(t)).then_some(false),
+            };
+            let on = |options: bool| {
+                let lists: &[TriplePattern] = if options { &[] } else { triples };
+                triples
+                    .iter()
+                    .filter(move |t| option(t) == Some(options))
+                    .map(move |t| node(t, lists))
+            };
+            let Some(search) = on(false).next() else {
+                return true;
+            };
+            on(true).next().is_none() || on(false).chain(on(true)).all(|node| node == search)
+        })
+}
+
 /// Puts each option right behind its search: a value put in may give two nodes one name, and then only the order says
 /// which is whose ([`owned`]). Not beside a statement that a value may make an option, nor where a search has two alike:
 /// then none of that vocabulary's.
