@@ -118,8 +118,7 @@ impl<B: Build> Parser<'_, B> {
         }
         let set = match letter.to_ascii_lowercase() {
             // Not XPath's, which leaves out '_' and takes signs: what everybody else reads.
-            'w' if self.xpath => CharSet::unicode_perl("w"),
-            's' if self.xpath => CharSet::unicode_perl("s"),
+            'w' if self.xpath => CharSet::unicode_word(),
             's' => CharSet::space(),
             'i' => CharSet::name_start(),
             'c' => CharSet::name_char(),

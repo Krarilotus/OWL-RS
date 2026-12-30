@@ -140,6 +140,7 @@ mod disk;
 mod generate;
 mod modes;
 mod pending;
+mod published;
 mod recovery;
 mod support;
 #[allow(dead_code)]
@@ -1688,13 +1689,18 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         let started = Instant::now();
         // `--cfg alloc_profile`: the load's heap by phase (the engine names them).
         nrese_exec::heap::start("load: parsing and interning");
-        let loaded = store.bulk_load(&BulkLoadRequest {
+        let request = BulkLoadRequest {
             files: args.load.clone(),
             replace: false,
             graph: GraphTarget::DefaultGraph,
             invalid: None,
-        })?;
+        };
+        let (loaded, spilled) = published::spilled(|| store.bulk_load(&request));
+        let loaded = loaded?;
         report.load_s = started.elapsed().as_secs_f64();
+        if let Some(spilled) = spilled {
+            report.sections.push(("load_spilled", spilled.to_string()));
+        }
         heap_profile(nrese_exec::heap::finish());
         // Read as it is by `benches/breadth/era-shacl/nrese-era.sh`.
         eprintln!("loaded {} quads in {:.2} s", loaded.inserted, report.load_s);

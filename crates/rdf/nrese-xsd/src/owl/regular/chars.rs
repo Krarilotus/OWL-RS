@@ -136,9 +136,9 @@ impl CharSet {
             .then(|| Self::library(&format!("\\p{{{name}}}")))?
     }
 
-    /// `\w` or `\s` of Unicode, as the `regex` library reads them.
-    pub(super) fn unicode_perl(letter: &str) -> Self {
-        Self::library(&format!("\\{letter}")).unwrap_or_default()
+    /// `\w` of Unicode, as the `regex` library reads it.
+    pub(super) fn unicode_word() -> Self {
+        Self::library(r"\w").unwrap_or_default()
     }
 
     /// The class that the library reads `text` as.
