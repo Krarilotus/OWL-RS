@@ -992,15 +992,26 @@ async fn a_role_for_every_graph_sees_what_an_administrator_sees() {
         export.sort();
         (found, count, export)
     };
-    // `<urn:x> a <urn:D>`, inferred, and `<urn:x> a <urn:C>`, stated, by their rows' terms.
-    let of_x = |class: &str| {
-        let (s, o) = (
-            r#""s":{"type":"uri","value":"urn:x"}"#,
-            format!(r#""o":{{"type":"uri","value":"{class}"}}"#),
+    // A row by its subject, its object and its graph (`None`: the default graph).
+    let row_of = |subject: &str, object: &str, graph: Option<&str>| {
+        let uri = |name: &str, iri: &str| format!(r#""{name}":{{"type":"uri","value":"{iri}"}}"#);
+        let (s, o, g) = (
+            uri("s", subject),
+            uri("o", object),
+            graph.map(|g| uri("g", g)),
         );
-        move |row: &String| row.contains(s) && row.contains(&o)
+        move |row: &String| {
+            let in_graph = g
+                .as_ref()
+                .map_or(!row.contains(r#""g":"#), |g| row.contains(g));
+            row.contains(&s) && row.contains(&o) && in_graph
+        }
     };
-    let (inferred, stated) = (of_x("urn:D"), of_x("urn:C"));
+    // `<urn:x> a <urn:D>`, inferred, and `<urn:x> a <urn:C>`, stated.
+    let (inferred, stated) = (
+        row_of("urn:x", "urn:D", None),
+        row_of("urn:x", "urn:C", None),
+    );
     let by_admin = seen(&admin).await;
     assert!(
         by_admin.0.iter().any(&inferred),
@@ -1020,6 +1031,17 @@ async fn a_role_for_every_graph_sees_what_an_administrator_sees() {
     ] {
         let (status, body) = sent_as(&app, &ada, statements.clone(), (update, "*/*"), write).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "ada writes {graph}: {body}");
+    }
+    let (read_back, _, _) = seen(&ada).await;
+    for (graph, object, named) in [
+        ("a named graph", "urn:b", Some("http://example.org/h")),
+        ("the default graph", "urn:c", None),
+    ] {
+        let written = row_of("urn:a", object, named);
+        assert!(
+            read_back.iter().any(written),
+            "ada reads back {graph}: {read_back:?}"
+        );
     }
 
     let prefixes = json!(["http:*", "https:*", "urn:*"]);

@@ -736,8 +736,11 @@ fn a_saved_querys_check_holds_nothing_at_the_server_once_done() {
 
 /// Spec: a role's entry `*` is every graph. Where one of the requester's rules denies a
 /// graph, the view stays a limited one: `*` reads every named graph but the denied one, and
-/// the default graph only as the rule's `default_graph` says. `*` in `read` alone reads
-/// every graph, the inferred statements too, and writes nothing.
+/// the default graph only as the rule's `default_graph` says. A deny in another of the
+/// requester's roles limits it as well: `*` in one role's `write`, brought by the policy
+/// import, beside `default_graph = "deny"` in another, writes every named graph and no
+/// default graph. `*` in `read` alone reads every graph, the inferred statements too, and
+/// writes nothing.
 #[test]
 fn every_graph_is_limited_by_a_deny_and_read_alone_writes_nothing() {
     let mut state = enforced();
@@ -758,6 +761,21 @@ fn every_graph_is_limited_by_a_deny_and_read_alone_writes_nothing() {
     assert!(reader.reads_everything() && reader.sees_inferred());
     assert!(!reader.can_write(&named("https://kg.example/sales")));
     assert!(!reader.can_write(&GraphName::DefaultGraph));
+
+    let import = AccessPolicy {
+        roles: vec![
+            rule("writer", &[], &["*"], DefaultGraphRight::None),
+            rule("kept-out", &[], &[], DefaultGraphRight::Deny),
+        ],
+        ..AccessPolicy::default()
+    };
+    state.apply(&admin(), Change::Import(import)).unwrap();
+    assert!(state.view(&roles(&["writer"]), "nrese").reads_everything());
+    let both = state.view(&roles(&["writer", "kept-out"]), "nrese");
+    assert!(!both.reads_everything());
+    assert!(both.can_write(&named("https://kg.example/sales")));
+    assert!(!both.can_read(&GraphName::DefaultGraph));
+    assert!(!both.can_write(&GraphName::DefaultGraph));
 }
 
 /// Spec: `*` is a role's `read` and `write` entry only: a role's `deny` and a workspace's

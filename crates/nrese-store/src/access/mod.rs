@@ -8,8 +8,9 @@
 //!   each an owner, an editor or a viewer ([`Level`]). Owners manage the members; editors
 //!   write the graphs; viewers read them.
 //! - **Every user has a personal space**, the workspace `~name`: graphs under its own
-//!   prefix that only the user writes, readable by whoever the user shares it with (as
-//!   viewers). It exists for every named user, recorded or not.
+//!   prefix that only the user writes (and whoever has a role that covers the prefix: `*`,
+//!   `urn:*`), readable by whoever the user shares it with (as viewers). It exists for every
+//!   named user, recorded or not.
 //! - **Roles** carry organisation-wide rules: graphs (IRIs, or prefixes ending in `*`) a
 //!   role reads, writes or is denied, and its right on the default graph; `*` alone reads or
 //!   writes every graph. A user's rights are the union of its roles' and its memberships';
@@ -434,8 +435,7 @@ fn valid_role_name(name: &str) -> bool {
 }
 
 /// Checks a role's entries: IRIs and prefixes ([`GraphPatterns::check`]), and [`EVERY_GRAPH`]
-/// in `read` and `write`. A bare `*` stays refused in `deny`: denying everything is having
-/// no rule.
+/// in `read` and `write`. A `deny` refuses a bare `*`, as before.
 fn check_role(rule: &RoleRule) -> Result<(), AccessError> {
     let granted = rule.read.iter().chain(&rule.write);
     for entry in granted
