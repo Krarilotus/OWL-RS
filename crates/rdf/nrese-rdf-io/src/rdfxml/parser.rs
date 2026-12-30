@@ -36,7 +36,7 @@ use quick_xml::Reader;
 use quick_xml::events::attributes::Attribute as RawAttribute;
 use quick_xml::events::{BytesStart, Event};
 
-use super::writer::is_nc_name;
+use super::writer::{is_nc_name, reserved_as_property};
 use crate::blank::{BlankNodes, NameKey, Unnamed};
 use crate::error::{RdfParseError, RdfSyntaxError, SkippedStatement, TextPosition};
 use crate::repair::LanguageStrings;
@@ -1346,22 +1346,7 @@ impl<R: BufRead> RdfXmlParser<R> {
             *li += 1;
             NamedNode::new_unchecked(format!("{RDF}_{li}"))
         } else {
-            if &*element.namespace == RDF
-                && matches!(
-                    element.local,
-                    "Description"
-                        | "RDF"
-                        | "ID"
-                        | "about"
-                        | "bagID"
-                        | "parseType"
-                        | "resource"
-                        | "nodeID"
-                        | "datatype"
-                        | "aboutEach"
-                        | "aboutEachPrefix"
-                )
-            {
+            if &*element.namespace == RDF && reserved_as_property(element.local) {
                 return Err(
                     self.error(format!("rdf:{} can't be a property element", element.local))
                 );
