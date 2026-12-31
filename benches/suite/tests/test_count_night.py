@@ -133,6 +133,14 @@ class Job(unittest.TestCase):
             for option in ("--commits", "--queries"):
                 self.assertTrue(all((work / side / before[before.index(option) + 1]).exists() for side in night.SIDES), option)
 
+    def test_a_blank_node_s_name_is_no_part_of_an_answer_and_all_else_is(self):
+        """Each load names blank nodes anew, so by their names two sides would never answer alike."""
+        one, other = (b'<a>\t_:bulk%dx7\t"5"^^<i>\t"_:x y"' % n for n in (1, 2))
+        self.assertEqual(night.unnamed(one), night.unnamed(other))
+        self.assertEqual(night.unnamed(b"_:a"), night.unnamed(b"_:b"))
+        for wrong in (one.replace(b'"5"', b'"6"'), one.replace(b"_:x", b"_:z"), one.replace(b"_:bulk1x7", b"<b>"), one.replace(b"<a>", b"<_:c>")):
+            self.assertNotEqual(night.unnamed(one), night.unnamed(wrong))
+
     def test_the_cache_is_emptied_only_where_the_same_query_may_not_hit(self):
         for cache, emptied in (({}, False), ({"cache": "all hits"}, False), ({"cache": "no hits"}, True), ({"cache": "no hits", "subject": "u4711"}, False)):
             with self.subTest(cache), tempfile.TemporaryDirectory() as scratch:
