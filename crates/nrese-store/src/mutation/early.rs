@@ -21,10 +21,12 @@ use nrese_rdf::NamedNodeRef;
 use nrese_reasoner::delta::Interrupted;
 use nrese_reasoner::eval::{GroundProgram, OperationStop, Reach};
 use nrese_reasoner::ir::Violations;
+use nrese_sparql::compat::names_default_graph;
 use nrese_sparql_syntax::algebra::GraphPattern;
-use nrese_sparql_syntax::term::TermPattern;
+use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern};
 use nrese_sparql_syntax::visit::Node;
 
+use crate::dl::query::node_reads;
 use crate::reasoning::{MaterialisationReport, Program, apply_delta};
 
 /// What one maintenance step runs with.
@@ -225,29 +227,44 @@ impl Left {
 
 /// Whether `pattern` may read a statement of `reach`, by `tx`'s ids. A predicate `tx` has no id for
 /// may be a search's; one that may be computed reads statements it doesn't name; and a path that can
-/// match no step between two open ends reads every node there is.
+/// match no step between two open ends reads every node there is. A named graph is read as it is
+/// stated, whatever is inferred; a variable for one may stand for the default graph, by a name other
+/// stores have for it.
 fn may_read(pattern: &GraphPattern, tx: &Transaction<'_>, reach: &Reach) -> bool {
     let id = |iri: &str| tx.lookup(NamedNodeRef::new_unchecked(iri).into());
     let open =
         |end: &TermPattern| !matches!(end, TermPattern::NamedNode(_) | TermPattern::Literal(_));
-    let reads_anything = pattern.find(&mut |node| match node {
-        Node::Pattern(GraphPattern::Service { .. }) => true,
-        Node::Pattern(GraphPattern::Path {
-            subject,
-            path,
-            object,
-        }) => path.can_match_zero() && open(subject) && open(object),
-        _ => false,
-    });
-    reads_anything
-        || crate::dl::query::reads_of(pattern)
-            .into_iter()
-            .any(|(predicate, class)| {
-                let Some(predicate) = predicate else {
-                    return true;
-                };
-                let class = class.and_then(id).map(|class| class.raw());
-                nrese_sparql::may_be_computed(predicate)
-                    || id(predicate).is_none_or(|predicate| reach.holds(predicate.raw(), class))
-            })
+    let mut reads = Vec::new();
+    // Each node with whether it stands in a graph named by an IRI.
+    let mut nodes = vec![(Node::Pattern(pattern), false)];
+    while let Some((node, mut named)) = nodes.pop() {
+        match node {
+            Node::Pattern(GraphPattern::Service { .. }) => return true,
+            Node::Pattern(GraphPattern::Graph { name, .. }) => {
+                named = matches!(name, NamedNodePattern::NamedNode(name)
+                    if !names_default_graph(name.as_str()));
+            }
+            Node::Pattern(GraphPattern::Path {
+                subject,
+                path,
+                object,
+            }) if !named && path.can_match_zero() && open(subject) && open(object) => return true,
+            _ => {}
+        }
+        node_reads(node, &mut reads);
+        let moved = reads.drain(..).any(|(predicate, class)| {
+            let Some(predicate) = predicate else {
+                return !named;
+            };
+            let class = class.and_then(id).map(|class| class.raw());
+            nrese_sparql::may_be_computed(predicate)
+                || !named
+                    && id(predicate).is_none_or(|predicate| reach.holds(predicate.raw(), class))
+        });
+        if moved {
+            return true;
+        }
+        node.each_child(|child| nodes.push((child, named)));
+    }
+    false
 }

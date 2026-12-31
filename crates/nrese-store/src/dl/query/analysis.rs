@@ -971,19 +971,24 @@ fn denied_path(path: &PropertyPathExpression) -> Option<String> {
 
 /// What the patterns and paths in `pattern` read, those in `EXISTS` and subqueries included: the
 /// predicate (`None`: any), and the class of an `rdf:type` read that names one.
-pub(crate) fn reads_of(pattern: &GraphPattern) -> Vec<Read<'_>> {
+fn reads_of(pattern: &GraphPattern) -> Vec<Read<'_>> {
     let mut reads = Vec::new();
     pattern.find(&mut |node| {
-        match node {
-            Node::Pattern(GraphPattern::Bgp { patterns }) => {
-                reads.extend(patterns.iter().map(pattern_reads));
-            }
-            Node::Pattern(GraphPattern::Path { path, .. }) => path_reads(path, &mut reads),
-            _ => {}
-        }
+        node_reads(node, &mut reads);
         false
     });
     reads
+}
+
+/// What `node` itself reads, of [`reads_of`].
+pub(crate) fn node_reads<'a>(node: Node<'a>, reads: &mut Vec<Read<'a>>) {
+    match node {
+        Node::Pattern(GraphPattern::Bgp { patterns }) => {
+            reads.extend(patterns.iter().map(pattern_reads));
+        }
+        Node::Pattern(GraphPattern::Path { path, .. }) => path_reads(path, reads),
+        _ => {}
+    }
 }
 
 /// The predicates `query` reads, by [`analyse`]'s steps but its own walk (no shape built),

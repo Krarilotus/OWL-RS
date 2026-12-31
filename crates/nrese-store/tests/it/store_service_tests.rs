@@ -614,6 +614,32 @@ fn an_ontology_read_in_another_format_joins_no_nodes() {
     assert!(cells.is_disjoint(&members), "{rows:#?}");
 }
 
+/// Spec (the same): so it is for a file of some megabytes, all of which is read: the same adds
+/// nothing, and one with another byte near its end adds every node without a label anew.
+#[test]
+fn a_large_ontology_is_read_whole_and_named_from_all_of_it() {
+    let nodes = 20_000;
+    let statement = |i: usize| {
+        let padded = "x".repeat(100);
+        format!("[] <http://e/p> \"{i} {padded}\" .\n")
+    };
+    let document: String = (0..nodes).map(statement).collect();
+    assert!(document.len() > 2 << 20);
+    let document = document + "# A\n";
+    let edited = document.replace("# A", "# B");
+    let temp = tempdir().unwrap();
+    for (what, document, statements) in [
+        ("the first start", &document, nodes),
+        ("the next", &document, nodes),
+        ("edited", &edited, 2 * nodes),
+    ] {
+        let rows = started_with(temp.path(), "o.ttl", document);
+        assert_eq!(rows.len(), statements, "{what}");
+        let last = format!("\"{} x", nodes - 1);
+        assert!(rows.iter().any(|row| row.contains(&last)), "{what}");
+    }
+}
+
 /// Spec (the same): the nodes without a label of a file that was edited, or is at another place,
 /// where its relative IRIs are others, are nodes of their own: none has the statements of two.
 #[test]

@@ -856,6 +856,33 @@ async fn a_transactions_reads_apply_its_operations_with_the_readers_rights()
     Ok(())
 }
 
+/// Spec: a role that reads every graph (`*`) and writes some, in a transaction: its read
+/// shows an INSERT DATA into a graph it reads but may not write; its `COMMIT` is refused, and
+/// nothing is applied.
+#[tokio::test]
+async fn a_reader_of_every_graph_commits_only_what_it_may_write()
+-> Result<(), Box<dyn std::error::Error>> {
+    let overseer = format!(
+        "{POLICY}\n[[role]]\nname = \"overseer\"\nread = [\"*\"]\nwrite = [\"{EX}g/analyst/*\"]\n"
+    );
+    let (app, overseer) = (app_with(&overseer)?, &["overseer"][..]);
+    let new = format!("GRAPH <{EX}g/secret> {{ <{EX}new> <{EX}p> 9 }}");
+    let form = serde_urlencoded::to_string([("update", format!("INSERT DATA {{ {new} }}"))])?;
+    let form_type = "application/x-www-form-urlencoded";
+    let tx = transaction_with(&app, overseer, "action=UPDATE", form_type, &form).await?;
+    let query = serde_urlencoded::to_string([("query", format!("ASK {{ {new} }}"))])?;
+    let uri = format!("{tx}?action=QUERY&{query}");
+    let (status, body) = send(&app, overseer, Method::PUT, &uri, None, "").await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(boolean(&body)?, "the transaction's read: {body}");
+    let uri = format!("{tx}?action=COMMIT");
+    let (status, body) = send(&app, overseer, Method::PUT, &uri, None, "").await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let asked = format!("ASK {{ {new} }}");
+    assert!(!ask(&app, &["nrese.admin"], &asked).await?, "applied");
+    Ok(())
+}
+
 /// Spec (docs/ops/http-api.md, RDF4J protocol): a transaction's reads apply its operations
 /// with the reader's rights, before anything is read or charged for them. 20,000 statements
 /// added to a graph the requester may not read are refused with 403 at the read, under a
