@@ -114,12 +114,16 @@ esac
         self.script("python3", f"""state=$2
 stop() {{ kill $! 2>/dev/null; echo '{{"verdict": "disturbed", "watcher": 2, "samples": 7}}' > "$state/verdict.json"; exit 0; }}
 trap stop TERM
-{shutil.which("sleep")} 30 > /dev/null 2>&1 & wait $!""")  # one that outlives its stop holds no output open
+{shutil.which("sleep")} 30 > /dev/null 2>&1 &
+: > "$state/ready"
+wait $!""")  # a sleep that outlives its stop holds no output open
         kept = self.root / "kept" / "verdict.json"
         kept.parent.mkdir()
         self.state.write_text("quiet")
+        # The measurement lasts until the stub can be stopped (before its trap a stop would only kill it), 20 s at most.
         result = subprocess.run(
-            [self.bash, str(GUARD), "/bin/sh", "-c", "exit 0"],
+            [self.bash, str(GUARD), self.bash, "-c",
+             'until [ -e "$NRESE_QUIET_DIR/ready" ] || [ "$SECONDS" -ge 20 ]; do :; done'],
             env={**os.environ, "PATH": str(self.bin), "PROBE_STATE": str(self.state), "SLEPT": str(self.root / "slept"),
                  "NRESE_QUIET_DIR": str(self.lock), "NRESE_QUIET_DRAIN_S": "0", "NRESE_QUIET_VERDICT": str(kept)},
             capture_output=True, text=True, timeout=30)
