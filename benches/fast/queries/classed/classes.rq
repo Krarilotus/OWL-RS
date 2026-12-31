@@ -1,0 +1,3 @@
+PREFIX e: <http://example.org/fast/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+SELECT ?x ?c { ?x a/rdfs:subClassOf* ?c }

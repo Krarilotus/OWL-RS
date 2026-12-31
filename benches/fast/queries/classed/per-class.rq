@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT ?c (COUNT(?x) AS ?n) { ?x a ?c } GROUP BY ?c

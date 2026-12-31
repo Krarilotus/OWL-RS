@@ -202,6 +202,11 @@ def said_by(file: Path) -> dict:
         return {"error": "no report"}
 
 
+def unnamed(line: bytes) -> bytes:
+    """A line of an answer with its blank nodes alike: each load names them anew."""
+    return re.sub(rb"(?:^|(?<=\t))_:[^\t]+", b"_:b", line)
+
+
 def ask(name: str, row: dict, side: str, argv: list[str], work: Path, out: Path) -> dict:
     """The row once on SIDE, without the counter: its answer, a count's value, the plan's operators, the index's
     runs after its commits, and a digest of the whole answer."""
@@ -215,7 +220,7 @@ def ask(name: str, row: dict, side: str, argv: list[str], work: Path, out: Path)
         return found | {"error": next((error for error in errors if error), "its closure isn't the one computed afresh")}
     if queries := said.get("queries"):
         last = queries[-1]
-        lines = [line for query in queries for line in (results / f"{query['name']}.out").read_bytes().splitlines()]
+        lines = [unnamed(line) for query in queries for line in (results / f"{query['name']}.out").read_bytes().splitlines()]
         lines = lines if row["compare"] == "answers" else sorted(lines)
         found |= {"value": last.get("value"), "operators": last["operators"],
                   "digest": hashlib.sha256(b"\n".join(lines)).hexdigest()[:16]}
