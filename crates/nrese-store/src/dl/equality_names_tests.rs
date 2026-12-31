@@ -306,7 +306,7 @@ fn an_equality_is_asked_of_in_every_graph_and_inside_a_transaction() {
 /// both kinds of equality, committed and with one more pending: what the equalities' terms tell
 /// is what asking of every name tells, and both kinds of equality tell the same kind of reason.
 /// `NRESE_FUZZ_SEED` (default 0) varies them; each run prints how many stores told a name, a
-/// blank node, and nothing.
+/// blank node, and another reason or none.
 #[test]
 fn seeded_asking_of_the_equalities_tells_what_asking_of_every_name_tells() {
     const STORES: usize = 75;
@@ -362,7 +362,13 @@ fn seeded_asking_of_the_equalities_tells_what_asking_of_every_name_tells() {
         _ => 2,
     };
     let names = ["a", "b", "A", "B", "p", "q", "T"];
-    for case in 0..STORES {
+    let mut drawn = 0;
+    // More stores while a kind of reason has none: of the first ones alone, about one seed in twenty has no blank node's.
+    for case in 0..STORES * 4 {
+        if case >= STORES && (found.iter().all(|&n| n > 0) || !wrong.is_empty()) {
+            break;
+        }
+        drawn += 1;
         let mut data = String::new();
         for statement in schema {
             if r.below(2) == 0 {
@@ -415,11 +421,12 @@ fn seeded_asking_of_the_equalities_tells_what_asking_of_every_name_tells() {
     eprintln!(
         "NRESE_FUZZ_SEED={fuzz}: {judged} of {} stores judged, each with and without a pending \
          equality; [a name, a blank node, another reason or none]: {found:?}",
-        2 * STORES
+        2 * drawn
     );
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // More judged than drawn: some store was judged under both kinds of equality.
     assert!(
-        judged > STORES && found.iter().all(|&n| n > 0),
-        "{judged} judged, {found:?}"
+        judged > drawn && found.iter().all(|&n| n > 0),
+        "{judged} judged of {drawn} drawn, {found:?}"
     );
 }

@@ -6,6 +6,9 @@
 //!   unrelated landing; a seed given by hand varies it.
 //!
 //! [`seed`] refuses every other test at its first run: without the name, no run would ever give it another seed.
+//!
+//! A test that demands something of what it drew (so many cases of a kind) draws more while it lacks them, up to some
+//! times its planned count, and fails if they are still missing: else a new seed fails it by chance alone.
 
 #![forbid(unsafe_code)]
 
